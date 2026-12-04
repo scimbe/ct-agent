@@ -109,8 +109,8 @@ jobs:
           # macos-13 (the last Intel runner) is retired -- its job queued forever and
           # every v0.4.x release silently shipped without this asset. The ARM runner
           # cross-compiles x86_64-apple-darwin natively (Apple toolchain is dual-arch).
-          - { os: macos-14,       target: x86_64-apple-darwin,         asset: ct-agent-darwin-x86_64 }
-          - { os: macos-14,       target: aarch64-apple-darwin,        asset: ct-agent-darwin-aarch64 }
+          - { os: macos-15,       target: x86_64-apple-darwin,         asset: ct-agent-darwin-x86_64 }
+          - { os: macos-15,       target: aarch64-apple-darwin,        asset: ct-agent-darwin-aarch64 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc,      asset: ct-agent-windows-x86_64.exe }
           - { os: windows-latest, target: i686-pc-windows-msvc,        asset: ct-agent-windows-i686.exe }
           - { os: windows-latest, target: aarch64-pc-windows-msvc,     asset: ct-agent-windows-aarch64.exe }
