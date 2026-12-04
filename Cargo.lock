@@ -609,7 +609,7 @@ dependencies = [
 [[package]]
 name = "ct-client"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?branch=feat%2Fpq-hybrid-kx#06ea215d53a9a64b6920d69e150ed8db40a29e60"
+source = "git+https://github.com/scimbe/CADS-Tunnel?branch=release%2Fv0.5.3-pq#9d249eafcc5f8f3568169eeac30394d5cca765b2"
 dependencies = [
  "ct-common",
  "futures-util",
@@ -622,7 +622,7 @@ dependencies = [
 [[package]]
 name = "ct-common"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?branch=feat%2Fpq-hybrid-kx#06ea215d53a9a64b6920d69e150ed8db40a29e60"
+source = "git+https://github.com/scimbe/CADS-Tunnel?branch=release%2Fv0.5.3-pq#9d249eafcc5f8f3568169eeac30394d5cca765b2"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -641,7 +641,7 @@ dependencies = [
 [[package]]
 name = "ct-control-plane"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?branch=feat%2Fpq-hybrid-kx#06ea215d53a9a64b6920d69e150ed8db40a29e60"
+source = "git+https://github.com/scimbe/CADS-Tunnel?branch=release%2Fv0.5.3-pq#9d249eafcc5f8f3568169eeac30394d5cca765b2"
 dependencies = [
  "axum",
  "base64",
@@ -668,12 +668,11 @@ dependencies = [
 [[package]]
 name = "ct-dns"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?branch=feat%2Fpq-hybrid-kx#06ea215d53a9a64b6920d69e150ed8db40a29e60"
+source = "git+https://github.com/scimbe/CADS-Tunnel?branch=release%2Fv0.5.3-pq#9d249eafcc5f8f3568169eeac30394d5cca765b2"
 dependencies = [
  "axum",
  "hickory-resolver 0.26.3",
  "reqwest",
- "serde",
  "serde_json",
  "tokio",
 ]
@@ -681,7 +680,7 @@ dependencies = [
 [[package]]
 name = "ct-edge"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?branch=feat%2Fpq-hybrid-kx#06ea215d53a9a64b6920d69e150ed8db40a29e60"
+source = "git+https://github.com/scimbe/CADS-Tunnel?branch=release%2Fv0.5.3-pq#9d249eafcc5f8f3568169eeac30394d5cca765b2"
 dependencies = [
  "axum",
  "ct-common",
