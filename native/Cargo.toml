@@ -14,10 +14,10 @@ repository = "https://github.com/scimbe/ct-agent"
 # native-only (never needed by the wasm build) so they keep their own explicit
 # pins here, bumped in lockstep with the shared one by convention.
 ct-common.workspace = true
-ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", tag = "v0.5.2" }
+ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", branch = "feat/pq-hybrid-kx" }
 # ACME (ADR-0003): Dns01Provider (SelfHosted ct-dns / deSEC) publishes the
 # _acme-challenge TXT record the DNS-01 validation reads.
-ct-dns = { git = "https://github.com/scimbe/CADS-Tunnel", tag = "v0.5.2" }
+ct-dns = { git = "https://github.com/scimbe/CADS-Tunnel", branch = "feat/pq-hybrid-kx" }
 # ct-control-plane/ct-dns above; bumped by tag, never floating. v0.4.0-phase5 adds the
 # installer_kind Binary executor (K8s stays schema-only) on top of Phase 1's Compose executor.
 # v0.4.1-phase5 fixes a path-traversal gap found in review of this repo's #72: installer-engine's
@@ -42,7 +42,7 @@ installer-engine = { git = "https://github.com/scimbe/CADS-agent-marketplace", t
 # the MAX_TASK_TURNS=200 ceiling in place. v0.5.0-phase5: harness-core's AgentBackend (BYO agent
 # CLIs run inside the installer-engine OS sandbox, ct-agent#336).
 harness-core = { git = "https://github.com/scimbe/CADS-agent-marketplace", tag = "v0.5.0-phase5" }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 # ADR-0024 M3 (crate::masque): the RFC 9298 CONNECT-UDP client dial -- HTTP/2
 # Extended CONNECT (RFC 9220) plus RFC 9297 capsule framing, the same primitives
 # this codebase already proved twice (ct-agent's ADR-0024 M1 spike, since removed;
@@ -84,8 +84,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 # exist on this platform/feature combination. Mirrors CADS-Tunnel's edge-side
 # Cargo.toml (github.com/scimbe/CADS-Tunnel, crates/edge/Cargo.toml).
 socket2 = { version = "0.5", features = ["all"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
 rcgen = "0.13"
@@ -152,8 +152,8 @@ tokio-stream = "0.1"
 # Cross-crate integration tests (channel.rs, transport.rs, serve.rs, channel_run.rs) drive
 # a real ct-edge relay / ct-client dialer end-to-end. Same pinned-tag git dependency as the
 # runtime deps above -- these are dev-only, never shipped in a release binary.
-ct-edge = { git = "https://github.com/scimbe/CADS-Tunnel", tag = "v0.5.2" }
-ct-client = { git = "https://github.com/scimbe/CADS-Tunnel", tag = "v0.5.2" }
+ct-edge = { git = "https://github.com/scimbe/CADS-Tunnel", branch = "feat/pq-hybrid-kx" }
+ct-client = { git = "https://github.com/scimbe/CADS-Tunnel", branch = "feat/pq-hybrid-kx" }
 # harness_run's manifest-trust regression tests need real temp directories/files (a signed
 # manifest/task pair on disk, containment-check escapes) -- same "3" pin `installer-engine`/
 # `harness-core` already use for the same purpose.

@@ -41,7 +41,7 @@ pub fn build_direct_listener_at(
 ) -> Result<(Endpoint, CertificateDer<'static>), BoxError> {
     install_crypto_provider();
     let (cert, key) = self_signed()?;
-    let server_config = quinn::ServerConfig::with_single_cert(vec![cert.clone()], key)?;
+    let server_config = ct_common::tls_provider::quic_server_config(vec![cert.clone()], key)?;
     let endpoint = Endpoint::server(server_config, addr)?;
     Ok((endpoint, cert))
 }
@@ -55,7 +55,7 @@ pub fn build_direct_listener_at(
 pub fn build_tunnel_direct_listener() -> Result<(Endpoint, CertificateDer<'static>), BoxError> {
     install_crypto_provider();
     let (cert, key) = self_signed()?;
-    let mut server_config = quinn::ServerConfig::with_single_cert(vec![cert.clone()], key)?;
+    let mut server_config = ct_common::tls_provider::quic_server_config(vec![cert.clone()], key)?;
     server_config.transport_config(std::sync::Arc::new(tunnel_direct_transport()));
     let endpoint = Endpoint::server(server_config, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
     Ok((endpoint, cert))
@@ -96,7 +96,7 @@ pub fn build_channel_endpoint() -> Result<(Endpoint, CertificateDer<'static>), B
     let endpoint = build_channel_dialer()?;
     install_crypto_provider();
     let (cert, key) = self_signed()?;
-    endpoint.set_server_config(Some(quinn::ServerConfig::with_single_cert(vec![cert.clone()], key)?));
+    endpoint.set_server_config(Some(ct_common::tls_provider::quic_server_config(vec![cert.clone()], key)?));
     Ok((endpoint, cert))
 }
 
@@ -127,8 +127,10 @@ pub async fn advertise_direct_listener(
     }
 }
 
+/// Post-quantum hybrid key exchange (X25519MLKEM768, classical fallback unless
+/// `CT_TLS_PQ_ONLY=1`): the policy lives in ct_common::tls_provider, shared with the edge.
 pub(crate) fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ct_common::tls_provider::install_default();
 }
 
 /// #290: how many client configs each memo below keeps. A process dials one edge with a
@@ -2089,7 +2091,7 @@ mod tests {
         // instead of leaving a later client with "no relay".
         install_crypto_provider();
         let (cert, key) = self_signed().unwrap();
-        let mut sc = quinn::ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap();
+        let mut sc = ct_common::tls_provider::quic_server_config(vec![cert.clone()], key).unwrap();
         let mut st = quinn::TransportConfig::default();
         st.max_idle_timeout(Some(quinn::IdleTimeout::try_from(Duration::from_secs(1)).unwrap()));
         // Deliberately NO keepalive on the server side.
