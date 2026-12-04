@@ -6188,7 +6188,7 @@ mod tests {
         let cert = certified.cert.der().clone();
         let endpoint = || {
             let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-            let cfg = quinn::ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap();
+            let cfg = ct_common::tls_provider::quic_server_config(vec![cert.clone()], key).unwrap();
             quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap()
         };
         let (edge_a, edge_b) = (endpoint(), endpoint());
@@ -8407,7 +8407,7 @@ mod tests {
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::transport::install_crypto_provider();
         let certified =
             rcgen::generate_simple_self_signed(vec!["browser.test".to_string()]).unwrap();
         let origin_cert = certified.cert.der().clone();

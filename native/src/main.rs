@@ -354,6 +354,11 @@ fn read_password_without_echo(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Post-quantum hybrid TLS key exchange (X25519MLKEM768) for every rustls config of this
+    // process, before anything builds one: with libp2p-tls in the build, rustls has two
+    // providers compiled and no implicit default. CT_TLS_PQ_ONLY=1 drops the classical
+    // fallback (ct_common::tls_provider).
+    ct_common::tls_provider::install_default();
     // #248-follow: opt-in only -- quinn and libp2p already emit their own `tracing`
     // spans/events (DCUtR handshake attempts, QUIC connection state, etc.), but with no
     // subscriber installed they go nowhere no matter what env var is set. `RUST_LOG`
