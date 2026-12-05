@@ -14,10 +14,10 @@ repository = "https://github.com/scimbe/ct-agent"
 # native-only (never needed by the wasm build) so they keep their own explicit
 # pins here, bumped in lockstep with the shared one by convention.
 ct-common.workspace = true
-ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", tag = "v0.5.3" }
+ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "24bff7adb0a4d55986e0f7404990101996a17a58" }
 # ACME (ADR-0003): Dns01Provider (SelfHosted ct-dns / deSEC) publishes the
 # _acme-challenge TXT record the DNS-01 validation reads.
-ct-dns = { git = "https://github.com/scimbe/CADS-Tunnel", tag = "v0.5.3" }
+ct-dns = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "24bff7adb0a4d55986e0f7404990101996a17a58" }
 # ct-control-plane/ct-dns above; bumped by tag, never floating. v0.4.0-phase5 adds the
 # installer_kind Binary executor (K8s stays schema-only) on top of Phase 1's Compose executor.
 # v0.4.1-phase5 fixes a path-traversal gap found in review of this repo's #72: installer-engine's
@@ -136,6 +136,10 @@ libc = "0.2"
 nat-lab = []
 
 [dev-dependencies]
+# ct-wrap: the browser side's forward mux, for channel_run/ctwrap_web_compat_tests.rs (the
+# browser's implementation of the forward wire against this crate's accept engine). Test-only;
+# a dev-dependency's features never reach `cargo build -p ct-agent`.
+ct-agent-wasm = { path = "../wasm", features = ["ct-wrap"] }
 # Phase-2 consolidation PR4: the channel join protocol's client half now lives in ct-common
 # (`channel_wire`/`channel_quic`, a verbatim port of this crate's channel.rs). Its
 # `test-support` feature exposes the grant/operator fixtures and the `ScriptedBroker` the
@@ -152,8 +156,8 @@ tokio-stream = "0.1"
 # Cross-crate integration tests (channel.rs, transport.rs, serve.rs, channel_run.rs) drive
 # a real ct-edge relay / ct-client dialer end-to-end. Same pinned-tag git dependency as the
 # runtime deps above -- these are dev-only, never shipped in a release binary.
-ct-edge = { git = "https://github.com/scimbe/CADS-Tunnel", tag = "v0.5.3" }
-ct-client = { git = "https://github.com/scimbe/CADS-Tunnel", tag = "v0.5.3" }
+ct-edge = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "24bff7adb0a4d55986e0f7404990101996a17a58" }
+ct-client = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "24bff7adb0a4d55986e0f7404990101996a17a58" }
 # harness_run's manifest-trust regression tests need real temp directories/files (a signed
 # manifest/task pair on disk, containment-check escapes) -- same "3" pin `installer-engine`/
 # `harness-core` already use for the same purpose.

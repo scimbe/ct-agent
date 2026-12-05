@@ -12,6 +12,11 @@
 
 use wasm_bindgen::prelude::*;
 
+/// ct-wrap (profile `legacy-forward`): the browser SDK. Separate from everything below, which
+/// stays as it is for the classical channel member. Only with the feature `ct-wrap`.
+#[cfg(feature = "ct-wrap")]
+pub mod wrap;
+
 /// Panics inside wasm otherwise surface only as an opaque "unreachable
 /// executed" in the browser console -- this routes them through `console.error`
 /// with the real Rust message/location instead. A no-op on native targets.
