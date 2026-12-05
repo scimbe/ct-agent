@@ -53,6 +53,10 @@ USAGE:
                                  Set CT_AGENT_AUTO_UPDATE=1 to do this automatically in the
                                  background while serving (see below) -- requires a process
                                  supervisor to actually restart into a newer build after a swap
+    ct-agent expose <cmd>       Offer local TCP/UDP services over an end-to-end encrypted
+                                 channel (hybrid suite ct-e2e/1); see `ct-agent expose --help`
+    ct-agent wrap <cmd>         Reach the services of such a channel on local ports; see
+                                 `ct-agent wrap --help`
     ct-agent status             Show a running agent's live status (needs CT_AGENT_METRICS_LISTEN
                                  set to the same value the agent serves on), else the last 20
                                  recorded events from the state dir's events.jsonl ring (see below)
@@ -459,6 +463,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if std::env::args().nth(1).as_deref() == Some("update") {
         ct_agent::self_update::run_update(env!("CARGO_PKG_VERSION")).await?;
         return Ok(());
+    }
+
+    // ct-wrap (profile legacy-forward): `expose` offers local services over a channel with
+    // the hybrid suite ct-e2e/1, `wrap` reaches them on local ports. Commands of their own;
+    // nothing below this block is touched by them.
+    {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        let code = match argv.first().map(String::as_str) {
+            Some("expose") => Some(ct_agent::wrap::cli::expose_command(&argv[1..]).await),
+            Some("wrap") => Some(ct_agent::wrap::cli::wrap_command(&argv[1..]).await),
+            Some("release-manifest") => Some(ct_agent::wrap::release::command(&argv[1..])),
+            _ => None,
+        };
+        if let Some(code) = code {
+            std::process::exit(code);
+        }
     }
 
     // `status` (ct-agent#178): the live /status document from a running agent's metrics

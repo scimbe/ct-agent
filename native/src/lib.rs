@@ -60,6 +60,7 @@ pub mod super_peer;
 pub mod task_guard;
 pub mod transport;
 pub mod well_known;
+pub mod wrap;
 
 /// Stable crate identifier, used by the P0.1 smoke test.
 pub const CRATE_NAME: &str = "ct-agent";
