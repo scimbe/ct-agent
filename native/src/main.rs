@@ -1149,7 +1149,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         let cfg = ct_agent::channel_run::ChannelRunConfig::from_env()
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        return ct_agent::channel_run::run_channel_command(cfg).await;
+        let ran = ct_agent::channel_run::run_channel_command(cfg).await;
+        // Profile mesh-pq: a ct-e2e/1 session that reached its rekey limit ended on purpose,
+        // and the next one has to be a fresh handshake. Leave at once and with a status of
+        // its own: returning would wait for the pending stdin read before the process ends,
+        // and a quiet stdin would keep a finished session's process around.
+        if let Err(e) = &ran {
+            if ct_agent::mesh_pq::is_rekey_end(e.as_ref()) {
+                let status = ct_agent::mesh_pq::REKEY_EXIT;
+                eprintln!("ct-agent channel: {e} -- exiting with status {status}; start again for the next session");
+                std::process::exit(status);
+            }
+        }
+        return ran;
     }
 
     // `manifest` subcommand (CADS-agent-marketplace Phase 1): author, sign, publish and install

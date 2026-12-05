@@ -467,6 +467,15 @@ where
 pub const REKEY_REASON: &str =
     "ct-e2e/1 session reached its rekey limit and ends here; the next session runs a fresh handshake";
 
+/// The exit status of a one-shot `ct-agent channel` whose session ended at its rekey limit
+/// (EX_TEMPFAIL): a supervisor can tell it from a crash, and a restart is the right answer.
+pub const REKEY_EXIT: i32 = 75;
+
+/// Whether a channel command ended because its ct-e2e/1 session reached the rekey limit.
+pub fn is_rekey_end(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<io::Error>().is_some_and(|io| io.to_string() == REKEY_REASON)
+}
+
 /// The local side of a channel session with the rekey limits of `ct-e2e/1` on it.
 ///
 /// `ct-e2e/1` has no in-band rekey: a session that carried [`RekeyLimits::max_bytes`] or

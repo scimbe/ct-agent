@@ -639,3 +639,15 @@ async fn the_tunnel_handshake_ceiling_refuses_without_touching_classic_clients()
     assert!((2..=4).contains(&served), "served {served} of 6 with a ceiling of 2 per window");
     assert!(tunnel(&origin, settings, Client::Classic).await.0.is_some(), "classic clients are not counted");
 }
+
+#[test]
+fn a_rekey_end_is_told_from_every_other_end_of_a_channel_command() {
+    let rekey: Box<dyn std::error::Error + Send + Sync> = std::io::Error::other(REKEY_REASON).into();
+    assert!(is_rekey_end(rekey.as_ref()));
+    let lost: Box<dyn std::error::Error + Send + Sync> =
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "connection lost").into();
+    assert!(!is_rekey_end(lost.as_ref()));
+    let text: Box<dyn std::error::Error + Send + Sync> = REKEY_REASON.into();
+    assert!(!is_rekey_end(text.as_ref()), "only the session's own io error counts");
+    assert_eq!(REKEY_EXIT, 75);
+}
