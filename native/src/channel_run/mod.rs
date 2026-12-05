@@ -1345,5 +1345,8 @@ pub use health::run_health_probe;
 mod shutdown;
 pub use shutdown::start_channel_lifecycle;
 
+// ct-wrap: the browser's forward mux against the accept engine of this crate.
+#[cfg(test)]
+mod ctwrap_web_compat_tests;
 #[cfg(test)]
 mod tests;

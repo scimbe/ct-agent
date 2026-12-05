@@ -1,0 +1,201 @@
+// Interoperability of the shipped bundle with the native implementation (gate G2 for the
+// browser side), in node:
+//
+//  1. the wasm module of the bundle reproduces the pinned vectors of ct-e2e/1 byte for byte
+//     (fixtures/ct_e2e1_vectors.txt, copied unchanged from CADS-Tunnel
+//     crates/common/tests/fixtures/, where the native code is pinned against the same file).
+//     Both ends of each vector run inside the wasm module: wasm<->wasm equals native<->native;
+//  2. a live session of the SDK against the native responder (the reference provider) ends
+//     with the same handshake hash on both sides and carries HTTP through a forward stream;
+//  3. the native responder refuses a member it does not know, and the SDK refuses a provider
+//     that is not the one the channel id names.
+//
+//   CT_WRAP_BUNDLE=... CT_WRAP_PROVIDER=... node --test interop.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+import vm from 'node:vm';
+import { here, startStack } from './lib.mjs';
+
+const bundle = process.env.CT_WRAP_BUNDLE;
+const manifest = JSON.parse(readFileSync(path.join(bundle, 'manifest.json'), 'utf8'));
+const unhex = (s) => Uint8Array.from(Buffer.from(s, 'hex'));
+const hex = (b) => Buffer.from(b).toString('hex');
+
+// The bundle's own files, loaded the way a page loads them: two classic scripts.
+for (const name of ['ct-wrap-wasm.js', 'ct-wrap.js']) {
+  const source = readFileSync(path.join(bundle, name));
+  assert.equal(createHash('sha256').update(source).digest('hex'), manifest.files[name].sha256, name + ' matches the manifest');
+  vm.runInThisContext(source.toString('utf8'), { filename: name });
+}
+const wasmBytes = readFileSync(path.join(bundle, 'ct-wrap.wasm'));
+const CtWrap = globalThis.CtWrap;
+
+test('a wasm module with another hash is not instantiated', async () => {
+  const changed = Uint8Array.from(wasmBytes);
+  changed[changed.length - 1] ^= 1;
+  await assert.rejects(CtWrap.init({ wasm: changed, sha256: manifest.files['ct-wrap.wasm'].sha256 }), (e) => e.code === 'integrity');
+  await assert.rejects(CtWrap.init({ wasm: wasmBytes }), (e) => e.code === 'bad_argument');
+  assert.throws(() => CtWrap.wasm, (e) => e.code === 'not_loaded');
+});
+
+test('the bundle reproduces the pinned ct-e2e/1 vectors byte for byte', async () => {
+  await CtWrap.init({ wasm: wasmBytes, sha256: manifest.files['ct-wrap.wasm'].sha256 });
+  const fixture = {};
+  for (const line of readFileSync(path.join(here, 'fixtures', 'ct_e2e1_vectors.txt'), 'utf8').split('\n')) {
+    if (!line || line.startsWith('#')) continue;
+    const i = line.indexOf('=');
+    fixture[line.slice(0, i)] = line.slice(i + 1);
+  }
+  let compared = 0;
+  for (const v of ['v1', 'v2', 'v3']) {
+    const out = CtWrap.wasm.wrapE2eVector(
+      unhex(fixture['in.channel']),
+      unhex(fixture[v + '.in.initiator_rng_chacha20_seed']),
+      unhex(fixture[v + '.in.responder_rng_chacha20_seed']),
+      unhex(fixture['in.initiator_noise_private']),
+      unhex(fixture['in.initiator_mlkem_seed']),
+      unhex(fixture['in.responder_noise_private']),
+      unhex(fixture['in.responder_mlkem_seed']),
+      unhex(fixture[v + '.in.payload1']),
+      unhex(fixture[v + '.in.payload2']),
+    );
+    const got = {
+      msg1: out.msg1, msg2: out.msg2, confirmation: out.confirmation, handshake_hash: out.handshakeHash,
+      transport_i2r: out.transportI2R, transport_r2i: out.transportR2I, transcript_sha256: out.transcriptSha256,
+    };
+    for (const [name, bytes] of Object.entries(got)) {
+      assert.equal(hex(bytes), fixture[v + '.out.' + name], v + '.out.' + name);
+      compared++;
+    }
+  }
+  assert.equal(compared, 21);
+  // Another seed is another transcript: the comparison above is not vacuous.
+  const other = CtWrap.wasm.wrapE2eVector(
+    unhex(fixture['in.channel']), new Uint8Array(32).fill(1), unhex(fixture['v1.in.responder_rng_chacha20_seed']),
+    unhex(fixture['in.initiator_noise_private']), unhex(fixture['in.initiator_mlkem_seed']),
+    unhex(fixture['in.responder_noise_private']), unhex(fixture['in.responder_mlkem_seed']), new Uint8Array(0), new Uint8Array(0));
+  assert.notEqual(hex(other.transcriptSha256), fixture['v1.out.transcript_sha256']);
+});
+
+// node's WebSocket sends no Origin; a browser always does, and the provider insists on it.
+function withOrigin(origin) {
+  const Plain = globalThis.WebSocket;
+  globalThis.WebSocket = class extends Plain {
+    constructor(url) {
+      super(url, { headers: { Origin: origin } });
+    }
+  };
+  return () => {
+    globalThis.WebSocket = Plain;
+  };
+}
+
+async function redeem(stack, w) {
+  const get = async (what, init) => {
+    const response = await fetch(stack.origin + '/.ct-wrap/' + what, init);
+    assert.equal(response.status, 200, what);
+    return new Uint8Array(await response.arrayBuffer());
+  };
+  const invite = w.WrapInvite.parse(await stack.invite());
+  const channel = invite.channelId();
+  assert.equal(hex(channel), stack.channel);
+  const descriptor = await get('channel');
+  w.wrapVerifyDescriptor(channel, descriptor);
+  const invitation = await get('invitation/' + hex(invite.seedCommit()));
+  const identity = w.WrapIdentity.generate();
+  const now = Math.floor(Date.now() / 1000);
+  const request = invite.redeemRequest(identity, descriptor, invitation, now);
+  const grant = await get('redeem', { method: 'POST', body: request });
+  w.wrapVerifyGrant(identity, channel, descriptor, grant, now);
+  // One code is one grant: the same request again returns the same grant, other keys nothing.
+  assert.deepEqual(await get('redeem', { method: 'POST', body: request }), grant);
+  const thief = w.WrapIdentity.generate();
+  const again = await fetch(stack.origin + '/.ct-wrap/redeem', { method: 'POST', body: invite.redeemRequest(thief, descriptor, invitation, now) });
+  assert.equal(again.status, 403, 'a used code does not issue a grant for other keys');
+  return { identity, channel, descriptor, grant };
+}
+
+test('a live session against the native responder: same handshake hash, HTTP through a stream', async () => {
+  const stack = await startStack();
+  const restore = withOrigin(stack.origin);
+  try {
+    const w = CtWrap.wasm;
+    const member = await redeem(stack, w);
+    const url = 'ws://' + stack.host + '/.ct-wrap/ws';
+    const session = await CtWrap.Channel.connect(url, member.grant, member);
+    const ours = hex(session.handshakeHash);
+    assert.deepEqual(await stack.sessions(), [ours], 'the native side derived the same handshake hash');
+
+    const answer = await session.request({ method: 'GET', target: '/login', host: 'app.test', headers: [['Accept', 'text/html']] });
+    assert.equal(answer.status, 200);
+    const cookie = answer.headers.find(([n]) => n.toLowerCase() === 'set-cookie');
+    assert.match(cookie[1], /^csrftoken=/);
+    const text = await new Response(answer.body).text();
+    assert.match(text, /<h1>Login<\/h1>/);
+
+    // A second exchange on the same session, with a large request head.
+    const big = await session.request({ method: 'GET', target: '/headers', host: 'app.test', headers: [['X-Test', 'a'.repeat(1000)]] });
+    assert.equal(JSON.parse(await new Response(big.body).text())['x-test'].length, 1000);
+    assert.equal(session.openStreams, 0, 'finished exchanges leave no stream behind');
+
+    // An unknown service is refused by the accept side, the session lives on.
+    const stream = session.open('ssh');
+    await assert.rejects(stream.readable.getReader().read(), (e) => e.code === 'stream_reset');
+    assert.ok(session.alive);
+
+    // A fresh grant over the session; it verifies for this member's keys.
+    const renewed = await session.renewGrant(member);
+    assert.equal(renewed.length, member.grant.length);
+    assert.ok(w.wrapGrantClaims(renewed).expiresAt >= w.wrapGrantClaims(member.grant).expiresAt);
+
+    // Membership ended: no renewal, and no new session with the old grant.
+    await stack.revoke();
+    await assert.rejects(session.renewGrant(member), (e) => e.code === 'stream_reset');
+    session.close();
+    await assert.rejects(CtWrap.Channel.connect(url, member.grant, member), (e) => e.code === 'handshake_failed' || e.code === 'pq_refused', 'a revoked member gets no session');
+  } finally {
+    restore();
+    stack.stop();
+  }
+});
+
+test('the SDK refuses what does not belong to the channel', async () => {
+  const stack = await startStack();
+  const other = await startStack();
+  const restore = withOrigin(stack.origin);
+  try {
+    const w = CtWrap.wasm;
+    const member = await redeem(stack, w);
+    const url = 'ws://' + stack.host + '/.ct-wrap/ws';
+
+    // Another provider's descriptor under this channel's id: refused before any byte is sent.
+    const foreign = new Uint8Array(await (await fetch(other.origin + '/.ct-wrap/channel')).arrayBuffer());
+    await assert.rejects(CtWrap.Channel.connect(url, member.grant, { ...member, descriptor: foreign }), (e) => e.code === 'channel_id_mismatch');
+    // Another member's grant with this identity.
+    const second = await redeem(stack, w);
+    await assert.rejects(CtWrap.Channel.connect(url, second.grant, member), (e) => e.code === 'grant_invalid');
+    // A member the responder does not know (its grant is from another provider): the native
+    // side refuses, no session.
+    restore();
+    const undo = withOrigin(other.origin);
+    const stranger = await redeem(other, w);
+    undo();
+    const again = withOrigin(stack.origin);
+    await assert.rejects(
+      CtWrap.Channel.connect(url, stranger.grant, { identity: stranger.identity, descriptor: member.descriptor, channel: member.channel }),
+      (e) => e.code === 'grant_invalid',
+    );
+    // A foreign origin does not get the tunnel socket at all.
+    again();
+    const evil = withOrigin('http://evil.test');
+    await assert.rejects(CtWrap.Channel.connect(url, member.grant, member), (e) => e.code === 'connect_failed');
+    evil();
+    assert.deepEqual(await stack.sessions(), [], 'none of this produced a session on the native side');
+  } finally {
+    stack.stop();
+    other.stop();
+  }
+});

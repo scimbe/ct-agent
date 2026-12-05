@@ -614,6 +614,7 @@ dependencies = [
  "axum",
  "base64",
  "bytes",
+ "ct-agent-wasm",
  "ct-client",
  "ct-common",
  "ct-control-plane",
@@ -667,14 +668,18 @@ dependencies = [
  "getrandom 0.2.17",
  "js-sys",
  "rand 0.8.8",
+ "rand_chacha 0.3.1",
+ "sha2",
  "snow",
  "wasm-bindgen",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
 name = "ct-client"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=24bff7adb0a4d55986e0f7404990101996a17a58#24bff7adb0a4d55986e0f7404990101996a17a58"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=2c938e40f4fc9546c850db47af9e327451958219#2c938e40f4fc9546c850db47af9e327451958219"
 dependencies = [
  "ct-common",
  "futures-util",
@@ -687,7 +692,7 @@ dependencies = [
 [[package]]
 name = "ct-common"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=24bff7adb0a4d55986e0f7404990101996a17a58#24bff7adb0a4d55986e0f7404990101996a17a58"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=2c938e40f4fc9546c850db47af9e327451958219#2c938e40f4fc9546c850db47af9e327451958219"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -710,7 +715,7 @@ dependencies = [
 [[package]]
 name = "ct-control-plane"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=24bff7adb0a4d55986e0f7404990101996a17a58#24bff7adb0a4d55986e0f7404990101996a17a58"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=2c938e40f4fc9546c850db47af9e327451958219#2c938e40f4fc9546c850db47af9e327451958219"
 dependencies = [
  "axum",
  "base64",
@@ -737,7 +742,7 @@ dependencies = [
 [[package]]
 name = "ct-dns"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=24bff7adb0a4d55986e0f7404990101996a17a58#24bff7adb0a4d55986e0f7404990101996a17a58"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=2c938e40f4fc9546c850db47af9e327451958219#2c938e40f4fc9546c850db47af9e327451958219"
 dependencies = [
  "axum",
  "hickory-resolver 0.26.3",
@@ -750,11 +755,12 @@ dependencies = [
 [[package]]
 name = "ct-edge"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=24bff7adb0a4d55986e0f7404990101996a17a58#24bff7adb0a4d55986e0f7404990101996a17a58"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=2c938e40f4fc9546c850db47af9e327451958219#2c938e40f4fc9546c850db47af9e327451958219"
 dependencies = [
  "axum",
  "ct-common",
  "futures-util",
+ "hmac",
  "hyper",
  "hyper-util",
  "quinn",
@@ -772,6 +778,22 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "zeroize",
+]
+
+[[package]]
+name = "ct-wrap-shell"
+version = "0.1.0"
+dependencies = [
+ "ct-agent-wasm",
+ "ct-common",
+ "ed25519-dalek",
+ "futures-util",
+ "rand 0.8.8",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "x25519-dalek",
 ]
 
 [[package]]
