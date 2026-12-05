@@ -185,7 +185,9 @@ jobs:
     # ct-e2e/1 vectors and against the native responder (gate G2 for wasm), and drives
     # Chromium through the shell against an unchanged web application (gate G17), including
     # the kill switch and a changed file of every kind.
-    runs-on: ubuntu-latest
+    # A fixed image: the pinned playwright-core installs its Chromium only on a distribution
+    # release it knows.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
