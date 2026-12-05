@@ -1,3 +1,6 @@
 /target
 Cargo.lock.bak
 .claude-flow/
+# ct-wrap browser bundle and its test dependencies (built, never committed)
+/wasm/dist
+/wasm/tests/node_modules

@@ -9,6 +9,13 @@ description = "ct-common's identity/Noise-handshake/channel-framing core, compil
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# The ct-wrap browser SDK (src/wrap/): hybrid handshake ct-e2e/1, forward mux, HTTP/1.1 and
+# cookie handling for the service worker. Off by default: without it this crate compiles the
+# dependency set and exports the interface it had before -- the classical channel member's
+# bundle does not change. wasm/web/build.sh switches it on for the ct-wrap bundle.
+ct-wrap = ["ct-common/ct-wrap", "dep:x25519-dalek", "dep:sha2", "dep:zeroize", "dep:rand_chacha"]
+
 [dependencies]
 ct-common.workspace = true
 wasm-bindgen = "0.2"
@@ -21,6 +28,13 @@ snow = "0.9"
 # Object/Reflect, to hand decoded signal messages back to JS as a plain object
 # (decode_signal_message) rather than a bespoke wasm-bindgen class per variant.
 js-sys = "0.3"
+# src/wrap/ (feature `ct-wrap`): the X25519 public key of a generated Noise static key, the
+# SHA-256 of the known-answer transcript, wiping of key material, and the fixed-seed
+# generator of the known-answer self-test (the generator ct-common's pinned vectors use).
+x25519-dalek = { version = "2", features = ["static_secrets"], optional = true }
+sha2 = { version = "0.10", optional = true }
+zeroize = { version = "1", optional = true }
+rand_chacha = { version = "0.3", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

@@ -176,6 +176,38 @@ jobs:
       - name: Build ct-agent-wasm for wasm32
         run: cargo build -p ct-agent-wasm --release --target wasm32-unknown-unknown --locked
 
+  ct-wrap-web:
+    # ct-wrap browser path (wasm/src/wrap, wasm/web, wasm/shell). The `gate` job already runs
+    # the native tests of all three (the shell crate's dev-dependency switches the `ct-wrap`
+    # feature of ct-agent-wasm on for workspace test builds); this job is what `gate` cannot
+    # see: the bundle as it is shipped. It builds the bundle twice in different directories
+    # and compares (reproducible build), runs the shipped wasm module against the pinned
+    # ct-e2e/1 vectors and against the native responder (gate G2 for wasm), and drives
+    # Chromium through the shell against an unchanged web application (gate G17), including
+    # the kill switch and a changed file of every kind.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "25.1.0"
+      - name: wasm-bindgen CLI, the version Cargo.lock pins
+        run: cargo install wasm-bindgen-cli --version 0.2.127 --locked
+      - name: State machines with the feature on, explicitly
+        run: cargo test --locked -p ct-agent-wasm --features ct-wrap
+      - name: Reproducible bundle
+        run: wasm/web/build.sh --check
+      - name: Chromium of the pinned playwright-core
+        working-directory: wasm/tests
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright-core install --with-deps chromium
+      - name: Interoperability (node) and browser test (Chromium)
+        run: wasm/tests/run.sh all
+
   setup-scripts:
     # scripts/setup.sh and scripts/setup.ps1 are the actual code the portal's
     # own one-liners (installer.rs's install_one_liner_bootstrap) redirect to --
