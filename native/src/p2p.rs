@@ -1722,10 +1722,14 @@ where
     RR: AsyncRead + Unpin,
     P: AsyncRead + AsyncWrite + Unpin,
 {
-    use ct_common::upgrade::{
-        run_upgradable_session_initiator, run_upgradable_session_responder_verified, Role,
-        UpgradeCoordinator,
+    use crate::mesh_pq::{
+        upgradable_initiator as run_upgradable_session_initiator,
+        upgradable_responder_verified as run_upgradable_session_responder_verified,
     };
+    use ct_common::upgrade::{Role, UpgradeCoordinator};
+    // Profile mesh-pq: `None` (the classic session, on the relay and on the hole-punched leg)
+    // unless CT_MESH_E2E names this peer.
+    let pq = crate::mesh_pq::channel_pq(peer_noise_public)?;
     // The relay handshake borrows these; the direct-establishment closures need owned copies.
     let (relay_priv, relay_peer) = (*own_noise_private, *peer_noise_public);
     let (direct_priv, direct_peer) = (*own_noise_private, *peer_noise_public);
@@ -1747,6 +1751,7 @@ where
                 &relay_peer,
                 coord,
                 1,
+                pq,
                 || async move { Some(advertise) },
                 // ct-agent#370: inbound_rx can now carry more than one candidate stream (any
                 // network-adjacent peer that reaches the listener before the real one does adds
@@ -1756,7 +1761,7 @@ where
                 // never the whole upgrade slot.
                 move || async move {
                     accept_first_authenticated(inbound_rx, DCUTR_SETUP_TIMEOUT, DCUTR_HANDSHAKE_TIMEOUT, |stream| {
-                        ct_common::a2a::establish_direct_over_duplex(stream, false, &direct_priv, &direct_peer)
+                        crate::mesh_pq::direct_over_duplex(stream, false, &direct_priv, &direct_peer, pq)
                     })
                     .await
                 },
@@ -1786,6 +1791,7 @@ where
                 &relay_peer,
                 coord,
                 1,
+                pq,
                 {
                     let trusted = circuit_relay.clone();
                     move |ep: String| async move { dcutr_upgrade_target(&ep, &trusted).is_some() }
@@ -1804,7 +1810,7 @@ where
                         use ct_common::sync::MutexExt;
                         *driver_slot.lock_safe() = Some(driver);
                     }
-                    ct_common::a2a::establish_direct_over_duplex(stream, true, &direct_priv, &expected_peer)
+                    crate::mesh_pq::direct_over_duplex(stream, true, &direct_priv, &expected_peer, pq)
                         .await
                         .ok()
                 },

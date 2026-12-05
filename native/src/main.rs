@@ -71,6 +71,13 @@ USAGE:
     ct-agent local-auth link-revoke <id>   Revoke a share link (its cookie stops working too)
     ct-agent certificate        Run the ACME DNS-01 certificate renewal loop
     ct-agent relay-node         Run a Circuit-Relay v2 / DCUtR relay node
+    ct-agent mesh-pq keygen               Create this node's ML-KEM key file (CT_MESH_PQ_KEY) for the
+                                           hybrid suite ct-e2e/1 (CT_MESH_E2E / CT_TUNNEL_E2E)
+    ct-agent mesh-pq descriptor [<noise-public-hex> | <capability file>]
+                                          Print this node's ct-mesh-pq-peer:v1 line for a peer's
+                                           CT_MESH_PQ_PEERS or a client's CT_CLIENT_PQ_ORIGIN: for the
+                                           given Noise public key, for the Origin Identity of the
+                                           capability file, or for the key of CT_CHANNEL_NOISE_KEY
     ct-agent channel init                 Mint a fresh channel member identity
     ct-agent channel operator-init        Mint a fresh channel operator identity
     ct-agent channel member-material      Derive this member's channel_id/attestation
@@ -388,6 +395,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if matches!(std::env::args().nth(1).as_deref(), Some("--version") | Some("-V")) {
         println!("ct-agent {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    // `mesh-pq` subcommand (profile mesh-pq, mesh_pq.rs): key file and descriptor for the hybrid
+    // suite ct-e2e/1. Pure local compute; the key file is the only secret and is never printed.
+    if std::env::args().nth(1).as_deref() == Some("mesh-pq") {
+        let key_path = std::env::var("CT_MESH_PQ_KEY").map_err(|_| "mesh-pq requires CT_MESH_PQ_KEY (the key file)")?;
+        match std::env::args().nth(2).as_deref() {
+            Some("keygen") if std::env::args().nth(3).is_none() => {
+                ct_agent::mesh_pq::keygen(&key_path)?;
+                eprintln!("ct-agent mesh-pq: wrote {key_path}");
+                return Ok(());
+            }
+            Some("descriptor") if std::env::args().nth(4).is_none() => {
+                let noise_public = match std::env::args().nth(3) {
+                    // 64 hex characters: the Noise public key itself. Anything else: the path of a
+                    // capability file, whose Origin Identity is the Noise key a client pins.
+                    Some(arg) => match ct_common::hex::decode_array::<32>(arg.trim()) {
+                        Some(key) => key,
+                        None => {
+                            let bytes = std::fs::read(&arg)
+                                .map_err(|e| format!("mesh-pq descriptor: {arg} is neither 64 hex nor a readable capability file ({e})"))?;
+                            ct_common::Capability::decode(&bytes)
+                                .map_err(|_| format!("mesh-pq descriptor: {arg} is not a capability file"))?
+                                .origin
+                                .0
+                        }
+                    },
+                    None => {
+                        let private = std::env::var("CT_CHANNEL_NOISE_KEY").map_err(|_| {
+                            "mesh-pq descriptor: give the Noise public key (64 hex) or set CT_CHANNEL_NOISE_KEY"
+                        })?;
+                        let private = ct_common::hex::decode_array::<32>(private.trim())
+                            .ok_or("CT_CHANNEL_NOISE_KEY is 64 hex characters")?;
+                        ct_agent::mesh_pq::noise_public_of(&private, &key_path)?
+                    }
+                };
+                let descriptor = ct_agent::mesh_pq::descriptor(&key_path, noise_public)?;
+                println!("{}", descriptor.encode());
+                eprintln!("ct-agent mesh-pq: fingerprint {}", descriptor.fingerprint_display());
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "unrecognized `ct-agent mesh-pq` invocation ({other:?}) -- expected `keygen` or \
+                     `descriptor [<noise-public-hex> | <capability file>]`"
+                )
+                .into())
+            }
+        }
+    }
+    // Profile mesh-pq: validate CT_MESH_E2E / CT_TUNNEL_E2E before anything opens a session. A
+    // value that cannot be honoured stops the process here; it never ends in a classic session.
+    if let Some(line) = ct_agent::mesh_pq::startup_line()? {
+        eprintln!("{line}");
     }
     // `rotate` subcommand (#12 K4): rotate the origin key while KEEPING the
     // routing token, then exit. Re-mints the capability (same token, new origin),
@@ -1089,7 +1149,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         let cfg = ct_agent::channel_run::ChannelRunConfig::from_env()
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        return ct_agent::channel_run::run_channel_command(cfg).await;
+        let ran = ct_agent::channel_run::run_channel_command(cfg).await;
+        // Profile mesh-pq: a ct-e2e/1 session that reached its rekey limit ended on purpose,
+        // and the next one has to be a fresh handshake. Leave at once and with a status of
+        // its own: returning would wait for the pending stdin read before the process ends,
+        // and a quiet stdin would keep a finished session's process around.
+        if let Err(e) = &ran {
+            if ct_agent::mesh_pq::is_rekey_end(e.as_ref()) {
+                let status = ct_agent::mesh_pq::REKEY_EXIT;
+                eprintln!("ct-agent channel: {e} -- exiting with status {status}; start again for the next session");
+                std::process::exit(status);
+            }
+        }
+        return ran;
     }
 
     // `manifest` subcommand (CADS-agent-marketplace Phase 1): author, sign, publish and install

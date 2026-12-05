@@ -293,10 +293,14 @@ where
     D: FnOnce() -> DFut,
     DFut: std::future::Future<Output = Option<String>>,
 {
-    use ct_common::a2a::establish_direct_session;
-    use ct_common::upgrade::{
-        run_upgradable_session_initiator, run_upgradable_session_responder_verified, Role, UpgradeCoordinator,
+    use crate::mesh_pq::{
+        direct_session as establish_direct_session, upgradable_initiator as run_upgradable_session_initiator,
+        upgradable_responder_verified as run_upgradable_session_responder_verified,
     };
+    use ct_common::upgrade::{Role, UpgradeCoordinator};
+    // Profile mesh-pq: `None` (the classic session, on the relay and on the direct leg) unless
+    // CT_MESH_E2E names this peer. The direct leg runs the same suite as the relay leg.
+    let pq = crate::mesh_pq::channel_pq(peer_noise_public)?;
 
     let (relay_send, relay_recv) = open_relay_channel_streams(relay_conn, role).await?;
     // The relay handshake borrows these; the direct-establishment closures need owned copies.
@@ -325,6 +329,7 @@ where
                 &relay_peer,
                 coord,
                 1,
+                pq,
                 move || async move {
                     let endpoint = discover().await?;
                     eprintln!("ct-agent channel: #104 upgrade — offering direct candidate {endpoint} in-band");
@@ -360,7 +365,7 @@ where
                             return None;
                         }
                     };
-                    match establish_direct_session(s, r, false, &direct_priv, &direct_peer).await {
+                    match establish_direct_session(s, r, false, &direct_priv, &direct_peer, pq).await {
                         Ok(session) => {
                             eprintln!("ct-agent channel: #104 upgrade — direct Noise session established, cutting over from relay");
                             Some(session)
@@ -385,6 +390,7 @@ where
                 &relay_peer,
                 coord,
                 1,
+                pq,
                 // #137 SSRF guard (reflexive candidate) / #276 same-subnet guard (local
                 // candidate): the offered endpoint is peer-conveyed and never passed the edge
                 // broker's `safe_endpoint` gate, so `select_upgrade_candidate` applies the
@@ -428,7 +434,7 @@ where
                             return None;
                         }
                     };
-                    match establish_direct_session(s, r, true, &direct_priv, &expected_peer).await {
+                    match establish_direct_session(s, r, true, &direct_priv, &expected_peer, pq).await {
                         Ok(session) => {
                             eprintln!("ct-agent channel: #104 upgrade — direct Noise session established with {addr}, cutting over from relay");
                             Some(session)
