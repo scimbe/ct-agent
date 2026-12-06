@@ -380,6 +380,31 @@ where
     R: AsyncRead + Unpin,
     P: AsyncRead + AsyncWrite + Unpin,
 {
+    // Profile mesh-pq: `None` unless CT_MESH_E2E is set and names this peer (mesh_pq.rs).
+    let pq = crate::mesh_pq::channel_pq(peer_noise_public)?;
+    let rekey = crate::mesh_pq::rekey_for(pq.as_ref());
+    run_channel_session_on_stream_with(send, recv, role, own_noise_private, peer_noise_public, local, pq, rekey).await
+}
+
+/// [`run_channel_session_on_stream`] with the suite decided by the caller: `pq = None` is the
+/// classic `Noise_IK` session, `Some` runs profile `mesh-pq` in that mode
+/// (`ct_common::ctwrap::mesh`). `rekey` applies to a session that came up under `ct-e2e/1`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_channel_session_on_stream_with<W, R, P>(
+    send: W,
+    recv: R,
+    role: ChannelRole,
+    own_noise_private: &[u8; 32],
+    peer_noise_public: &[u8; 32],
+    local: P,
+    pq: Option<ct_common::ctwrap::mesh::MeshPq<'_>>,
+    rekey: Option<crate::mesh_pq::RekeyLimits>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    P: AsyncRead + AsyncWrite + Unpin,
+{
     // #248: count every wire byte this session moves, handshake included — real traffic
     // either way, and simpler than carving the handshake out. Shadows send/recv with
     // counting wrappers for the rest of this function; noise_pump and a2a_initiate/
@@ -393,9 +418,23 @@ where
     const A2A_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     let handshake_started = std::time::Instant::now();
     let handshake = async {
+        if let Some(pq) = &pq {
+            let initiate = matches!(role, ChannelRole::Initiate);
+            return crate::mesh_pq::channel_handshake(
+                &mut send,
+                &mut recv,
+                initiate,
+                own_noise_private,
+                peer_noise_public,
+                pq,
+                "channel session",
+            )
+            .await;
+        }
+        let classic = ct_common::ctwrap::mesh::MeshSuite::Classic;
         match role {
             ChannelRole::Initiate => {
-                a2a_initiate(&mut send, &mut recv, own_noise_private, peer_noise_public).await
+                a2a_initiate(&mut send, &mut recv, own_noise_private, peer_noise_public).await.map(|t| (t, classic))
             }
             // ct-agent#35: was the plain, unverified `a2a_respond` -- the caller had already
             // attestation-verified `peer_noise_public` (run_channel_join_with_admission,
@@ -403,11 +442,13 @@ where
             // nothing about who it was talking to at the Noise layer. `a2a_respond_verified`
             // refuses the session if the live peer's static key doesn't match.
             ChannelRole::Accept => {
-                a2a_respond_verified(&mut send, &mut recv, own_noise_private, peer_noise_public).await
+                a2a_respond_verified(&mut send, &mut recv, own_noise_private, peer_noise_public)
+                    .await
+                    .map(|t| (t, classic))
             }
         }
     };
-    let session = tokio::time::timeout(A2A_HANDSHAKE_TIMEOUT, handshake)
+    let (session, suite) = tokio::time::timeout(A2A_HANDSHAKE_TIMEOUT, handshake)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "a2a Noise_IK handshake timed out (#126)"))?
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -459,6 +500,9 @@ where
     // session that runs inside a grant-end record (forward, one-shot and serve sessions).
     let (failed_tx, mut failed_rx) = tokio::sync::oneshot::channel();
     let write_failed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    // A session under ct-e2e/1 ends at its rekey limit (mesh_pq.rs); any other passes through.
+    let rekey = rekey.filter(|_| suite == ct_common::ctwrap::mesh::MeshSuite::CtE2e1);
+    let local = crate::mesh_pq::RekeyLocal::new(local, rekey);
     let local = LocalFailSignal { inner: local, failed: Some(failed_tx), write_failed: write_failed.clone() };
     let grant_end = super::peer_grant::current_grant_end_record();
     let grant_end_signal = async {

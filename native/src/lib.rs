@@ -38,6 +38,7 @@ pub mod ladder;
 pub mod local_auth;
 pub mod login;
 pub mod masque;
+pub mod mesh_pq;
 pub mod identity;
 pub mod manifest_run;
 pub mod observe;

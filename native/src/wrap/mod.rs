@@ -88,7 +88,21 @@ mod isolation {
                 _ => assert_eq!(uses, 0, "{name} refers to the ct-wrap module"),
             }
             if name != "lib.rs" && name != "main.rs" {
-                assert!(!text.contains("ctwrap"), "{name} uses the ct-wrap cryptography");
+                // Profile mesh-pq (decision 23) is the one other user of the cryptography: the
+                // suite for mesh channel sessions and tunnels lives in `mesh_pq.rs`, and the
+                // channel session asks `ct_common::ctwrap::mesh` which suite the first frame
+                // names. It is off unless a node is configured for it; that an unconfigured
+                // node stays on the recorded classic transcript is what the golden test of
+                // the mesh plane and `mesh_pq_tests.rs` hold. These files, these modules, and
+                // no other: anything else is the rule as it was.
+                let allowed: &[&str] = match name.as_str() {
+                    "mesh_pq.rs" | "mesh_pq_tests.rs" => &["ctwrap::mesh", "ctwrap::e2e", "ctwrap::mlkem"],
+                    "channel_run/session.rs" => &["ctwrap::mesh"],
+                    _ => &[],
+                };
+                let rest = allowed.iter().fold(text.clone(), |t, module| t.replace(module, ""));
+                assert!(!rest.contains("ctwrap"), "{name} uses the ct-wrap cryptography");
+                assert!(!text.contains("crate::wrap"), "{name} reaches into the ct-wrap module");
             }
         }
     }

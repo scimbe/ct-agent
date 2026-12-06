@@ -72,6 +72,9 @@ pub const DIRECT_LEGACY_SERVED: &str = "direct_legacy_served";
 /// name the admitted peer (#292, rate-limited), and `{state: grant_ended, reason}` when the grant
 /// that authorized a running session expired or was revoked.
 pub const CHANNEL_SESSION: &str = "channel_session";
+/// Which end-to-end suite a session or tunnel runs under profile `mesh-pq` (`mesh_pq.rs`).
+/// Only emitted by a process whose CT_MESH_E2E or CT_TUNNEL_E2E is not `classic`.
+pub const MESH_PQ_SESSION: &str = "mesh_pq_session";
 /// `{tool, ok}`: a `bridge/*` tool was invoked (refusals count as `ok=false`).
 pub const BRIDGE_CALL: &str = "bridge_call";
 /// `{status}`: a manifest activation finished (`ok`, `rejected`, `failed`).

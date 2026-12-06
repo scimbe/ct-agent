@@ -1689,49 +1689,65 @@ where
     // whichever one the Client pinned. A completed handshake is an opened
     // tunnel; a failed one increments the failure counter.
     let started = Instant::now();
-    let m1 = match read_frame(&mut recv).await {
-        Ok(m) => m,
+    // Profile mesh-pq (mesh_pq.rs): with CT_TUNNEL_E2E unset this is `read_frame` and the
+    // classic handshake below, unchanged. Otherwise a client that opens with the ct-e2e/1
+    // preamble gets the whole hybrid handshake here, direct-token check included.
+    let opening = crate::mesh_pq::read_tunnel_opening(&mut send, &mut recv, origin_keys, |payload| {
+        check_direct_token(direct_policy, payload).is_ok()
+    })
+    .await;
+    let opening = match opening {
+        Ok(opening) => opening,
         Err(e) => {
             metrics.tunnels_failed.inc();
             return Err(e);
         }
     };
-    let (mut hs, hs_payload) = match origin_handshake_any_with_payload(origin_keys, &m1) {
-        Some(x) => x,
-        None => {
-            metrics.tunnels_failed.inc();
-            return Err("no origin identity matched the client handshake".into());
-        }
-    };
-    // #45 slice 1: on the direct path the message-1 payload must name this
-    // tunnel's RoutingToken (a token-less pre-#45 client is refused unless the
-    // operator opted out with CT_DIRECT_REQUIRE_TOKEN=0, #291). Decided before
-    // message 2 goes out, so a refused client gets no session and the Origin is
-    // never dialed.
-    if let Err(refused) = check_direct_token(direct_policy, &hs_payload) {
-        metrics.tunnels_failed.inc();
-        return Err(refused.into());
-    }
-    let write_msg2 = async {
-        let n = hs.write_message(&[], &mut buf)?;
-        send.write_all(&frame(&buf[..n])).await?;
-        send.flush().await?;
-        Ok::<(), BoxError>(())
-    }
-    .await;
-    if let Err(e) = write_msg2 {
-        metrics.tunnels_failed.inc();
-        return Err(e);
-    }
-    let mut transport = match hs.into_transport_mode() {
-        Ok(t) => {
+    let mut transport = match opening {
+        crate::mesh_pq::TunnelOpening::Pq(transport) => {
             metrics.observe_handshake(started.elapsed());
             metrics.tunnels_opened.inc();
-            t
+            transport
         }
-        Err(e) => {
-            metrics.tunnels_failed.inc();
-            return Err(e.into());
+        crate::mesh_pq::TunnelOpening::Classic(m1) => {
+            let (mut hs, hs_payload) = match origin_handshake_any_with_payload(origin_keys, &m1) {
+                Some(x) => x,
+                None => {
+                    metrics.tunnels_failed.inc();
+                    return Err("no origin identity matched the client handshake".into());
+                }
+            };
+            // #45 slice 1: on the direct path the message-1 payload must name this
+            // tunnel's RoutingToken (a token-less pre-#45 client is refused unless the
+            // operator opted out with CT_DIRECT_REQUIRE_TOKEN=0, #291). Decided before
+            // message 2 goes out, so a refused client gets no session and the Origin is
+            // never dialed.
+            if let Err(refused) = check_direct_token(direct_policy, &hs_payload) {
+                metrics.tunnels_failed.inc();
+                return Err(refused.into());
+            }
+            let write_msg2 = async {
+                let n = hs.write_message(&[], &mut buf)?;
+                send.write_all(&frame(&buf[..n])).await?;
+                send.flush().await?;
+                Ok::<(), BoxError>(())
+            }
+            .await;
+            if let Err(e) = write_msg2 {
+                metrics.tunnels_failed.inc();
+                return Err(e);
+            }
+            match hs.into_transport_mode() {
+                Ok(t) => {
+                    metrics.observe_handshake(started.elapsed());
+                    metrics.tunnels_opened.inc();
+                    t
+                }
+                Err(e) => {
+                    metrics.tunnels_failed.inc();
+                    return Err(e.into());
+                }
+            }
         }
     };
 
@@ -1811,15 +1827,24 @@ where
     // See serve_noise_stream_with_policy: the handshake is bounded on the direct path.
     let mut send = PreAuth::new(send, preauth_deadline);
     let mut recv = PreAuth::new(recv, preauth_deadline);
-    let m1 = read_frame(&mut recv).await?;
-    let (mut hs, hs_payload) = origin_handshake_any_with_payload(origin_keys, &m1)
-        .ok_or("no origin identity matched the client handshake")?;
-    // #45 slice 1: see serve_noise_stream_with_policy -- refused before message 2.
-    check_direct_token(direct_policy, &hs_payload)?;
-    let n = hs.write_message(&[], &mut hbuf)?;
-    send.write_all(&frame(&hbuf[..n])).await?;
-    send.flush().await?;
-    let transport = hs.into_transport_mode()?;
+    // Profile mesh-pq: see serve_noise_stream_with_policy.
+    let opening = crate::mesh_pq::read_tunnel_opening(&mut send, &mut recv, origin_keys, |payload| {
+        check_direct_token(direct_policy, payload).is_ok()
+    })
+    .await?;
+    let transport = match opening {
+        crate::mesh_pq::TunnelOpening::Pq(transport) => transport,
+        crate::mesh_pq::TunnelOpening::Classic(m1) => {
+            let (mut hs, hs_payload) = origin_handshake_any_with_payload(origin_keys, &m1)
+                .ok_or("no origin identity matched the client handshake")?;
+            // #45 slice 1: see serve_noise_stream_with_policy -- refused before message 2.
+            check_direct_token(direct_policy, &hs_payload)?;
+            let n = hs.write_message(&[], &mut hbuf)?;
+            send.write_all(&frame(&hbuf[..n])).await?;
+            send.flush().await?;
+            hs.into_transport_mode()?
+        }
+    };
     send.lift();
     recv.lift();
 
