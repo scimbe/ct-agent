@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Protected connection</title>
+<link rel="stylesheet" href="/.ct-wrap/shell.css" integrity="@SRI:shell.css@">
+</head>
+<body>
+<main>
+<h1>Protected connection</h1>
+<p id="state" role="status">Starting.</p>
+<p id="detail" class="detail" hidden></p>
+<dl id="facts" hidden>
+<dt>Channel fingerprint</dt><dd id="fingerprint"></dd>
+<dt>Access valid until</dt><dd id="expires"></dd>
+<dt>Session</dt><dd id="session"></dd>
+<dt>Build</dt><dd id="build"></dd>
+</dl>
+<form id="invite" hidden>
+<label for="code">Invitation code</label>
+<input id="code" name="code" type="password" autocomplete="off" spellcheck="false" required>
+<button type="submit">Connect</button>
+</form>
+<p id="actions" hidden>
+<a id="open" href="/">Open the application</a>
+<button id="forget" type="button">Sign this browser out and delete its keys</button>
+</p>
+<p class="note">The application behind this page is reached through an end-to-end protected channel
+(X25519 and ML-KEM-768 together). This page and its code are delivered by the provider of the application.</p>
+</main>
+<script src="/.ct-wrap/ct-wrap-wasm.js" integrity="@SRI:ct-wrap-wasm.js@"></script>
+<script src="/.ct-wrap/ct-wrap.js" integrity="@SRI:ct-wrap.js@"></script>
+<script src="/.ct-wrap/shell.js" integrity="@SRI:shell.js@"></script>
+</body>
+</html>

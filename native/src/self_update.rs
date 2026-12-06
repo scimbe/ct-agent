@@ -52,8 +52,13 @@
 //! forever" for "silently stopped after the next update" -- also bad, just
 //! differently. Off by default, and its own startup notice says so.
 
+mod swap;
+mod version;
+
 use crate::codec::hex_encode;
+use crate::wrap::release::PublicKey as HybridPublicKey;
 use std::collections::BTreeMap;
+use version::Version;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -63,7 +68,29 @@ use sha2::{Digest, Sha256};
 
 /// The GitHub API endpoint this checks against. A plain, unauthenticated GET
 /// -- no token needed, same rate limits any anonymous release-checker has.
-const RELEASES_API: &str = "https://api.github.com/repos/scimbe/ct-agent/releases/latest";
+const RELEASES_API: &str = "https://api.github.com/repos/scimbe/ct-agent/releases";
+
+/// Env override of [`RELEASES_API`] for a private release stream (a mirror that answers
+/// `<url>/latest` and `<url>?per_page=N` like GitHub does). What is installed from it is
+/// still held to the pinned release keys.
+pub(crate) const RELEASES_API_ENV: &str = "CT_AGENT_RELEASES_API";
+
+/// Env override of [`RELEASE_DOWNLOAD_ROOT`], for the same private release stream.
+pub(crate) const RELEASE_ROOT_ENV: &str = "CT_AGENT_RELEASE_ROOT";
+
+/// The value of an endpoint override: an http(s) URL without a trailing slash, or the default.
+fn endpoint(env: &str, default: &str) -> Result<String, String> {
+    match std::env::var(env) {
+        Ok(v) if !v.trim().is_empty() => {
+            let v = v.trim().trim_end_matches('/');
+            if !(v.starts_with("https://") || v.starts_with("http://")) {
+                return Err(format!("{env} must be an http(s) URL"));
+            }
+            Ok(v.to_string())
+        }
+        _ => Ok(default.to_string()),
+    }
+}
 
 /// Where a release's assets are downloaded from: `<base>/<tag>/<asset>` is the binary,
 /// `<asset>.sha256` its checksum. Always the tag the check decided on, never `latest/download`:
@@ -72,12 +99,18 @@ const RELEASES_API: &str = "https://api.github.com/repos/scimbe/ct-agent/release
 const RELEASE_DOWNLOAD_ROOT: &str = "https://github.com/scimbe/ct-agent/releases/download";
 
 /// The download base for release `tag`. The tag comes from an unauthenticated API response and
-/// becomes a URL path segment, so only a plain version tag (`v` + digits and dots) is accepted.
+/// becomes a URL path segment, so only a version tag is accepted: `v` + MAJOR.MINOR.PATCH,
+/// optionally with a pre-release part of letters, digits and dots (`v0.9.0-ctwrap.rc.1`).
+#[cfg(test)]
 fn release_download_base(tag: &str) -> Result<String, String> {
-    if parse_version(tag).is_none() || !tag.starts_with('v') {
-        return Err(format!("refusing to download release {tag:?}: not a plain vMAJOR.MINOR.PATCH tag"));
+    release_download_base_at(RELEASE_DOWNLOAD_ROOT, tag)
+}
+
+fn release_download_base_at(root: &str, tag: &str) -> Result<String, String> {
+    if Version::parse(tag).is_none() || !tag.starts_with('v') {
+        return Err(format!("refusing to download release {tag:?}: not a vMAJOR.MINOR.PATCH[-PRE] tag"));
     }
-    Ok(format!("{RELEASE_DOWNLOAD_ROOT}/{tag}"))
+    Ok(format!("{}/{tag}", root.trim_end_matches('/')))
 }
 
 /// Hard ceiling on a downloaded release asset (256 MiB). A real `ct-agent`
@@ -142,6 +175,46 @@ pub(crate) const RELEASE_SIGNING_PUBKEYS: &[&str] = &[
 /// [`RELEASE_SIGNING_PUBKEYS`] -- a private release stream cannot be signed by
 /// the upstream key, so trusting both would be meaningless.
 pub(crate) const RELEASE_PUBKEY_ENV: &str = "CT_AGENT_RELEASE_PUBKEY";
+
+/// The release manifest under the hybrid signature (Ed25519 and ML-DSA-65), in the text form
+/// of [`crate::wrap::release`]: one line per artifact with its SHA-256 and size.
+pub(crate) const HYBRID_MANIFEST_NAME: &str = "release-manifest.hybrid";
+
+/// Its signature: hex of the hybrid signature over the exact bytes of the manifest.
+pub(crate) const HYBRID_MANIFEST_SIG_NAME: &str = "release-manifest.hybrid.sig";
+
+/// Pinned hybrid release keys (hex of the encoded public key: Ed25519 and ML-DSA-65), one
+/// per line in `native/release-keys/hybrid.pub`; lines starting with `#` are comments. Two
+/// keys are listed only during a rotation.
+///
+/// With a key pinned here, `ct-agent update` installs a release only if its
+/// `release-manifest.hybrid` verifies under BOTH signatures of one pinned key and lists the
+/// downloaded asset with this size and digest -- in addition to the checks above, which stay
+/// as they are. A release without that manifest (every release before the first one this
+/// pipeline signed that way) is refused: stripping the manifest must not be a way around it.
+const RELEASE_HYBRID_PUBKEYS: &str = include_str!("../release-keys/hybrid.pub");
+
+/// Env override for a private build that signs its own releases: one hybrid public key as
+/// hex. When set (non-empty) it REPLACES the pinned hybrid keys.
+pub(crate) const RELEASE_HYBRID_PUBKEY_ENV: &str = "CT_AGENT_RELEASE_HYBRID_PUBKEY";
+
+fn decode_hybrid_pubkey_hex(hex: &str) -> Result<HybridPublicKey, String> {
+    crate::wrap::release::decode_public_key(hex)
+}
+
+/// The keys in the text of `hybrid.pub`.
+fn parse_hybrid_pubkeys(text: &str) -> Result<Vec<HybridPublicKey>, String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| decode_hybrid_pubkey_hex(l).map_err(|e| format!("compiled-in hybrid release key: {e}")))
+        .collect()
+}
+
+/// The hybrid release keys this build trusts (pinned, or the env override).
+pub fn pinned_hybrid_keys() -> Result<Vec<HybridPublicKey>, String> {
+    ProvenancePolicy::hybrid_from_lookup(RELEASE_HYBRID_PUBKEYS, |k| std::env::var(k).ok())
+}
 
 /// Join the release download base and an asset name into the asset's URL.
 fn download_url(base_url: &str, asset_name: &str) -> String {
@@ -225,25 +298,23 @@ fn asset_name_for_platform(os: &str, arch: &str) -> Result<String, String> {
     Ok(format!("ct-agent-{os_name}-{arch_name}{ext}"))
 }
 
-/// `v0.7.12` / `0.7.12` as numeric components; `None` for anything else (a pre-release suffix,
-/// an empty or non-numeric component, a stray character).
-fn parse_version(v: &str) -> Option<Vec<u64>> {
-    let v = v.strip_prefix('v').unwrap_or(v);
-    v.split('.')
-        .map(|p| if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) { p.parse().ok() } else { None })
-        .collect()
-}
-
-/// Strip a `v` prefix (release tags are `v0.7.12`; `CARGO_PKG_VERSION` is
-/// `0.7.12`) and compare as dotted numeric components -- not a string
-/// compare, which would sort "0.7.9" ahead of "0.7.12" lexicographically.
-/// A candidate that is not a plain numeric version is never newer: `v1.0.0-rc1` used to read as
-/// `1.0.0` and `vX.9` as `0.9`, so an odd tag could be installed over a real release.
+/// Whether release `candidate` (`v0.7.12`) is newer than the running `current`
+/// (`CARGO_PKG_VERSION`), compared as versions -- not as strings, which would sort "0.7.9"
+/// ahead of "0.7.12". The candidate of this check is what the releases API calls the latest
+/// release, and that is never a pre-release: a candidate with a pre-release part, or one that
+/// is no version at all, is never newer (`v1.0.0-rc1` used to read as `1.0.0` and `vX.9` as
+/// `0.9`, so an odd tag could be installed over a real release). The running build may be a
+/// candidate itself: `0.9.0-ctwrap.rc.1` is older than `v0.9.0` and newer than `v0.8.1`.
 fn version_is_newer(current: &str, candidate: &str) -> bool {
-    match (parse_version(current), parse_version(candidate)) {
-        (Some(current), Some(candidate)) => candidate > current,
+    match (Version::parse(current), Version::parse(candidate)) {
+        (Some(current), Some(candidate)) => candidate.is_stable() && candidate > current,
         _ => false,
     }
+}
+
+/// The asset of this process's own platform.
+fn platform_asset_name() -> Result<String, String> {
+    asset_name_for_platform(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Check the releases API and decide whether an update is available. Pure
@@ -252,19 +323,11 @@ fn version_is_newer(current: &str, candidate: &str) -> bool {
 /// pure function.
 pub async fn check_latest(current_version: &str) -> Result<UpdateCheck, String> {
     let client = http_client(current_version)?;
-    let resp = client
-        .get(RELEASES_API)
-        .send()
-        .await
-        .map_err(|e| format!("GET {RELEASES_API}: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("GET {RELEASES_API}: HTTP {}", resp.status()));
-    }
-    let body = read_body_capped(resp, RELEASES_API, MAX_MANIFEST_BYTES).await?;
-    let body = String::from_utf8(body).map_err(|e| format!("GET {RELEASES_API}: non-UTF-8 body: {e}"))?;
+    let url = format!("{}/latest", endpoint(RELEASES_API_ENV, RELEASES_API)?);
+    let body = api_get(&client, &url).await?;
     let latest_version =
         extract_tag_name(&body).ok_or_else(|| "no tag_name in the releases API response".to_string())?;
-    let asset_name = asset_name_for_platform(std::env::consts::OS, std::env::consts::ARCH)?;
+    let asset_name = platform_asset_name()?;
     Ok(UpdateCheck {
         update_available: version_is_newer(current_version, &latest_version),
         current_version: current_version.to_string(),
@@ -272,6 +335,19 @@ pub async fn check_latest(current_version: &str) -> Result<UpdateCheck, String> 
         asset_name,
     })
 }
+
+async fn api_get(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    let resp = client.get(url).send().await.map_err(|e| format!("GET {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GET {url}: HTTP {}", resp.status()));
+    }
+    let body = read_body_capped(resp, url, MAX_API_BYTES).await?;
+    String::from_utf8(body).map_err(|e| format!("GET {url}: non-UTF-8 body: {e}"))
+}
+
+/// Ceiling on a releases API response (a page of 30 releases with all their assets is
+/// around 1 MiB).
+const MAX_API_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Decode exactly 64 hex chars into 32 bytes, naming what's wrong otherwise
 /// (`what` says which kind of value it was: a digest, a public key). Only a
@@ -311,6 +387,10 @@ pub enum ProvenanceOutcome {
     /// A pinned key exists, the release manifest's signature verified against
     /// it, and the asset hashed to the manifest's entry.
     Verified,
+    /// As [`Self::Verified`], and the hybrid release manifest verified under both of its
+    /// signatures (Ed25519 and ML-DSA-65) against a pinned hybrid key and lists the asset
+    /// with this size and digest.
+    VerifiedHybrid,
     /// The release publishes a manifest but this build pins no key, so only
     /// the per-asset `.sha256` was checked.
     UnverifiedNoKey,
@@ -326,6 +406,9 @@ impl ProvenanceOutcome {
     pub fn describe(self) -> &'static str {
         match self {
             Self::Verified => "provenance verified (signed release manifest, pinned key)",
+            Self::VerifiedHybrid => {
+                "provenance verified (release manifest signed with Ed25519 and ML-DSA-65, pinned keys; digest and size match)"
+            }
             Self::UnverifiedNoKey => "checksum only (release manifest present but no release key pinned)",
             Self::NotProvided => "checksum only (release publishes no manifest)",
             Self::Skipped => "UNVERIFIED (CT_AGENT_UPDATE_SKIP_VERIFY)",
@@ -395,6 +478,7 @@ impl ReleaseManifest {
 #[derive(Debug, Clone)]
 pub(crate) struct ProvenancePolicy {
     keys: Vec<VerifyingKey>,
+    hybrid: Vec<HybridPublicKey>,
 }
 
 impl ProvenancePolicy {
@@ -406,12 +490,35 @@ impl ProvenancePolicy {
 
     /// Trust exactly these keys.
     pub(crate) fn with_keys(keys: Vec<VerifyingKey>) -> Self {
-        Self { keys }
+        Self { keys, hybrid: Vec::new() }
+    }
+
+    /// Additionally require the hybrid release manifest under one of these keys.
+    pub(crate) fn with_hybrid_keys(mut self, hybrid: Vec<HybridPublicKey>) -> Self {
+        self.hybrid = hybrid;
+        self
+    }
+
+    /// Whether a release must carry a hybrid manifest to be installed.
+    pub(crate) fn requires_hybrid(&self) -> bool {
+        !self.hybrid.is_empty()
     }
 
     /// [`RELEASE_SIGNING_PUBKEYS`] unless [`RELEASE_PUBKEY_ENV`] overrides it.
     pub(crate) fn from_env() -> Result<Self, String> {
-        Self::from_lookup(RELEASE_SIGNING_PUBKEYS, |k| std::env::var(k).ok())
+        let lookup = |k: &str| std::env::var(k).ok();
+        Ok(Self::from_lookup(RELEASE_SIGNING_PUBKEYS, lookup)?.with_hybrid_keys(Self::hybrid_from_lookup(RELEASE_HYBRID_PUBKEYS, lookup)?))
+    }
+
+    /// The hybrid keys: the pinned ones unless [`RELEASE_HYBRID_PUBKEY_ENV`] replaces them. A
+    /// malformed key is an error, never "no key".
+    pub(crate) fn hybrid_from_lookup(pinned: &str, f: impl Fn(&str) -> Option<String>) -> Result<Vec<HybridPublicKey>, String> {
+        if let Some(v) = f(RELEASE_HYBRID_PUBKEY_ENV) {
+            if !v.trim().is_empty() {
+                return Ok(vec![decode_hybrid_pubkey_hex(&v).map_err(|e| format!("{RELEASE_HYBRID_PUBKEY_ENV}: {e}"))?]);
+            }
+        }
+        parse_hybrid_pubkeys(pinned)
     }
 
     /// Resolve from an explicit constant slice and a variable lookup (testable
@@ -555,6 +662,62 @@ pub(crate) fn evaluate_provenance(
         ));
     }
     Ok((ProvenanceOutcome::Verified, digest))
+}
+
+/// Fetch `<base_url>/release-manifest.hybrid` and its `.sig`. `Ok(None)`: the release has no
+/// hybrid manifest (HTTP 404 on either file).
+pub(crate) async fn fetch_hybrid_manifest(client: &reqwest::Client, base_url: &str) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    for name in [HYBRID_MANIFEST_NAME, HYBRID_MANIFEST_SIG_NAME] {
+        let url = download_url(base_url, name);
+        let resp = client.get(&url).send().await.map_err(|e| format!("GET {url}: {e}"))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(format!("GET {url}: HTTP {status}"));
+        }
+        out.push(read_body_capped(resp, &url, MAX_MANIFEST_BYTES).await?);
+    }
+    let sig = out.pop().unwrap_or_default();
+    Ok(Some((out.pop().unwrap_or_default(), sig)))
+}
+
+/// What the hybrid release manifest says the download must be: its size and SHA-256.
+///
+/// The manifest MUST be present, MUST verify under both signatures of one pinned hybrid key,
+/// MUST be for `expected_tag` and MUST list `asset_name`. Any deviation refuses the update.
+pub(crate) fn evaluate_hybrid(
+    keys: &[HybridPublicKey],
+    fetched: Option<(&[u8], &[u8])>,
+    expected_tag: &str,
+    asset_name: &str,
+) -> Result<([u8; 32], u64), String> {
+    let (manifest, sig) = fetched.ok_or_else(|| {
+        format!(
+            "a hybrid release key is pinned but release {expected_tag} publishes no {HYBRID_MANIFEST_NAME} with \
+             its signature -- refusing (either the release predates hybrid signatures or the manifest was \
+             stripped); to return to the binary installed before, use `ct-agent update --rollback`"
+        )
+    })?;
+    let text = std::str::from_utf8(manifest).map_err(|_| format!("{HYBRID_MANIFEST_NAME} is not UTF-8 -- refusing"))?;
+    let sig = std::str::from_utf8(sig).map_err(|_| format!("{HYBRID_MANIFEST_SIG_NAME} is not UTF-8 -- refusing"))?;
+    let manifest = crate::wrap::release::verify(text, sig, keys)
+        .map_err(|e| format!("{HYBRID_MANIFEST_NAME}: {e} (Ed25519 and ML-DSA-65 must both verify under a pinned key) -- refusing"))?;
+    if Some(manifest.version.as_str()) != expected_tag.strip_prefix('v') {
+        return Err(format!(
+            "{HYBRID_MANIFEST_NAME} is for version {} but the release being installed is {expected_tag} -- refusing",
+            manifest.version
+        ));
+    }
+    let entry = manifest.artifacts.iter().find(|a| a.name == asset_name).ok_or_else(|| {
+        format!(
+            "{HYBRID_MANIFEST_NAME} has no entry for {asset_name} (it lists: {}) -- refusing",
+            manifest.artifacts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+        )
+    })?;
+    Ok((entry.sha256, entry.size))
 }
 
 /// Parse the published `.sha256` file and return the digest for `asset_name`.
@@ -711,13 +874,31 @@ pub(crate) async fn download_verified(
     provenance: &ProvenancePolicy,
     max_bytes: u64,
 ) -> Result<(Vec<u8>, ProvenanceOutcome), String> {
+    let mut expected_size = None;
     let (expected, outcome) = match policy {
         ChecksumPolicy::Require => {
             let per_asset = fetch_expected_sha256(client, base_url, asset_name).await?;
             let fetched = fetch_release_manifest(client, base_url).await?;
             let fetched_ref = fetched.as_ref().map(|(m, s)| (m.as_slice(), s.as_deref()));
-            let (outcome, digest) =
+            let (mut outcome, digest) =
                 evaluate_provenance(provenance, fetched_ref, expected_tag, asset_name, &per_asset)?;
+            if provenance.requires_hybrid() {
+                let hybrid = fetch_hybrid_manifest(client, base_url).await?;
+                let hybrid_ref = hybrid.as_ref().map(|(m, s)| (m.as_slice(), s.as_slice()));
+                let (hybrid_digest, size) = evaluate_hybrid(&provenance.hybrid, hybrid_ref, expected_tag, asset_name)?;
+                if hybrid_digest != digest {
+                    return Err(format!(
+                        "{asset_name}.sha256 ({}..) disagrees with the signed {HYBRID_MANIFEST_NAME} entry ({}..) -- refusing",
+                        hex_encode(&digest[..8]),
+                        hex_encode(&hybrid_digest[..8])
+                    ));
+                }
+                if size > max_bytes {
+                    return Err(format!("{HYBRID_MANIFEST_NAME} lists {asset_name} with {size} bytes, over the {max_bytes}-byte download cap -- refusing"));
+                }
+                expected_size = Some(size);
+                outcome = ProvenanceOutcome::VerifiedHybrid;
+            }
             (Some(digest), outcome)
         }
         ChecksumPolicy::Skip => {
@@ -734,7 +915,15 @@ pub(crate) async fn download_verified(
     if !resp.status().is_success() {
         return Err(format!("GET {url}: HTTP {}", resp.status()));
     }
-    let body = read_body_capped(resp, &url, max_bytes).await?;
+    let body = read_body_capped(resp, &url, expected_size.unwrap_or(max_bytes)).await?;
+    if let Some(size) = expected_size {
+        if body.len() as u64 != size {
+            return Err(format!(
+                "{url}: {} bytes arrived, the signed {HYBRID_MANIFEST_NAME} lists {size} (an interrupted download?) -- refusing to install it",
+                body.len()
+            ));
+        }
+    }
     if let Some(expected) = &expected {
         verify_sha256(&body, expected).map_err(|e| format!("{url}: {e} -- refusing to install it"))?;
     }
@@ -772,7 +961,7 @@ pub(crate) async fn download_verified(
 pub async fn perform_update(check: &UpdateCheck) -> Result<(PathBuf, ProvenanceOutcome), String> {
     let current_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let provenance = ProvenancePolicy::from_env()?;
-    let base = release_download_base(&check.latest_version)?;
+    let base = release_download_base_at(&endpoint(RELEASE_ROOT_ENV, RELEASE_DOWNLOAD_ROOT)?, &check.latest_version)?;
     perform_update_into(
         check,
         &current_exe,
@@ -811,44 +1000,11 @@ pub(crate) async fn perform_update_into(
     )
     .await?;
 
-    // Only a verified download gets this far; nothing above touched the disk.
-    match std::fs::remove_file(&tmp_path) {
-        Ok(()) => eprintln!("ct-agent: removed stale {tmp_path:?} left behind by an earlier interrupted update"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("removing stale {tmp_path:?}: {e}")),
-    }
-    // Synced before the rename: a power loss must not leave a zero-length binary at the
-    // exe path, which the supervisor would then crash-loop on with no remote recovery.
-    crate::secret_file::write_durable(&tmp_path, &bytes).map_err(|e| format!("writing {tmp_path:?}: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod {tmp_path:?}: {e}"))?;
-        std::fs::rename(&tmp_path, current_exe).map_err(|e| format!("replacing {current_exe:?}: {e}"))?;
-        crate::secret_file::sync_parent_dir(current_exe).map_err(|e| format!("syncing {current_exe:?}: {e}"))?;
-    }
+    // Only a verified download gets this far; nothing above touched the disk. The binary
+    // being replaced stays beside the new one as `<exe>.previous` (`update --rollback`).
     #[cfg(windows)]
-    {
-        let old_path = dir.join(format!("{}.old", check.asset_name));
-        let _ = std::fs::remove_file(&old_path); // best-effort cleanup of a PRIOR update's leftover
-        std::fs::rename(current_exe, &old_path)
-            .map_err(|e| format!("renaming the running exe aside ({current_exe:?} -> {old_path:?}): {e}"))?;
-        // ct-agent#362: if this second rename fails (antivirus lock, sharing violation),
-        // `current_exe` is now empty -- the process stays running, but the next restart
-        // finds no binary. Best-effort roll the first rename back before reporting the
-        // error, and say in the message whether that rollback actually succeeded.
-        if let Err(e) = std::fs::rename(&tmp_path, current_exe) {
-            return Err(match std::fs::rename(&old_path, current_exe) {
-                Ok(()) => format!("installing the new exe at {current_exe:?}: {e} (rolled back: the old exe is back in place)"),
-                Err(rollback_err) => format!(
-                    "installing the new exe at {current_exe:?}: {e} (rollback ALSO failed: {rollback_err} -- \
-                     the old exe is still at {old_path:?}, nothing is at {current_exe:?}; move it back manually)"
-                ),
-            });
-        }
-    }
+    let _ = std::fs::remove_file(dir.join(format!("{}.old", check.asset_name))); // where builds up to 0.8.1 kept it
+    swap::install(current_exe, &tmp_path, &bytes, &check.current_version)?;
 
     Ok((current_exe.to_path_buf(), outcome))
 }
@@ -884,6 +1040,238 @@ pub async fn run_update(current_version: &str) -> Result<(), String> {
         outcome.describe()
     );
     crate::events::emit(crate::events::UPDATE_APPLIED, serde_json::json!({ "version": check.latest_version }));
+    Ok(())
+}
+
+/// `ct-agent update --help`.
+pub const UPDATE_USAGE: &str = "\
+USAGE:
+    ct-agent update                       Install the latest release, if it is newer
+    ct-agent update --version <V>         Install exactly release V (0.9.0-ctwrap.rc.1 or v0.9.0-ctwrap.rc.1),
+                                          also a candidate and also an older one
+    ct-agent update --channel <C>         Install the newest release of a channel:
+                                            stable   the latest release (the default)
+                                            ct-wrap  the newest of the releases and the ct-wrap candidates
+    ct-agent update --version <V> --reinstall
+                                          Install V again although it is running (fetches,
+                                          verifies and swaps like any update)
+    ct-agent update --check [...]         Only say what would be installed
+    ct-agent update --rollback            Put back the binary the last update replaced
+    ct-agent self-update ...              The same command under another name
+
+Nothing is installed without this command: there is no update on start, and the background
+check (CT_AGENT_AUTO_UPDATE=1) is off unless it is switched on and follows the latest release
+only, never a candidate.
+
+Every download is checked before a byte is written: the asset must match its published
+SHA-256, the release manifest must be signed by the pinned release key, and -- in a build that
+pins a hybrid release key -- the hybrid manifest must verify under Ed25519 AND ML-DSA-65 and
+list the asset with this size and digest. The new binary takes the place of the old one in one
+rename; the old one stays beside it as <binary>.previous until the next update, and
+`--rollback` exchanges the two. Restart the agent to run what was installed.
+
+Private release stream: CT_AGENT_RELEASES_API, CT_AGENT_RELEASE_ROOT, CT_AGENT_RELEASE_PUBKEY,
+CT_AGENT_RELEASE_HYBRID_PUBKEY (see `ct-agent --help`).";
+
+/// A line of releases to follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Channel {
+    /// What the releases API calls the latest release.
+    Stable,
+    /// The newest of the releases and the candidates of the ct-wrap line
+    /// (`v0.9.0-ctwrap.rc.1`), so the channel moves on to the release that follows them.
+    CtWrap,
+}
+
+/// What `ct-agent update ...` was asked to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpdateRequest {
+    Latest,
+    Channel(Channel),
+    /// A release tag (`v0.9.0-ctwrap.rc.1`).
+    Version(String),
+    /// A release tag, installed even if that version is the running one.
+    Reinstall(String),
+    Rollback,
+    Help,
+}
+
+/// Parse the arguments after `update`. `Err` is a usage error (exit 64).
+pub(crate) fn parse_update_args(args: &[String]) -> Result<(UpdateRequest, bool), String> {
+    let mut request = None;
+    let mut check_only = false;
+    let mut reinstall = false;
+    let set = |r: UpdateRequest, request: &mut Option<UpdateRequest>| match request {
+        Some(_) => Err("give one of --version, --channel and --rollback".to_string()),
+        None => {
+            *request = Some(r);
+            Ok(())
+        }
+    };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value = |name: &str| inline.clone().or_else(|| it.next().cloned()).ok_or_else(|| format!("{name} needs a value"));
+        match flag {
+            "-h" | "--help" => return Ok((UpdateRequest::Help, false)),
+            "--check" => check_only = true,
+            "--reinstall" => reinstall = true,
+            "--rollback" => set(UpdateRequest::Rollback, &mut request)?,
+            "--version" => set(UpdateRequest::Version(version::tag_for(&value("--version")?)?), &mut request)?,
+            "--channel" => {
+                let channel = match value("--channel")?.as_str() {
+                    "stable" => Channel::Stable,
+                    "ct-wrap" => Channel::CtWrap,
+                    other => return Err(format!("unknown channel {other:?} (stable, ct-wrap)")),
+                };
+                set(UpdateRequest::Channel(channel), &mut request)?
+            }
+            other => return Err(format!("unknown option {other:?}")),
+        }
+    }
+    let request = match (request.unwrap_or(UpdateRequest::Latest), reinstall) {
+        (UpdateRequest::Version(tag), true) => UpdateRequest::Reinstall(tag),
+        (_, true) => return Err("--reinstall goes with --version".to_string()),
+        (request, false) => request,
+    };
+    if check_only && request == UpdateRequest::Rollback {
+        return Err("--check does not go with --rollback".to_string());
+    }
+    Ok((request, check_only))
+}
+
+/// The newest release of `channel` in a releases API listing (`GET .../releases`): drafts and
+/// tags that are no version are skipped; of the candidates only those of the channel's line
+/// count.
+pub(crate) fn newest_in_channel(listing: &str, channel: Channel) -> Result<Option<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Release {
+        tag_name: String,
+        #[serde(default)]
+        draft: bool,
+    }
+    let releases: Vec<Release> =
+        serde_json::from_str(listing).map_err(|e| format!("the releases API response is not a list of releases: {e}"))?;
+    Ok(releases
+        .into_iter()
+        .filter(|r| !r.draft && r.tag_name.starts_with('v'))
+        .filter_map(|r| Version::parse(&r.tag_name).map(|v| (v, r.tag_name)))
+        .filter(|(v, _)| v.is_stable() || (channel == Channel::CtWrap && v.pre_line() == Some(crate::wrap::release::CANDIDATE_LINE)))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, tag)| tag))
+}
+
+/// `ct-agent update [...]` / `ct-agent self-update [...]`: the process exit code.
+pub async fn command(current_version: &str, args: &[String]) -> i32 {
+    let (request, check_only) = match parse_update_args(args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("ct-agent update: {e}\n\n{UPDATE_USAGE}");
+            return 64;
+        }
+    };
+    let result = match request {
+        UpdateRequest::Help => {
+            println!("{UPDATE_USAGE}");
+            Ok(())
+        }
+        UpdateRequest::Rollback => run_rollback(current_version),
+        UpdateRequest::Latest | UpdateRequest::Channel(Channel::Stable) if !check_only => run_update(current_version).await,
+        UpdateRequest::Latest | UpdateRequest::Channel(Channel::Stable) => match check_latest(current_version).await {
+            Ok(check) if check.update_available => {
+                println!("would install {} over {} ({})", check.latest_version, check.current_version, check.asset_name);
+                Ok(())
+            }
+            Ok(check) => {
+                println!("nothing to install: {} is running, the latest release is {}", check.current_version, check.latest_version);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        UpdateRequest::Channel(channel) => run_channel_update(current_version, channel, check_only).await,
+        UpdateRequest::Version(tag) => run_install(current_version, &tag, Named::Yes, check_only).await,
+        UpdateRequest::Reinstall(tag) => run_install(current_version, &tag, Named::Again, check_only).await,
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("ct-agent update: {e}");
+            1
+        }
+    }
+}
+
+async fn run_channel_update(current_version: &str, channel: Channel, check_only: bool) -> Result<(), String> {
+    let client = http_client(current_version)?;
+    let url = format!("{}?per_page=100", endpoint(RELEASES_API_ENV, RELEASES_API)?);
+    let listing = api_get(&client, &url).await?;
+    let tag = newest_in_channel(&listing, channel)?.ok_or("the channel has no release")?;
+    run_install(current_version, &tag, Named::No, check_only).await
+}
+
+/// How the release to install was chosen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// By a channel: never the running version, never an older one.
+    No,
+    /// By `--version`: also an older one.
+    Yes,
+    /// By `--version --reinstall`: also the running one.
+    Again,
+}
+
+/// Install release `tag`. A version the operator named is installed even if it is older than
+/// the running one; a channel never goes back.
+async fn run_install(current_version: &str, tag: &str, named: Named, check_only: bool) -> Result<(), String> {
+    let target = Version::parse(tag).ok_or_else(|| format!("{tag:?} is not a release tag"))?;
+    let asset_name = platform_asset_name()?;
+    match Version::parse(current_version) {
+        Some(current) if current == target && named != Named::Again => {
+            println!("nothing to install: {current_version} is running");
+            return Ok(());
+        }
+        Some(current) if current > target && named == Named::No => {
+            println!("nothing to install: {current_version} is running, the newest release of the channel is {tag}");
+            return Ok(());
+        }
+        Some(current) if current > target => {
+            eprintln!("ct-agent: {tag} is OLDER than the running {current_version}; installing it because --version names it");
+        }
+        _ => {}
+    }
+    if check_only {
+        println!("would install {tag} over {current_version} ({asset_name})");
+        return Ok(());
+    }
+    let check = UpdateCheck {
+        current_version: current_version.to_string(),
+        latest_version: tag.to_string(),
+        update_available: true,
+        asset_name,
+    };
+    eprintln!("ct-agent: updating {current_version} -> {tag} ({})", check.asset_name);
+    let (path, outcome) = perform_update(&check).await?;
+    eprintln!(
+        "ct-agent: updated to {tag} at {path:?} [{}] -- restart the agent to run the new build; the replaced binary is kept at {:?} (`ct-agent update --rollback`)",
+        outcome.describe(),
+        swap::previous_path(&path)
+    );
+    crate::events::emit(crate::events::UPDATE_APPLIED, serde_json::json!({ "version": tag }));
+    Ok(())
+}
+
+fn run_rollback(current_version: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let done = swap::rollback(&exe, current_version)?;
+    eprintln!(
+        "ct-agent: rolled back {current_version} -> {} at {exe:?} -- restart the agent to run it; {current_version} is kept at {:?} (a second `ct-agent update --rollback` returns to it)",
+        done.now.as_deref().unwrap_or("the previous binary (version not recorded)"),
+        done.kept_at
+    );
+    crate::events::emit(crate::events::UPDATE_APPLIED, serde_json::json!({ "version": done.now, "rollback": true }));
     Ok(())
 }
 
@@ -1047,7 +1435,12 @@ mod tests {
             release_download_base("v0.7.35").unwrap(),
             "https://github.com/scimbe/ct-agent/releases/download/v0.7.35"
         );
-        for bad in ["0.7.35", "v0.7.35/../../x", "v0.7.35?x", "latest", "v1.0.0-rc1", ""] {
+        // A candidate is a release that can be named (`update --version`), so its tag is one too.
+        assert_eq!(
+            release_download_base("v0.9.0-ctwrap.rc.1").unwrap(),
+            "https://github.com/scimbe/ct-agent/releases/download/v0.9.0-ctwrap.rc.1"
+        );
+        for bad in ["0.7.35", "v0.7.35/../../x", "v0.7.35?x", "latest", "v1.0.0-rc1/..", "v1.0.0-rc1%2f", "v1.0.0+b", ""] {
             assert!(release_download_base(bad).is_err(), "{bad}");
         }
     }
@@ -1885,5 +2278,333 @@ mod tests {
 
         assert_eq!(outcome, ProvenanceOutcome::Skipped);
         assert_eq!(std::fs::read(&exe).unwrap(), NEW_BINARY);
+    }
+
+    // ---- hybrid release manifest (Ed25519 and ML-DSA-65), versions, channels ---------------
+
+    use crate::wrap::release as hybrid_release;
+    use crate::wrap::release::SigningKey as HybridSigningKey;
+
+    fn hybrid_key() -> HybridSigningKey {
+        HybridSigningKey::from_secret_bytes(&[7u8; 64])
+    }
+
+    fn other_hybrid_key() -> HybridSigningKey {
+        HybridSigningKey::from_secret_bytes(&[9u8; 64])
+    }
+
+    /// The two hybrid files of a release whose manifest lists `listed` under [`ASSET`]'s name,
+    /// for version `version`, signed by `key`.
+    fn hybrid_files(key: &HybridSigningKey, version: &str, name: &str, listed: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let manifest = hybrid_release::ReleaseManifest::build(version, 1_790_000_000, &[(name.to_string(), listed.to_vec()), (OTHER_ASSET.to_string(), b"supervisor".to_vec())]).unwrap();
+        let (text, sig) = hybrid_release::sign(&manifest, key).unwrap();
+        vec![(HYBRID_MANIFEST_NAME.to_string(), text.into_bytes()), (HYBRID_MANIFEST_SIG_NAME.to_string(), sig.into_bytes())]
+    }
+
+    /// A complete release of [`TAG`]: the asset, its checksum, the Ed25519 manifest and the
+    /// hybrid manifest, all consistent.
+    fn hybrid_signed_release(asset_bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut files = signed_release(&release_key(), asset_bytes);
+        files.extend(hybrid_files(&hybrid_key(), "9.9.9", ASSET, asset_bytes));
+        files
+    }
+
+    fn replace_file(files: &mut Vec<(String, Vec<u8>)>, name: &str, content: Option<Vec<u8>>) {
+        files.retain(|(n, _)| n != name);
+        if let Some(content) = content {
+            files.push((name.to_string(), content));
+        }
+    }
+
+    /// [`perform_update_into`] with the Ed25519 key and the hybrid key pinned.
+    async fn update_hybrid(exe: &Path, base: &str) -> Result<(PathBuf, ProvenanceOutcome), String> {
+        let policy = policy_for(&release_key()).with_hybrid_keys(vec![hybrid_key().public().clone()]);
+        perform_update_into(&check_for(ASSET), exe, base, ChecksumPolicy::Require, &policy, MAX_UPDATE_BYTES).await
+    }
+
+    fn assert_nothing_installed(dir: &Path, exe: &Path) {
+        assert_untouched(dir, exe);
+        let names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "only the binary itself may be in the directory: {names:?}");
+    }
+
+    #[tokio::test]
+    async fn hybrid_a_release_signed_by_both_algorithms_installs_and_keeps_the_previous_binary() {
+        let base = spawn_mock_release(hybrid_signed_release(NEW_BINARY), false).await;
+        let (_dir, exe) = fake_install();
+        let (_, outcome) = update_hybrid(&exe, &base).await.unwrap();
+        assert_eq!(outcome, ProvenanceOutcome::VerifiedHybrid);
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW_BINARY);
+        assert_eq!(std::fs::read(swap::previous_path(&exe)).unwrap(), OLD_BINARY, "the replaced binary is the way back");
+        assert_eq!(std::fs::read_to_string(swap::previous_version_path(&exe)).unwrap().trim(), "0.0.1");
+        let back = swap::rollback(&exe, "9.9.9").unwrap();
+        assert_eq!(back.now.as_deref(), Some("0.0.1"));
+        assert_eq!(std::fs::read(&exe).unwrap(), OLD_BINARY);
+    }
+
+    #[tokio::test]
+    async fn hybrid_a_wrong_signature_installs_nothing() {
+        // Signed by another hybrid key.
+        let mut files = hybrid_signed_release(NEW_BINARY);
+        for (name, content) in hybrid_files(&other_hybrid_key(), "9.9.9", ASSET, NEW_BINARY) {
+            replace_file(&mut files, &name, Some(content));
+        }
+        let base = spawn_mock_release(files, false).await;
+        let (dir, exe) = fake_install();
+        let err = update_hybrid(&exe, &base).await.unwrap_err();
+        assert!(err.contains("not by a trusted release key"), "{err}");
+        assert_nothing_installed(dir.path(), &exe);
+
+        // One half broken at a time: a bit in the Ed25519 signature, then one in the ML-DSA-65
+        // signature. Each alone must refuse -- a hybrid signature holds only as a whole.
+        let good = hybrid_signed_release(NEW_BINARY);
+        let sig = good.iter().find(|(n, _)| n == HYBRID_MANIFEST_SIG_NAME).unwrap().1.clone();
+        let raw = crate::wrap::release::unhex(std::str::from_utf8(&sig).unwrap().trim()).unwrap();
+        for (half, index) in [("Ed25519", 5usize), ("ML-DSA-65", 200)] {
+            let mut broken = raw.clone();
+            broken[index] ^= 1;
+            let mut files = good.clone();
+            replace_file(&mut files, HYBRID_MANIFEST_SIG_NAME, Some(format!("{}\n", hex_encode(&broken)).into_bytes()));
+            let base = spawn_mock_release(files, false).await;
+            let (dir, exe) = fake_install();
+            let err = update_hybrid(&exe, &base).await.unwrap_err();
+            assert!(err.contains("not by a trusted release key"), "{half} half broken: {err}");
+            assert_nothing_installed(dir.path(), &exe);
+        }
+
+        // The signature of another manifest (another version) under the right key.
+        let mut files = good.clone();
+        let other = hybrid_files(&hybrid_key(), "9.9.8", ASSET, NEW_BINARY);
+        replace_file(&mut files, HYBRID_MANIFEST_SIG_NAME, Some(other[1].1.clone()));
+        let base = spawn_mock_release(files, false).await;
+        let (dir, exe) = fake_install();
+        assert!(update_hybrid(&exe, &base).await.is_err());
+        assert_nothing_installed(dir.path(), &exe);
+    }
+
+    #[tokio::test]
+    async fn hybrid_a_release_without_the_hybrid_manifest_or_for_another_version_installs_nothing() {
+        // Everything else in order (checksum, Ed25519 manifest), but no hybrid manifest.
+        let base = spawn_mock_release(signed_release(&release_key(), NEW_BINARY), false).await;
+        let (dir, exe) = fake_install();
+        let err = update_hybrid(&exe, &base).await.unwrap_err();
+        assert!(err.contains("publishes no release-manifest.hybrid"), "{err}");
+        assert_nothing_installed(dir.path(), &exe);
+
+        // The manifest without its signature.
+        let mut files = hybrid_signed_release(NEW_BINARY);
+        replace_file(&mut files, HYBRID_MANIFEST_SIG_NAME, None);
+        let base = spawn_mock_release(files, false).await;
+        let (dir, exe) = fake_install();
+        assert!(update_hybrid(&exe, &base).await.unwrap_err().contains("publishes no release-manifest.hybrid"));
+        assert_nothing_installed(dir.path(), &exe);
+
+        // A correctly signed manifest of another version, served for this one (a replay).
+        let mut files = signed_release(&release_key(), NEW_BINARY);
+        files.extend(hybrid_files(&hybrid_key(), "9.9.8", ASSET, NEW_BINARY));
+        let base = spawn_mock_release(files, false).await;
+        let (dir, exe) = fake_install();
+        let err = update_hybrid(&exe, &base).await.unwrap_err();
+        assert!(err.contains("is for version 9.9.8"), "{err}");
+        assert_nothing_installed(dir.path(), &exe);
+    }
+
+    #[tokio::test]
+    async fn hybrid_a_wrong_digest_installs_nothing() {
+        // The hybrid manifest lists other bytes than the ones served; checksum file and
+        // Ed25519 manifest agree with the served bytes.
+        let mut files = signed_release(&release_key(), NEW_BINARY);
+        files.extend(hybrid_files(&hybrid_key(), "9.9.9", ASSET, b"the binary that was signed"));
+        let base = spawn_mock_release(files, false).await;
+        let (dir, exe) = fake_install();
+        let err = update_hybrid(&exe, &base).await.unwrap_err();
+        assert!(err.contains("disagrees with the signed release-manifest.hybrid"), "{err}");
+        assert_nothing_installed(dir.path(), &exe);
+
+        // Every signed statement names NEW_BINARY; other bytes of the same length are served.
+        let mut files = hybrid_signed_release(NEW_BINARY);
+        let mut tampered = NEW_BINARY.to_vec();
+        tampered[0] ^= 1;
+        replace_file(&mut files, ASSET, Some(tampered));
+        let base = spawn_mock_release(files, false).await;
+        let (dir, exe) = fake_install();
+        let err = update_hybrid(&exe, &base).await.unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        assert_nothing_installed(dir.path(), &exe);
+    }
+
+    #[tokio::test]
+    async fn hybrid_the_asset_of_another_platform_is_not_installed() {
+        // The manifest is genuine but lists this release for another platform only.
+        let mut files = signed_release(&release_key(), NEW_BINARY);
+        files.extend(hybrid_files(&hybrid_key(), "9.9.9", "ct-agent-darwin-aarch64", NEW_BINARY));
+        let base = spawn_mock_release(files, false).await;
+        let (dir, exe) = fake_install();
+        let err = update_hybrid(&exe, &base).await.unwrap_err();
+        assert!(err.contains(&format!("no entry for {ASSET}")), "{err}");
+        assert_nothing_installed(dir.path(), &exe);
+    }
+
+    /// A release server whose asset download breaks off: `announce` is the Content-Length it
+    /// claims (None: chunked), `sent` the bytes it sends before it closes the connection.
+    async fn spawn_breaking_release(files: Vec<(String, Vec<u8>)>, sent: usize, announce: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let files: HashMap<String, Vec<u8>> = files.into_iter().collect();
+        tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let files = files.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match conn.read(&mut buf).await {
+                            Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&request);
+                    let name = line.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_string();
+                    let Some(content) = files.get(&name) else {
+                        let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    };
+                    if name == ASSET {
+                        let head = if announce {
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", content.len())
+                        } else {
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = conn.write_all(head.as_bytes()).await;
+                        let _ = conn.write_all(&content[..sent]).await;
+                    } else {
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", content.len());
+                        let _ = conn.write_all(head.as_bytes()).await;
+                        let _ = conn.write_all(content).await;
+                    }
+                    let _ = conn.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn hybrid_an_interrupted_download_installs_nothing() {
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        // The server announces the whole length and closes after half of it.
+        let base = spawn_breaking_release(hybrid_signed_release(&big), big.len() / 2, true).await;
+        let (dir, exe) = fake_install();
+        let err = update_hybrid(&exe, &base).await.unwrap_err();
+        assert!(err.contains("reading body"), "{err}");
+        assert_nothing_installed(dir.path(), &exe);
+
+        // No length announced: the body simply ends early. Only the signed size and digest can
+        // tell that from a complete download.
+        let base = spawn_breaking_release(hybrid_signed_release(&big), big.len() / 2, false).await;
+        let (dir, exe) = fake_install();
+        let err = update_hybrid(&exe, &base).await.unwrap_err();
+        assert!(err.contains("100000 bytes arrived") && err.contains("lists 200000"), "{err}");
+        assert_nothing_installed(dir.path(), &exe);
+
+        // The same server, not breaking off, installs: the refusals above are the interruption.
+        let base = spawn_breaking_release(hybrid_signed_release(&big), big.len(), false).await;
+        let (_dir, exe) = fake_install();
+        assert_eq!(update_hybrid(&exe, &base).await.unwrap().1, ProvenanceOutcome::VerifiedHybrid);
+        assert_eq!(std::fs::read(&exe).unwrap(), big);
+    }
+
+    #[test]
+    fn the_pinned_hybrid_keys_parse_and_the_env_override_replaces_them() {
+        // What is compiled in must be well-formed: a broken pin would refuse every update.
+        let pinned = parse_hybrid_pubkeys(RELEASE_HYBRID_PUBKEYS).unwrap();
+        assert!(pinned.len() <= 2, "two keys only during a rotation");
+        let hex = hex_encode(&hybrid_key().public().encode());
+        let text = format!("# a comment\n\n{hex}\n");
+        assert_eq!(parse_hybrid_pubkeys(&text).unwrap().len(), 1);
+        assert!(parse_hybrid_pubkeys("abcd\n").is_err(), "a malformed pin is an error, not \"no key\"");
+        let other = hex_encode(&other_hybrid_key().public().encode());
+        let keys = ProvenancePolicy::hybrid_from_lookup(&text, lookup(&[(RELEASE_HYBRID_PUBKEY_ENV, &other)])).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].encode(), other_hybrid_key().public().encode());
+        assert!(ProvenancePolicy::hybrid_from_lookup(&text, lookup(&[(RELEASE_HYBRID_PUBKEY_ENV, "zz")])).is_err());
+        assert_eq!(ProvenancePolicy::hybrid_from_lookup(&text, lookup(&[(RELEASE_HYBRID_PUBKEY_ENV, " ")])).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_running_candidate_compares_as_a_version() {
+        // The latest release is older than the running candidate: nothing to install.
+        assert!(!version_is_newer("0.9.0-ctwrap.rc.1", "v0.8.1"));
+        // The release that follows the candidates is newer than each of them.
+        assert!(version_is_newer("0.9.0-ctwrap.rc.1", "v0.9.0"));
+        assert!(version_is_newer("0.9.0-ctwrap.rc.1", "v0.9.1"));
+        // A candidate is never what the check against the latest release installs.
+        assert!(!version_is_newer("0.8.1", "v0.9.0-ctwrap.rc.1"));
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn update_arguments() {
+        assert_eq!(parse_update_args(&[]).unwrap(), (UpdateRequest::Latest, false));
+        assert_eq!(parse_update_args(&strings(&["--check"])).unwrap(), (UpdateRequest::Latest, true));
+        assert_eq!(
+            parse_update_args(&strings(&["--version", "0.9.0-ctwrap.rc.1"])).unwrap(),
+            (UpdateRequest::Version("v0.9.0-ctwrap.rc.1".to_string()), false)
+        );
+        assert_eq!(
+            parse_update_args(&strings(&["--version=v0.8.1", "--check"])).unwrap(),
+            (UpdateRequest::Version("v0.8.1".to_string()), true)
+        );
+        assert_eq!(parse_update_args(&strings(&["--channel", "ct-wrap"])).unwrap(), (UpdateRequest::Channel(Channel::CtWrap), false));
+        assert_eq!(parse_update_args(&strings(&["--channel=stable"])).unwrap(), (UpdateRequest::Channel(Channel::Stable), false));
+        assert_eq!(parse_update_args(&strings(&["--rollback"])).unwrap(), (UpdateRequest::Rollback, false));
+        assert_eq!(
+            parse_update_args(&strings(&["--reinstall", "--version", "0.9.0"])).unwrap(),
+            (UpdateRequest::Reinstall("v0.9.0".to_string()), false)
+        );
+        assert_eq!(parse_update_args(&strings(&["--rollback", "--help"])).unwrap().0, UpdateRequest::Help);
+        for bad in [
+            &["--version"][..],
+            &["--version", "latest"],
+            &["--version", "v0.9.0/../x"],
+            &["--channel", "nightly"],
+            &["--channel"],
+            &["--version", "0.9.0", "--rollback"],
+            &["--channel", "stable", "--version", "0.9.0"],
+            &["--rollback", "--check"],
+            &["--reinstall"],
+            &["--channel", "ct-wrap", "--reinstall"],
+            &["--rollback", "--reinstall"],
+            &["--force"],
+            &["0.9.0"],
+        ] {
+            assert!(parse_update_args(&strings(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_channel_picks_its_newest_release() {
+        let listing = r#"[
+            {"tag_name":"v0.9.0-ctwrap.rc.2","draft":false,"prerelease":true},
+            {"tag_name":"v0.9.0-ctwrap.rc.10","draft":true,"prerelease":true},
+            {"tag_name":"v0.9.0-ctwrap.rc.1","draft":false,"prerelease":true},
+            {"tag_name":"v0.9.0-other.1","draft":false,"prerelease":true},
+            {"tag_name":"v0.8.1","draft":false,"prerelease":false},
+            {"tag_name":"v0.7.39-rc.2","draft":false,"prerelease":true},
+            {"tag_name":"nightly","draft":false,"prerelease":true},
+            {"tag_name":"v0.8.0"}
+        ]"#;
+        assert_eq!(newest_in_channel(listing, Channel::CtWrap).unwrap().as_deref(), Some("v0.9.0-ctwrap.rc.2"), "drafts and other lines do not count");
+        assert_eq!(newest_in_channel(listing, Channel::Stable).unwrap().as_deref(), Some("v0.8.1"));
+        // Once the release is out, the channel moves on to it.
+        let later = listing.replacen("[", r#"[{"tag_name":"v0.9.0","draft":false},"#, 1);
+        assert_eq!(newest_in_channel(&later, Channel::CtWrap).unwrap().as_deref(), Some("v0.9.0"));
+        assert_eq!(newest_in_channel("[]", Channel::CtWrap).unwrap(), None);
+        assert!(newest_in_channel(r#"{"message":"rate limited"}"#, Channel::CtWrap).is_err());
     }
 }

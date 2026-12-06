@@ -72,6 +72,9 @@ pub const DIRECT_LEGACY_SERVED: &str = "direct_legacy_served";
 /// name the admitted peer (#292, rate-limited), and `{state: grant_ended, reason}` when the grant
 /// that authorized a running session expired or was revoked.
 pub const CHANNEL_SESSION: &str = "channel_session";
+/// Which end-to-end suite a session or tunnel runs under profile `mesh-pq` (`mesh_pq.rs`).
+/// Only emitted by a process whose CT_MESH_E2E or CT_TUNNEL_E2E is not `classic`.
+pub const MESH_PQ_SESSION: &str = "mesh_pq_session";
 /// `{tool, ok}`: a `bridge/*` tool was invoked (refusals count as `ok=false`).
 pub const BRIDGE_CALL: &str = "bridge_call";
 /// `{status}`: a manifest activation finished (`ok`, `rejected`, `failed`).
@@ -125,8 +128,21 @@ pub const FORWARD_CLOSE: &str = "forward_close";
 /// revoke and a URL (query) redemption go through plain [`emit`].
 pub const LOCAL_AUTH_LINK: &str = "local_auth_link";
 
+/// `{channel, member, suite}`: a ct-wrap session reached `Established` -- both sides proved
+/// their X25519 and ML-KEM keys and the initiator confirmed the session keys (suite
+/// `ct-e2e/1`). Emitted by `expose` and by `wrap`.
+pub const PQ_E2E_ESTABLISHED: &str = "pq_e2e_established";
+/// `{channel, reason, source}`: a ct-wrap handshake was refused before any byte reached a
+/// service: a peer without the suite, a grant that does not authorize the handshake key, a
+/// revoked or expired grant, the rate limit in front of the KEM. Peer-triggerable, so it goes
+/// through [`emit_limited`].
+pub const PQ_REFUSED: &str = "pq_refused";
+/// `{member, service, proto, end, bytes_to_member, bytes_from_member, ms}`: the audit record
+/// of one forwarded stream or UDP flow of a ct-wrap `expose`, written when it ends.
+pub const WRAP_STREAM: &str = "wrap_stream";
+
 /// Every event kind, in the order `/metrics` renders `ct_agent_events_total{kind}`.
-pub const KINDS: [&str; 21] = [
+pub const KINDS: [&str; 24] = [
     REGISTERED,
     REGISTRATION_FAILED,
     DISCONNECTED,
@@ -148,6 +164,9 @@ pub const KINDS: [&str; 21] = [
     FORWARD_OPEN,
     FORWARD_CLOSE,
     LOCAL_AUTH_LINK,
+    PQ_E2E_ESTABLISHED,
+    PQ_REFUSED,
+    WRAP_STREAM,
 ];
 
 // ---- the event ----------------------------------------------------------------

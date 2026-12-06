@@ -79,6 +79,27 @@ via flags and need no `.env`, tunnel config or running agent. Install just the b
 curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.sh | bash -s -- --client-only
 ```
 
+**A named release** (`--version`, PowerShell `-Version`): the commands above install the
+latest release. A candidate — such as the ct-wrap candidates `0.9.0-ctwrap.rc.N`, which carry
+`ct-agent expose` and `ct-agent wrap` — is published as a pre-release, is never the latest
+release, and is installed only where it is named:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.sh | bash -s -- --client-only --version 0.9.0-ctwrap.rc.2
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.ps1))) -ClientOnly -Version 0.9.0-ctwrap.rc.2
+```
+
+(Until the ct-wrap branch is merged, take `setup.sh` / `setup.ps1` from the tag of the
+candidate instead of `main`: `.../ct-agent/v0.9.0-ctwrap.rc.2/scripts/setup.sh`.)
+
+For a release of this line the installer checks the hybrid release signature (Ed25519
+and ML-DSA-65) itself and needs Python 3 for it. Without Python 3 it installs nothing
+and says so; `CT_AGENT_VERIFIER=/path/to/ct-agent` names an agent that is already on the
+machine as the checker instead.
+
 This is the one supported way to install `ct-agent` — it downloads the right
 [prebuilt release binary](https://github.com/scimbe/ct-agent/releases) for your
 OS/arch itself, so there's no separate manual-download path to keep in sync. If
@@ -106,6 +127,23 @@ variables, and a mistyped subcommand fails instead of starting the agent.
 `ct-agent update` replaces the binary in place and checks every download against the release's
 published checksum (and its signed manifest, once a release key is pinned in the build). `CT_AGENT_AUTO_UPDATE=1` does this in the background while
 serving; it only takes effect if something restarts the process (see `ct-agent-supervisor` below).
+
+| Command | What it installs |
+|---|---|
+| `ct-agent update` | the latest release, if it is newer (never a candidate) |
+| `ct-agent update --version 0.9.0-ctwrap.rc.1` | exactly that release, also a candidate, also an older one |
+| `ct-agent update --channel ct-wrap` | the newest of the releases and the ct-wrap candidates |
+| `ct-agent update --check ...` | nothing: says what would be installed |
+| `ct-agent update --rollback` | the binary the last update replaced (kept as `<binary>.previous`) |
+
+Nothing is installed without one of these commands; the background check follows the latest
+release only. A build that pins a hybrid release key (`native/release-keys/hybrid.pub`) installs
+a release only if its `release-manifest.hybrid` verifies under an Ed25519 **and** an ML-DSA-65
+signature and lists the downloaded asset with exactly its size and SHA-256; a release without
+that manifest is refused. The swap is one rename, so the path of the binary always names a
+complete binary; the replaced one stays beside it until the next update, and `--rollback`
+exchanges the two (a second `--rollback` goes forward again). `ct-agent update --help` has the
+details, including the variables for a private release stream.
 
 ## `ct-agent-supervisor` (#331)
 
