@@ -95,6 +95,11 @@ curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.
 (Until the ct-wrap branch is merged, take `setup.sh` / `setup.ps1` from the tag of the
 candidate instead of `main`: `.../ct-agent/v0.9.0-ctwrap.rc.2/scripts/setup.sh`.)
 
+For a release of this line the installer checks the hybrid release signature (Ed25519
+and ML-DSA-65) itself and needs Python 3 for it. Without Python 3 it installs nothing
+and says so; `CT_AGENT_VERIFIER=/path/to/ct-agent` names an agent that is already on the
+machine as the checker instead.
+
 This is the one supported way to install `ct-agent` — it downloads the right
 [prebuilt release binary](https://github.com/scimbe/ct-agent/releases) for your
 OS/arch itself, so there's no separate manual-download path to keep in sync. If
