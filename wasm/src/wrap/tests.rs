@@ -477,3 +477,34 @@ fn an_accept_side_that_never_sends_its_hello_ends_the_session() {
     s.on_tick(9_000).unwrap();
     assert_eq!(s.on_tick(10_010 + 10).unwrap_err().code(), "forward_error");
 }
+
+/// The pending initiator borrows the ML-KEM key copy it is stored with (#1186). JavaScript
+/// owns the session through wasm-bindgen, which moves it between allocations; the borrow
+/// must survive that, and an abandoned handshake must drop cleanly in either phase.
+#[test]
+fn a_pending_handshake_survives_moves_and_drops_cleanly() {
+    let mut w = world();
+    let config = w.config();
+    let s = Session::start(&w.member, config, &mut ChaCha20Rng::from_seed([1; 32]), 0).unwrap();
+    // Move the session while message 2 is outstanding: into a box, a vector, and out again.
+    let boxed = Box::new(s);
+    let mut moved = vec![*boxed];
+    moved.reserve(64);
+    let mut s = moved.pop().unwrap();
+    let first = frames_of(&s.take_outgoing());
+    let accept_grant = w.accept_grant();
+    let (msg2, pending) = answer(&mut w, &first[1], &accept_grant);
+    s.on_bytes(&frame(&msg2), 10).unwrap();
+    assert!(s.is_established(), "the moved pending handshake finishes");
+    let after = frames_of(&s.take_outgoing());
+    pending.confirm(&after[0]).expect("the confirmation verifies");
+
+    // Abandoned while waiting for message 2.
+    let config = w.config();
+    drop(Session::start(&w.member, config, &mut ChaCha20Rng::from_seed([2; 32]), 0).unwrap());
+    // Abandoned while parked behind the edge admission.
+    let mut config = w.config();
+    config.admission = Admission::Edge { endpoint: "relay-only".into() };
+    let s = Session::start(&w.member, config, &mut ChaCha20Rng::from_seed([3; 32]), 0).unwrap();
+    drop(Box::new(s));
+}
