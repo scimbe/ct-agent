@@ -41,11 +41,12 @@ $Mode = if ($Docker) { 'docker' } else { 'direct' }
 
 # The directory of release `version` under `root`. The value becomes a URL path segment: only
 # the shape of a release version is accepted (MAJOR.MINOR.PATCH, optionally -PRE of letters,
-# digits and dots). Throws on anything else.
+# digits and dots). Throws on anything else. \z, not $: in .NET $ also matches before a final
+# newline (#1182).
 function Resolve-ReleaseBase([string]$version, [string]$root) {
   $v = $version.Trim()
   if ($v.StartsWith('v')) { $v = $v.Substring(1) }
-  if ($v -cnotmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z]{1,32}(\.[0-9A-Za-z]{1,32})*)?$') {
+  if ($v -cnotmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z]{1,32}(\.[0-9A-Za-z]{1,32})*)?\z') {
     throw "-Version '$version' is not a release version (expected MAJOR.MINOR.PATCH, optionally with a pre-release part such as 0.9.0-ctwrap.rc.1)"
   }
   return @{ Version = $v; Base = "$($root.TrimEnd('/'))/v$v" }
