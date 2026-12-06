@@ -40,7 +40,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch, Notify, oneshot};
 use tokio::task::JoinSet;
 
-use super::fwd_wire::{Frame, Proto, ResetCode, FWD_VERSION, MAX_PAYLOAD};
+use super::fwd_wire::{capabilities_of, capability_ping, Frame, Proto, RenewalKind, ResetCode, CAP_RENEWAL, FWD_VERSION, MAX_PAYLOAD};
 use super::policy::{self, ServiceTarget, TargetPolicy};
 use crate::task_guard::TaskGuard;
 
@@ -147,6 +147,56 @@ pub const CUT_DETAIL: &str = "rekey drain limit reached";
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the stream tasks of a session that was cut get to reset their local ends.
 const CUT_DELIVERY: Duration = Duration::from_secs(1);
+/// How long the streams of a session that ended under them have to hand what they already
+/// received to their local ends.
+const END_DELIVERY: Duration = Duration::from_secs(10);
+
+/// Key renewal messages of the peer that the session has not taken yet. The session answers
+/// each at once, and a correct peer has one renewal in flight; more than this is a peer that
+/// floods, and ends the session.
+const RENEWAL_QUEUE: usize = 4;
+
+/// What an engine tells its session about in-band key renewal.
+#[derive(Debug)]
+pub enum RenewalIn {
+    /// The peer announced that it renews keys in-band.
+    PeerCapable,
+    /// A [`Frame::Renewal`] of the peer.
+    Message {
+        /// Which message.
+        kind: RenewalKind,
+        /// The attempt it belongs to.
+        seq: u32,
+        /// The handshake message, or the reason byte of a refusal.
+        body: Vec<u8>,
+    },
+}
+
+/// The engine's end of the path between a session and its engine for in-band key renewal.
+/// An engine that has one announces the capability to the peer; one without it is, on the
+/// wire, a side that does not know the capability.
+///
+/// The handshake itself is the session's business (it holds the keys). The engine carries
+/// its messages as [`Frame::Renewal`], in order with everything else it sends.
+pub struct RenewalLink {
+    to_session: mpsc::Sender<RenewalIn>,
+    from_session: mpsc::UnboundedReceiver<Frame>,
+}
+
+/// The session's end of a [`RenewalLink`].
+pub struct RenewalPort {
+    /// What the peer sent, and that it announced the capability.
+    pub from_peer: mpsc::Receiver<RenewalIn>,
+    /// [`Frame::Renewal`] frames for the peer. Send none before [`RenewalIn::PeerCapable`].
+    pub to_peer: mpsc::UnboundedSender<Frame>,
+}
+
+/// A connected pair: the link for the engine and the port for its session.
+pub fn renewal_link() -> (RenewalLink, RenewalPort) {
+    let (to_session, from_peer) = mpsc::channel(RENEWAL_QUEUE);
+    let (to_peer, from_session) = mpsc::unbounded_channel();
+    (RenewalLink { to_session, from_session }, RenewalPort { from_peer, to_peer })
+}
 
 /// Where the accepting side sends a stream: the one decision that is policy.
 pub trait Resolver: Send + Sync + 'static {
@@ -696,6 +746,7 @@ async fn run_engine(
     mut stop: watch::Receiver<bool>,
     mut cut: watch::Receiver<bool>,
     mut closed_to_new: Option<oneshot::Sender<()>>,
+    renewal: Option<RenewalLink>,
     side: &'static str,
 ) -> io::Result<()> {
     let limits = Arc::new(limits);
@@ -745,6 +796,17 @@ async fn run_engine(
         max_streams: limits.max_streams.min(u32::MAX as usize) as u32,
         keepalive_secs,
     });
+    // Right behind the HELLO: what this side can do beyond ct-fwd/3. A peer that does not
+    // know the announcement answers it like a keepalive.
+    let (renewal_to_session, mut renewal_from_session) = match renewal {
+        Some(link) => {
+            let _ = ctrl_tx.send(capability_ping(CAP_RENEWAL));
+            (Some(link.to_session), Some(link.from_session))
+        }
+        None => (None, None),
+    };
+    // Whether the peer announced in-band key renewal (and this side did as well).
+    let mut peer_renews = false;
     let (peer_window, peer_max_streams) = match tokio::time::timeout(HELLO_TIMEOUT, frames_rx.recv()).await {
         Ok(Some(Ok(Frame::Hello { version, window, max_streams, .. }))) => {
             if version != FWD_VERSION {
@@ -828,7 +890,28 @@ async fn run_engine(
                 match frame {
                     Frame::Hello { .. } => break Err(protocol("second HELLO")),
                     Frame::Ping { nonce } => {
+                        if let (Some(caps), Some(to_session)) = (capabilities_of(nonce), &renewal_to_session) {
+                            if caps & CAP_RENEWAL != 0 && !peer_renews {
+                                peer_renews = true;
+                                if matches!(to_session.try_send(RenewalIn::PeerCapable), Err(mpsc::error::TrySendError::Full(_))) {
+                                    break Err(protocol("the peer floods key renewal messages"));
+                                }
+                            }
+                        }
                         let _ = ctrl_tx.send(Frame::Pong { nonce });
+                    }
+                    Frame::Renewal { kind, seq, body } => {
+                        // Only between two sides that both announced it: to any other
+                        // session this frame is what an unknown tag is.
+                        let Some(to_session) = renewal_to_session.as_ref().filter(|_| peer_renews) else {
+                            break Err(protocol("a key renewal frame on a session that did not agree on in-band renewal"));
+                        };
+                        match to_session.try_send(RenewalIn::Message { kind, seq, body }) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => break Err(protocol("the peer floods key renewal messages")),
+                            // The session is ending; so is this engine.
+                            Err(mpsc::error::TrySendError::Closed(_)) => {}
+                        }
                     }
                     Frame::Pong { .. } => {}
                     Frame::Open { id, proto, service } => {
@@ -1031,6 +1114,22 @@ async fn run_engine(
                     }
                 }
             }
+            frame = async {
+                match renewal_from_session.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match frame {
+                    // In order with everything else this side sends.
+                    Some(frame @ Frame::Renewal { .. }) if peer_renews => {
+                        let _ = ctrl_tx.send(frame);
+                    }
+                    // Not a renewal frame, or the peer never announced it: not sent.
+                    Some(_) => {}
+                    None => renewal_from_session = None,
+                }
+            }
             () = data_tx.closed() => break Ok(()),
         }
     };
@@ -1044,6 +1143,17 @@ async fn run_engine(
         // queued for them and a moment to end by themselves, and only then are dropped.
         streams.clear();
         let _ = tokio::time::timeout(CUT_DELIVERY, async { while tasks.join_next().await.is_some() {} }).await;
+    } else if !streams.is_empty() {
+        // The session ended under streams that were still open: the peer closed it, or it
+        // failed. What a stream had received by then is still owed to its local end, and
+        // how the stream ends there must say what happened. A task that is dropped closes
+        // its socket like a finished transfer, with whatever it had not written yet lost:
+        // a transfer cut short that looks complete. So the tasks are told that the session
+        // is gone (their queue ends) and get the time to act on it: one that has the
+        // peer's FIN in its queue writes everything out and ends cleanly, every other one
+        // writes what it has and resets its socket.
+        streams.clear();
+        let _ = tokio::time::timeout(END_DELIVERY, async { while tasks.join_next().await.is_some() {} }).await;
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
@@ -1071,11 +1181,15 @@ fn spawn(
     stop: watch::Receiver<bool>,
     cut: watch::Receiver<bool>,
     closed_to_new: Option<oneshot::Sender<()>>,
-    side: &'static str,
+    renewal: Option<RenewalLink>,
 ) -> (DuplexStream, TaskGuard<()>) {
+    let side = match role {
+        Role::Initiate { .. } => "wrap",
+        Role::Accept { .. } => "expose",
+    };
     let (session_side, engine_side) = tokio::io::duplex(SESSION_DUPLEX_BUF);
     let pump = TaskGuard::spawn(async move {
-        if let Err(e) = run_engine(role, engine_side, limits, stats, stop, cut, closed_to_new, side).await {
+        if let Err(e) = run_engine(role, engine_side, limits, stats, stop, cut, closed_to_new, renewal, side).await {
             eprintln!("ct-agent {side}: forward session ended: {e}");
         }
     });
@@ -1090,7 +1204,7 @@ pub fn spawn_initiator(
     stats: Arc<FwdStats>,
     stop: watch::Receiver<bool>,
 ) -> (DuplexStream, TaskGuard<()>) {
-    spawn(Role::Initiate { queue }, limits, stats, stop, never_cut(), None, "wrap")
+    spawn(Role::Initiate { queue }, limits, stats, stop, never_cut(), None, None)
 }
 
 /// [`spawn_initiator`] for a session that will hand the entrances' queue to a successor.
@@ -1102,20 +1216,25 @@ pub fn spawn_initiator(
 /// `cut` turning true ends every stream that is still open, each with a reset of the code
 /// [`ResetCode::RekeyDrain`] to the peer and to its local end, and then the engine, with its
 /// last frames written out: the end of a drain that used up its limit.
+///
+/// `renewal`: the engine's end of the path for in-band key renewal ([`renewal_link`]); with
+/// `None` this engine does not announce the capability.
 pub fn spawn_initiator_handing_over(
     queue: OpenQueue,
     limits: Limits,
     stats: Arc<FwdStats>,
     stop: watch::Receiver<bool>,
     cut: watch::Receiver<bool>,
+    renewal: Option<RenewalLink>,
 ) -> (DuplexStream, TaskGuard<()>, oneshot::Receiver<()>) {
     let (closed_tx, closed_rx) = oneshot::channel();
-    let (session, guard) = spawn(Role::Initiate { queue }, limits, stats, stop, cut, Some(closed_tx), "wrap");
+    let (session, guard) = spawn(Role::Initiate { queue }, limits, stats, stop, cut, Some(closed_tx), renewal);
     (session, guard, closed_rx)
 }
 
 /// Start the accepting engine of one session with the member `member` (a label for the audit
-/// record: the member's holder key). `cut` as in [`spawn_initiator_handing_over`].
+/// record: the member's holder key). `cut` and `renewal` as in
+/// [`spawn_initiator_handing_over`].
 pub fn spawn_acceptor(
     resolver: Arc<dyn Resolver>,
     member: &str,
@@ -1123,8 +1242,9 @@ pub fn spawn_acceptor(
     stats: Arc<FwdStats>,
     stop: watch::Receiver<bool>,
     cut: watch::Receiver<bool>,
+    renewal: Option<RenewalLink>,
 ) -> (DuplexStream, TaskGuard<()>) {
-    spawn(Role::Accept { resolver, member: Arc::from(member) }, limits, stats, stop, cut, None, "expose")
+    spawn(Role::Accept { resolver, member: Arc::from(member) }, limits, stats, stop, cut, None, renewal)
 }
 
 #[cfg(test)]

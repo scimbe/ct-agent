@@ -12,7 +12,11 @@
 //! - **half-close** ([`Frame::Fin`] ends one direction, the other keeps running),
 //! - **UDP flows** ([`Frame::Datagram`]; one frame is one datagram, the stream id is the flow id),
 //! - credit flow control per stream ([`Frame::Window`]) from the first byte,
-//! - a keepalive ([`Frame::Ping`] / [`Frame::Pong`]).
+//! - a keepalive ([`Frame::Ping`] / [`Frame::Pong`]),
+//! - **in-band key renewal** ([`Frame::Renewal`]): the two messages of a fresh `ct-e2e/1`
+//!   handshake travel as session frames, and the session moves to the new keys while its
+//!   streams keep running (`ct_common::ctwrap::rekey`). Only between two sides that both
+//!   announced it; see [`capability_ping`].
 //!
 //! ## Wire
 //!
@@ -32,9 +36,21 @@
 //! | 8 | DGRAM | one datagram |
 //! | 9 | PING (stream 0) | `nonce(u64)` |
 //! | 10 | PONG (stream 0) | `nonce(u64)` |
+//! | 11 | RENEWAL (stream 0) | `kind(u8) ‖ seq(u32) ‖ body` -- kind 1: message 1, 2: message 2, 3: refusal (`body` is one reason byte) |
 //!
 //! A length above [`MAX_FRAME_BODY`] is refused before anything is allocated; an unknown tag
 //! is an error, never skipped.
+//!
+//! ## Capabilities
+//!
+//! HELLO has a fixed length and an exact version, and an unknown tag ends the session, so
+//! `ct-fwd/3` has no field a newer side could use to say what else it speaks. What every
+//! side does is answer a PING. A side that can do more than the frames above says so with
+//! one PING right behind its HELLO whose nonce is [`CAPABILITY_PREFIX`] plus its capability
+//! bits ([`capability_ping`]). A side that does not know this answers PONG like to any PING
+//! and is otherwise untouched; a side that does reads the bits ([`capabilities_of`]). A
+//! frame beyond the table above is sent only to a peer that announced the capability for it.
+//! The announcement is inside the session: nobody but the peer can add or remove it.
 
 use std::io;
 
@@ -61,6 +77,100 @@ const TAG_WINDOW: u8 = 7;
 const TAG_DGRAM: u8 = 8;
 const TAG_PING: u8 = 9;
 const TAG_PONG: u8 = 10;
+const TAG_RENEWAL: u8 = 11;
+
+/// The upper five bytes of the nonce of a capability announcement: `"CTCAP"`. The keepalive
+/// counts its nonces up from 1 and never gets here.
+pub const CAPABILITY_PREFIX: u64 = 0x4354_4341_5000_0000;
+const CAPABILITY_MASK: u64 = 0xFFFF_FFFF_FF00_0000;
+/// Capability bit: in-band key renewal ([`Frame::Renewal`]).
+pub const CAP_RENEWAL: u32 = 1;
+
+/// The PING that announces `capabilities` (the lower 24 bits).
+pub fn capability_ping(capabilities: u32) -> Frame {
+    Frame::Ping { nonce: CAPABILITY_PREFIX | u64::from(capabilities & 0x00FF_FFFF) }
+}
+
+/// The capability bits a PING with this nonce announces, or `None` for a keepalive.
+pub fn capabilities_of(nonce: u64) -> Option<u32> {
+    (nonce & CAPABILITY_MASK == CAPABILITY_PREFIX).then_some((nonce & 0x00FF_FFFF) as u32)
+}
+
+/// What a [`Frame::Renewal`] carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewalKind {
+    /// Message 1 of the handshake, from the initiating side.
+    Offer,
+    /// Message 2, from the accepting side.
+    Answer,
+    /// The accepting side does not renew now; the body is one [`RenewalRefusal`] byte.
+    Refuse,
+}
+
+impl RenewalKind {
+    fn as_byte(self) -> u8 {
+        match self {
+            RenewalKind::Offer => 1,
+            RenewalKind::Answer => 2,
+            RenewalKind::Refuse => 3,
+        }
+    }
+
+    fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(RenewalKind::Offer),
+            2 => Some(RenewalKind::Answer),
+            3 => Some(RenewalKind::Refuse),
+            _ => None,
+        }
+    }
+}
+
+/// Why the accepting side refused a key renewal. The session goes on under its keys; the
+/// initiating side tries again later or builds a new session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewalRefusal {
+    /// Too soon after the last renewal.
+    TooSoon,
+    /// Message 1 did not verify for this session.
+    Invalid,
+    /// The grant in message 1 does not authorize this member for the renewal.
+    Grant,
+    /// Any other reason, including one a later version knows.
+    Other,
+}
+
+impl RenewalRefusal {
+    /// Wire value.
+    pub fn as_byte(self) -> u8 {
+        match self {
+            RenewalRefusal::TooSoon => 1,
+            RenewalRefusal::Invalid => 2,
+            RenewalRefusal::Grant => 3,
+            RenewalRefusal::Other => 255,
+        }
+    }
+
+    /// Parse the wire value.
+    pub fn from_byte(b: u8) -> Self {
+        match b {
+            1 => RenewalRefusal::TooSoon,
+            2 => RenewalRefusal::Invalid,
+            3 => RenewalRefusal::Grant,
+            _ => RenewalRefusal::Other,
+        }
+    }
+
+    /// A short name for logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            RenewalRefusal::TooSoon => "too-soon",
+            RenewalRefusal::Invalid => "invalid",
+            RenewalRefusal::Grant => "grant",
+            RenewalRefusal::Other => "other",
+        }
+    }
+}
 
 /// Transport protocol of a service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -249,6 +359,17 @@ pub enum Frame {
         /// The probe's nonce.
         nonce: u64,
     },
+    /// One message of an in-band key renewal. Sent only to a peer that announced
+    /// [`CAP_RENEWAL`].
+    Renewal {
+        /// Which message.
+        kind: RenewalKind,
+        /// The attempt this belongs to, chosen by the initiating side and echoed by the
+        /// accepting side, so that a late answer to an abandoned attempt is told apart.
+        seq: u32,
+        /// The handshake message, or the reason byte of a refusal.
+        body: Vec<u8>,
+    },
 }
 
 fn bad(msg: &'static str) -> io::Error {
@@ -279,7 +400,7 @@ impl Frame {
     /// The stream this frame belongs to (0 for session frames).
     pub fn stream(&self) -> u32 {
         match self {
-            Frame::Hello { .. } | Frame::Ping { .. } | Frame::Pong { .. } => 0,
+            Frame::Hello { .. } | Frame::Ping { .. } | Frame::Pong { .. } | Frame::Renewal { .. } => 0,
             Frame::Open { id, .. }
             | Frame::Accept { id }
             | Frame::Data { id, .. }
@@ -326,6 +447,13 @@ impl Frame {
             Frame::Datagram { id, bytes } => (TAG_DGRAM, *id, bytes.clone()),
             Frame::Ping { nonce } => (TAG_PING, 0, nonce.to_be_bytes().to_vec()),
             Frame::Pong { nonce } => (TAG_PONG, 0, nonce.to_be_bytes().to_vec()),
+            Frame::Renewal { kind, seq, body } => {
+                let mut p = Vec::with_capacity(5 + body.len());
+                p.push(kind.as_byte());
+                p.extend_from_slice(&seq.to_be_bytes());
+                p.extend_from_slice(body);
+                (TAG_RENEWAL, 0, p)
+            }
         };
         if payload.len() > MAX_PAYLOAD {
             return Err(bad("frame payload above the limit"));
@@ -391,6 +519,16 @@ impl Frame {
             TAG_PONG if p.len() == 8 => {
                 session_frame(Frame::Pong { nonce: u64::from_be_bytes(p.try_into().map_err(|_| bad("PONG"))?) })
             }
+            TAG_RENEWAL => {
+                if p.len() < 5 {
+                    return Err(bad("malformed RENEWAL"));
+                }
+                let kind = RenewalKind::from_byte(p[0]).ok_or_else(|| bad("unknown kind of RENEWAL"))?;
+                if kind == RenewalKind::Refuse && p.len() != 6 {
+                    return Err(bad("malformed RENEWAL refusal"));
+                }
+                session_frame(Frame::Renewal { kind, seq: u32::from_be_bytes([p[1], p[2], p[3], p[4]]), body: p[5..].to_vec() })
+            }
             TAG_ACCEPT | TAG_FIN | TAG_WINDOW | TAG_PING | TAG_PONG => Err(bad("malformed frame")),
             _ => Err(bad("unknown frame tag")),
         }
@@ -455,6 +593,9 @@ mod tests {
             Frame::Datagram { id: 5, bytes: vec![] },
             Frame::Ping { nonce: 0x0102_0304_0506_0708 },
             Frame::Pong { nonce: u64::MAX },
+            Frame::Renewal { kind: RenewalKind::Offer, seq: 1, body: vec![9; 9000] },
+            Frame::Renewal { kind: RenewalKind::Answer, seq: u32::MAX, body: vec![8; MAX_PAYLOAD - 5] },
+            Frame::Renewal { kind: RenewalKind::Refuse, seq: 7, body: vec![RenewalRefusal::TooSoon.as_byte()] },
         ]
     }
 
@@ -511,7 +652,8 @@ mod tests {
         };
         // Unknown tag, tag 0.
         assert!(Frame::decode_body(&body(0, 1, &[])).is_err());
-        assert!(Frame::decode_body(&body(11, 1, &[])).is_err());
+        assert!(Frame::decode_body(&body(12, 1, &[])).is_err());
+        assert!(Frame::decode_body(&body(12, 0, &[1, 0, 0, 0, 1])).is_err());
         // Session frames only on stream 0, stream frames never on it.
         assert!(Frame::decode_body(&body(TAG_PING, 1, &[0; 8])).is_err());
         assert!(Frame::decode_body(&body(TAG_DATA, 0, b"x")).is_err());
@@ -612,5 +754,57 @@ mod tests {
             let mut r = &junk[..];
             let _ = Frame::read(&mut r).await;
         }
+    }
+
+    /// The capability announcement is a PING like any other on the wire, and its nonce is
+    /// out of reach of the keepalive's counter.
+    #[tokio::test]
+    async fn a_capability_announcement_is_a_ping_an_older_side_answers() {
+        let ping = capability_ping(CAP_RENEWAL);
+        let Frame::Ping { nonce } = ping else { panic!("not a PING") };
+        assert_eq!(nonce, 0x4354_4341_5000_0001);
+        assert_eq!(&nonce.to_be_bytes()[..5], b"CTCAP");
+        assert_eq!(capabilities_of(nonce), Some(CAP_RENEWAL));
+        assert_eq!(capabilities_of(CAPABILITY_PREFIX), Some(0), "a side that announces nothing");
+        assert_eq!(capabilities_of(capability_nonce(0x00FF_FFFF)), Some(0x00FF_FFFF));
+        assert_eq!(capabilities_of(capability_nonce(0xFFFF_FFFF)), Some(0x00FF_FFFF), "24 bits");
+        for keepalive in [0u64, 1, 2, 1 << 20, 1 << 32, u64::from(u32::MAX), (1 << 56) - 1] {
+            assert_eq!(capabilities_of(keepalive), None, "{keepalive:#x}");
+        }
+        assert_eq!(round_trip(&ping).await, ping);
+        // The bytes are those of a PING of ct-fwd/3: length 13, tag 9, stream 0, the nonce.
+        assert_eq!(ping.encode().unwrap(), [&[0, 0, 0, 13, 9, 0, 0, 0, 0][..], &nonce.to_be_bytes()[..]].concat());
+    }
+
+    fn capability_nonce(bits: u32) -> u64 {
+        match capability_ping(bits) {
+            Frame::Ping { nonce } => nonce,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_renewal_frame_is_a_session_frame_with_a_kind_and_a_sequence_number() {
+        let body = |kind: u8, rest: &[u8]| [&[11u8, 0, 0, 0, 0, kind, 0, 0, 0, 5][..], rest].concat();
+        assert_eq!(
+            Frame::decode_body(&body(1, b"m1")).unwrap(),
+            Frame::Renewal { kind: RenewalKind::Offer, seq: 5, body: b"m1".to_vec() }
+        );
+        assert_eq!(Frame::decode_body(&body(2, b"")).unwrap(), Frame::Renewal { kind: RenewalKind::Answer, seq: 5, body: vec![] });
+        assert_eq!(
+            Frame::decode_body(&body(3, &[1])).unwrap(),
+            Frame::Renewal { kind: RenewalKind::Refuse, seq: 5, body: vec![1] }
+        );
+        assert!(Frame::decode_body(&body(3, b"")).is_err(), "a refusal has exactly one reason byte");
+        assert!(Frame::decode_body(&body(3, &[1, 2])).is_err());
+        assert!(Frame::decode_body(&body(0, b"x")).is_err(), "unknown kind");
+        assert!(Frame::decode_body(&body(4, b"x")).is_err(), "unknown kind");
+        assert!(Frame::decode_body(&[11, 0, 0, 0, 0, 1, 0, 0]).is_err(), "too short for kind and sequence number");
+        assert!(Frame::decode_body(&[11, 0, 0, 0, 1, 1, 0, 0, 0, 5]).is_err(), "not on a stream");
+        for (code, label) in [(RenewalRefusal::TooSoon, "too-soon"), (RenewalRefusal::Invalid, "invalid"), (RenewalRefusal::Grant, "grant"), (RenewalRefusal::Other, "other")] {
+            assert_eq!(RenewalRefusal::from_byte(code.as_byte()), code);
+            assert_eq!(code.label(), label);
+        }
+        assert_eq!(RenewalRefusal::from_byte(77), RenewalRefusal::Other, "a reason of a later version is still a refusal");
     }
 }

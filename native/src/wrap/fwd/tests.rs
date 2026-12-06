@@ -42,8 +42,9 @@ fn rig(targets: Vec<ServiceTarget>, limits: Limits) -> Rig {
         wrap.clone(),
         stop_rx.clone(),
         cut_wrap_rx,
+        None,
     );
-    let (mut b, g2) = spawn_acceptor(Arc::new(map), "member-under-test", limits, expose.clone(), stop_rx, cut_expose_rx);
+    let (mut b, g2) = spawn_acceptor(Arc::new(map), "member-under-test", limits, expose.clone(), stop_rx, cut_expose_rx, None);
     let g3 = TaskGuard::spawn(async move {
         let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
     });
@@ -411,6 +412,131 @@ async fn a_silent_peer_is_dropped_by_the_keepalive() {
     tokio::time::timeout(Duration::from_secs(60), sink).await.expect("the engine gave up").unwrap();
     assert_eq!(stats.keepalive_timeouts.load(Ordering::SeqCst), 1);
     drop(guard);
+}
+
+/// Two engines back to back, each with or without the path for in-band key renewal.
+fn renewal_pair(wrap_renews: bool, expose_renews: bool) -> (Option<RenewalPort>, Option<RenewalPort>, watch::Sender<bool>, impl Sized) {
+    let (_tx, rx) = mpsc::channel::<OpenRequest>(1);
+    let (stop, stop_rx) = watch::channel(false);
+    let (cut_a, cut_a_rx) = watch::channel(false);
+    let (cut_b, cut_b_rx) = watch::channel(false);
+    let (link_a, port_a) = if wrap_renews { Some(renewal_link()).unzip() } else { (None, None) };
+    let (link_b, port_b) = if expose_renews { Some(renewal_link()).unzip() } else { (None, None) };
+    let (mut a, g1, closed) = spawn_initiator_handing_over(
+        Arc::new(tokio::sync::Mutex::new(rx)),
+        Limits::default(),
+        Arc::new(FwdStats::default()),
+        stop_rx.clone(),
+        cut_a_rx,
+        link_a,
+    );
+    let map = Map(HashMap::new(), TargetPolicy::default());
+    let (mut b, g2) = spawn_acceptor(Arc::new(map), "member-under-test", Limits::default(), Arc::new(FwdStats::default()), stop_rx, cut_b_rx, link_b);
+    let g3 = TaskGuard::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+    });
+    (port_a, port_b, stop, (g1, g2, g3, _tx, cut_a, cut_b, closed))
+}
+
+async fn renewal_in(port: &mut RenewalPort) -> RenewalIn {
+    tokio::time::timeout(Duration::from_secs(5), port.from_peer.recv()).await.expect("a renewal message").expect("the engine is up")
+}
+
+/// Decision 29: the capability is announced by both sides, and only then do renewal frames
+/// travel, in the order they were given, in both directions.
+#[tokio::test]
+async fn two_engines_that_renew_in_band_announce_it_and_carry_the_messages() {
+    let (a, b, _stop, _keep) = renewal_pair(true, true);
+    let (mut a, mut b) = (a.unwrap(), b.unwrap());
+    assert!(matches!(renewal_in(&mut a).await, RenewalIn::PeerCapable));
+    assert!(matches!(renewal_in(&mut b).await, RenewalIn::PeerCapable));
+    for seq in 1..=3u32 {
+        a.to_peer.send(Frame::Renewal { kind: RenewalKind::Offer, seq, body: vec![seq as u8; 2000] }).unwrap();
+    }
+    for seq in 1..=3u32 {
+        match renewal_in(&mut b).await {
+            RenewalIn::Message { kind: RenewalKind::Offer, seq: got, body } => {
+                assert_eq!(got, seq);
+                assert!(body == vec![seq as u8; 2000]);
+            }
+            other => panic!("not the offer {seq}: {other:?}"),
+        }
+        b.to_peer.send(Frame::Renewal { kind: RenewalKind::Answer, seq, body: vec![0xA5; 1200] }).unwrap();
+        assert!(matches!(renewal_in(&mut a).await, RenewalIn::Message { kind: RenewalKind::Answer, seq: got, .. } if got == seq));
+    }
+    b.to_peer.send(Frame::Renewal { kind: RenewalKind::Refuse, seq: 9, body: vec![1] }).unwrap();
+    assert!(matches!(renewal_in(&mut a).await, RenewalIn::Message { kind: RenewalKind::Refuse, seq: 9, .. }));
+}
+
+/// A peer that does not know the capability (an engine without the path stands for every
+/// older `ct-agent`): it answers the announcement like a keepalive, announces nothing, and
+/// no renewal frame is ever sent to it, whatever the session asks for. The engines stay up.
+#[tokio::test]
+async fn a_peer_that_does_not_renew_in_band_never_sees_a_renewal_frame() {
+    for (wrap_renews, expose_renews) in [(true, false), (false, true)] {
+        let (a, b, _stop, _keep) = renewal_pair(wrap_renews, expose_renews);
+        let mut capable = a.or(b).unwrap();
+        // Given to the engine, and dropped by it: the peer never announced the capability.
+        capable.to_peer.send(Frame::Renewal { kind: RenewalKind::Offer, seq: 1, body: vec![7; 64] }).unwrap();
+        let heard = tokio::time::timeout(Duration::from_millis(700), capable.from_peer.recv()).await;
+        assert!(heard.is_err(), "no announcement and no end of the engine, got {heard:?} (wrap renews: {wrap_renews})");
+        assert!(!capable.to_peer.is_closed(), "the engine is still up");
+    }
+}
+
+/// A renewal frame on a session that did not agree on in-band renewal is a protocol error,
+/// like an unknown tag was before: the engine ends.
+#[tokio::test]
+async fn a_renewal_frame_nobody_agreed_on_ends_the_engine() {
+    for with_link in [false, true] {
+        let (_tx, rx) = mpsc::channel::<OpenRequest>(1);
+        let (_stop, stop_rx) = watch::channel(false);
+        let (_cut, cut_rx) = watch::channel(false);
+        let (link, port) = if with_link { Some(renewal_link()).unzip() } else { (None, None) };
+        let (mut session, guard, _closed) = spawn_initiator_handing_over(
+            Arc::new(tokio::sync::Mutex::new(rx)),
+            Limits::default(),
+            Arc::new(FwdStats::default()),
+            stop_rx,
+            cut_rx,
+            link,
+        );
+        let hello = Frame::Hello { version: FWD_VERSION, window: 262_144, max_streams: 16, keepalive_secs: 15 };
+        session.write_all(&hello.encode().unwrap()).await.unwrap();
+        // No announcement from this "peer", and yet an offer.
+        let offer = Frame::Renewal { kind: RenewalKind::Offer, seq: 1, body: vec![1; 32] };
+        session.write_all(&offer.encode().unwrap()).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = session.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the engine ended (with a renewal path: {with_link})");
+        drop((guard, port));
+    }
+}
+
+/// The announcement is what an older peer takes for a keepalive: it is answered with a PONG
+/// of the same nonce, and an engine without the path does exactly that.
+#[tokio::test]
+async fn the_capability_announcement_is_answered_like_a_keepalive() {
+    let (_tx, rx) = mpsc::channel::<OpenRequest>(1);
+    let (_stop, stop_rx) = watch::channel(false);
+    let (mut session, _guard) = spawn_initiator(Arc::new(tokio::sync::Mutex::new(rx)), Limits::default(), Arc::new(FwdStats::default()), stop_rx);
+    let hello = Frame::Hello { version: FWD_VERSION, window: 262_144, max_streams: 16, keepalive_secs: 15 };
+    session.write_all(&hello.encode().unwrap()).await.unwrap();
+    let announce = capability_ping(CAP_RENEWAL);
+    let Frame::Ping { nonce } = announce else { panic!("the announcement is a PING") };
+    session.write_all(&announce.encode().unwrap()).await.unwrap();
+    // An engine without the path sends its HELLO and nothing else of its own.
+    let first = tokio::time::timeout(Duration::from_secs(5), Frame::read(&mut session)).await.unwrap().unwrap().unwrap();
+    assert!(matches!(first, Frame::Hello { version: FWD_VERSION, .. }), "{first:?}");
+    let second = tokio::time::timeout(Duration::from_secs(5), Frame::read(&mut session)).await.unwrap().unwrap().unwrap();
+    assert!(matches!(second, Frame::Pong { nonce: n } if n == nonce), "{second:?}");
 }
 
 #[test]

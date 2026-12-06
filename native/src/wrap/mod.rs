@@ -19,6 +19,7 @@ pub mod ingress;
 pub mod plane;
 pub mod policy;
 pub mod release;
+mod renew;
 pub mod session;
 pub mod state;
 pub mod web;
