@@ -14,10 +14,10 @@ repository = "https://github.com/scimbe/ct-agent"
 # native-only (never needed by the wasm build) so they keep their own explicit
 # pins here, bumped in lockstep with the shared one by convention.
 ct-common = { workspace = true, features = ["ct-wrap"] }
-ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "fa5e0d9a96542e799532baf1348e4081206639e1" }
+ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "e3f9be4ae0a3d0ed91a8b9f763b3f899d92d62fa" }
 # ACME (ADR-0003): Dns01Provider (SelfHosted ct-dns / deSEC) publishes the
 # _acme-challenge TXT record the DNS-01 validation reads.
-ct-dns = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "fa5e0d9a96542e799532baf1348e4081206639e1" }
+ct-dns = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "e3f9be4ae0a3d0ed91a8b9f763b3f899d92d62fa" }
 # ct-control-plane/ct-dns above; bumped by tag, never floating. v0.4.0-phase5 adds the
 # installer_kind Binary executor (K8s stays schema-only) on top of Phase 1's Compose executor.
 # v0.4.1-phase5 fixes a path-traversal gap found in review of this repo's #72: installer-engine's
@@ -169,9 +169,9 @@ tokio-stream = "0.1"
 # `ct-wrap` on both: tests/ct_wrap_relay.rs runs the two binaries against the control plane's
 # own routes for the profile and the edge's own admission of a join v2. Dev-only, like the
 # crates themselves here; `cargo build -p ct-agent` links neither feature.
-ct-edge = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "fa5e0d9a96542e799532baf1348e4081206639e1", features = ["ct-wrap"] }
-ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "fa5e0d9a96542e799532baf1348e4081206639e1", features = ["ct-wrap"] }
-ct-client = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "fa5e0d9a96542e799532baf1348e4081206639e1" }
+ct-edge = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "e3f9be4ae0a3d0ed91a8b9f763b3f899d92d62fa", features = ["ct-wrap"] }
+ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "e3f9be4ae0a3d0ed91a8b9f763b3f899d92d62fa", features = ["ct-wrap"] }
+ct-client = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "e3f9be4ae0a3d0ed91a8b9f763b3f899d92d62fa" }
 # harness_run's manifest-trust regression tests need real temp directories/files (a signed
 # manifest/task pair on disk, containment-check escapes) -- same "3" pin `installer-engine`/
 # `harness-core` already use for the same purpose.
