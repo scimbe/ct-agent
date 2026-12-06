@@ -136,7 +136,17 @@ pub struct FwdStats {
     pub datagrams_dropped: AtomicU64,
     /// Sessions that ended because the peer went silent past the keepalive bound.
     pub keepalive_timeouts: AtomicU64,
+    /// Streams and flows that were ended because their session used up its rekey drain limit
+    /// (reset code [`ResetCode::RekeyDrain`], sent or received).
+    pub streams_cut: AtomicU64,
 }
+
+/// The detail every [`ResetCode::RekeyDrain`] reset carries.
+pub const CUT_DETAIL: &str = "rekey drain limit reached";
+/// How long an engine that ended in order waits for its last frames to be written out.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the stream tasks of a session that was cut get to reset their local ends.
+const CUT_DELIVERY: Duration = Duration::from_secs(1);
 
 /// Where the accepting side sends a stream: the one decision that is policy.
 pub trait Resolver: Send + Sync + 'static {
@@ -677,13 +687,16 @@ fn protocol(msg: impl Into<String>) -> io::Error {
 }
 
 /// The engine loop of either side.
+#[allow(clippy::too_many_arguments)]
 async fn run_engine(
     role: Role,
     session: DuplexStream,
     limits: Limits,
     stats: Arc<FwdStats>,
     mut stop: watch::Receiver<bool>,
+    mut cut: watch::Receiver<bool>,
     mut closed_to_new: Option<oneshot::Sender<()>>,
+    side: &'static str,
 ) -> io::Result<()> {
     let limits = Arc::new(limits);
     let (mut session_rd, mut session_wr) = tokio::io::split(session);
@@ -691,8 +704,9 @@ async fn run_engine(
     let (data_tx, mut data_rx) = mpsc::channel::<Frame>(DATA_QUEUE);
     let (frames_tx, mut frames_rx) = mpsc::channel::<io::Result<Frame>>(READ_QUEUE);
 
-    // The writer: control frames first, then data, in order within each kind.
-    let _writer = TaskGuard::spawn(async move {
+    // The writer: control frames first, then data, in order within each kind. It ends by
+    // itself, after the last frame, once every sender is gone.
+    let mut writer = TaskGuard::spawn(async move {
         loop {
             let frame = tokio::select! {
                 biased;
@@ -764,6 +778,11 @@ async fn run_engine(
     if stopping {
         drop(closed_to_new.take());
     }
+    // Whether a cut can still be asked for: not after one, and not when nobody holds the
+    // sender any more.
+    let mut cut_armed = true;
+    // Whether a stream of this session was reset at the rekey drain limit, by either side.
+    let mut cut_seen = false;
 
     let new_stream = |id: u32, proto: Proto| {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -885,6 +904,10 @@ async fn run_engine(
                     }
                     Frame::Reset { id, code, detail } => {
                         if let Some(entry) = streams.get(&id) {
+                            if code == ResetCode::RekeyDrain {
+                                stats.streams_cut.fetch_add(1, Ordering::Relaxed);
+                                cut_seen = true;
+                            }
                             let _ = entry.tx.send(In::Reset(code, detail));
                         }
                     }
@@ -984,15 +1007,61 @@ async fn run_engine(
                     drop(closed_to_new.take());
                 }
             }
+            changed = cut.changed(), if cut_armed => {
+                if changed.is_err() {
+                    cut_armed = false;
+                } else if *cut.borrow() {
+                    // The drain limit of the session's keys: every stream that is still open
+                    // ends now, in order. The peer is told per stream, with a code of its
+                    // own; the local end of each stream sees a reset, not a clean end, so
+                    // nothing takes a cut transfer for a complete one. Then this engine ends
+                    // like after any drain, and its last frames are written out below.
+                    cut_armed = false;
+                    cut_seen = true;
+                    stopping = true;
+                    drop(closed_to_new.take());
+                    for (id, entry) in &streams {
+                        let _ = ctrl_tx.send(Frame::Reset { id: *id, code: ResetCode::RekeyDrain, detail: CUT_DETAIL.to_string() });
+                        let _ = entry.tx.send(In::Reset(ResetCode::RekeyDrain, CUT_DETAIL.to_string()));
+                    }
+                    let n = streams.len() as u64;
+                    stats.streams_cut.fetch_add(n, Ordering::Relaxed);
+                    if n > 0 {
+                        eprintln!("ct-agent {side}: ending {n} stream(s) at the rekey drain limit (reset {})", ResetCode::RekeyDrain.label());
+                    }
+                }
+            }
             () = data_tx.closed() => break Ok(()),
         }
     };
     // Every stream of this session ends here; its sockets close when the tasks are dropped.
     let open = streams.len() as u64;
+    if cut_seen {
+        // The side that cuts ends its session right after its resets, so the end of the
+        // session can be here before a stream task has taken the reset that is queued for
+        // it. A task that is dropped closes its socket like a finished transfer; one that
+        // takes the reset (or finds the engine gone) resets it. So the tasks get what is
+        // queued for them and a moment to end by themselves, and only then are dropped.
+        streams.clear();
+        let _ = tokio::time::timeout(CUT_DELIVERY, async { while tasks.join_next().await.is_some() {} }).await;
+    }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     stats.streams_open.fetch_sub(open, Ordering::Relaxed);
+    if result.is_ok() {
+        // An end in order: what the streams and this loop queued (a last FIN, the resets of
+        // a cut) reaches the session before its write side is closed. Every stream task is
+        // gone, so these two are the last senders; the writer ends after the last frame.
+        drop(ctrl_tx);
+        drop(data_tx);
+        let _ = tokio::time::timeout(FLUSH_TIMEOUT, &mut writer).await;
+    }
     result
+}
+
+/// A cut signal nobody can send: for an engine whose session has no drain limit to enforce.
+fn never_cut() -> watch::Receiver<bool> {
+    watch::channel(false).1
 }
 
 fn spawn(
@@ -1000,12 +1069,13 @@ fn spawn(
     limits: Limits,
     stats: Arc<FwdStats>,
     stop: watch::Receiver<bool>,
+    cut: watch::Receiver<bool>,
     closed_to_new: Option<oneshot::Sender<()>>,
     side: &'static str,
 ) -> (DuplexStream, TaskGuard<()>) {
     let (session_side, engine_side) = tokio::io::duplex(SESSION_DUPLEX_BUF);
     let pump = TaskGuard::spawn(async move {
-        if let Err(e) = run_engine(role, engine_side, limits, stats, stop, closed_to_new).await {
+        if let Err(e) = run_engine(role, engine_side, limits, stats, stop, cut, closed_to_new, side).await {
             eprintln!("ct-agent {side}: forward session ended: {e}");
         }
     });
@@ -1020,7 +1090,7 @@ pub fn spawn_initiator(
     stats: Arc<FwdStats>,
     stop: watch::Receiver<bool>,
 ) -> (DuplexStream, TaskGuard<()>) {
-    spawn(Role::Initiate { queue }, limits, stats, stop, None, "wrap")
+    spawn(Role::Initiate { queue }, limits, stats, stop, never_cut(), None, "wrap")
 }
 
 /// [`spawn_initiator`] for a session that will hand the entrances' queue to a successor.
@@ -1028,27 +1098,33 @@ pub fn spawn_initiator(
 /// moment this engine has stopped taking requests from the queue for good -- after `stop`
 /// turned true, or when the engine ended. A request taken before that moment belongs to this
 /// session; none is taken after it.
+///
+/// `cut` turning true ends every stream that is still open, each with a reset of the code
+/// [`ResetCode::RekeyDrain`] to the peer and to its local end, and then the engine, with its
+/// last frames written out: the end of a drain that used up its limit.
 pub fn spawn_initiator_handing_over(
     queue: OpenQueue,
     limits: Limits,
     stats: Arc<FwdStats>,
     stop: watch::Receiver<bool>,
+    cut: watch::Receiver<bool>,
 ) -> (DuplexStream, TaskGuard<()>, oneshot::Receiver<()>) {
     let (closed_tx, closed_rx) = oneshot::channel();
-    let (session, guard) = spawn(Role::Initiate { queue }, limits, stats, stop, Some(closed_tx), "wrap");
+    let (session, guard) = spawn(Role::Initiate { queue }, limits, stats, stop, cut, Some(closed_tx), "wrap");
     (session, guard, closed_rx)
 }
 
 /// Start the accepting engine of one session with the member `member` (a label for the audit
-/// record: the member's holder key).
+/// record: the member's holder key). `cut` as in [`spawn_initiator_handing_over`].
 pub fn spawn_acceptor(
     resolver: Arc<dyn Resolver>,
     member: &str,
     limits: Limits,
     stats: Arc<FwdStats>,
     stop: watch::Receiver<bool>,
+    cut: watch::Receiver<bool>,
 ) -> (DuplexStream, TaskGuard<()>) {
-    spawn(Role::Accept { resolver, member: Arc::from(member) }, limits, stats, stop, None, "expose")
+    spawn(Role::Accept { resolver, member: Arc::from(member) }, limits, stats, stop, cut, None, "expose")
 }
 
 #[cfg(test)]

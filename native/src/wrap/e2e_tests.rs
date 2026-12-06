@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ct_common::channel::{Direction, Rights};
+use ct_common::ctwrap::drain::DrainPolicy;
 use ct_common::ctwrap::e2e::{e2e_initiate, RekeyPolicy};
 use ct_common::ctwrap::grant::{ChannelGrantV2, SignedChannelGrantV2};
 use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
@@ -31,6 +32,8 @@ struct Rig {
     _stop: watch::Sender<bool>,
     /// Connections the TCP service behind the channel has accepted.
     hits: Arc<AtomicUsize>,
+    /// Of those: connections that ended abnormally for the service (a reset).
+    aborted: Arc<AtomicUsize>,
     plane_url: String,
 }
 
@@ -40,17 +43,21 @@ fn free_ports() -> (u16, u16) {
     (udp, tcp)
 }
 
-/// A TCP echo service that counts its connections, and a UDP echo service.
-async fn services(hits: Arc<AtomicUsize>) -> (u16, u16) {
+/// A TCP echo service that counts its connections and how many of them ended with an error
+/// instead of a clean end, and a UDP echo service.
+async fn services(hits: Arc<AtomicUsize>, aborted: Arc<AtomicUsize>) -> (u16, u16) {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_port = tcp.local_addr().unwrap().port();
     tokio::spawn(async move {
         loop {
             let Ok((mut s, _)) = tcp.accept().await else { return };
             hits.fetch_add(1, Ordering::SeqCst);
+            let aborted = aborted.clone();
             tokio::spawn(async move {
                 let (mut r, mut w) = s.split();
-                let _ = tokio::io::copy(&mut r, &mut w).await;
+                if tokio::io::copy(&mut r, &mut w).await.is_err() {
+                    aborted.fetch_add(1, Ordering::SeqCst);
+                }
                 let _ = w.shutdown().await;
             });
         }
@@ -69,8 +76,8 @@ async fn services(hits: Arc<AtomicUsize>) -> (u16, u16) {
 
 async fn rig_with(tuning: Tuning, observe: bool) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let (tcp_port, udp_port) = services(hits.clone()).await;
+    let (hits, aborted) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (tcp_port, udp_port) = services(hits.clone(), aborted.clone()).await;
     // A port that was free when it was looked up can be another test's a moment later (the
     // channel's addresses are part of its signed manifest, so they are chosen before the
     // listeners exist). That is a property of this rig, not of `expose`: choose again.
@@ -86,7 +93,9 @@ async fn rig_with(tuning: Tuning, observe: bool) -> Rig {
         let shared = Shared::new(state, observe).unwrap();
         let (stop, stop_rx) = watch::channel(false);
         match start_expose(shared.clone(), tuning, stop_rx).await {
-            Ok(running) => return Rig { tmp, shared, running: Some(running), _stop: stop, hits, plane_url: format!("http://127.0.0.1:{http}") },
+            Ok(running) => {
+                return Rig { tmp, shared, running: Some(running), _stop: stop, hits, aborted, plane_url: format!("http://127.0.0.1:{http}") }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => eprintln!("rig: {e}; choosing other ports (attempt {attempt})"),
             Err(e) => panic!("expose does not start: {e}"),
         }
@@ -155,6 +164,7 @@ struct Wrapped {
     run: tokio::task::JoinHandle<(i32, String)>,
     stop: watch::Sender<bool>,
     counters: Arc<Counters>,
+    stats: Arc<FwdStats>,
     link: Arc<Mutex<Link>>,
     _guards: Vec<crate::task_guard::TaskGuard<()>>,
 }
@@ -165,6 +175,7 @@ async fn wrap_with(join: JoinState, plane_url: &str, tuning: Tuning) -> Wrapped 
     let (echo, g1) = ingress::tcp("127.0.0.1:0".parse().unwrap(), "echo".into(), tx.clone()).await.unwrap();
     let (uecho, g2) = ingress::udp("127.0.0.1:0".parse().unwrap(), "uecho".into(), tx).await.unwrap();
     let counters = Arc::new(Counters::default());
+    let stats = Arc::new(FwdStats::default());
     let link = Arc::new(Mutex::new(Link::default()));
     let (stop, stop_rx) = watch::channel(false);
     let client = Client {
@@ -173,12 +184,12 @@ async fn wrap_with(join: JoinState, plane_url: &str, tuning: Tuning) -> Wrapped 
         join,
         queue: Arc::new(tokio::sync::Mutex::new(rx)),
         limits: Limits::default(),
-        stats: Arc::new(FwdStats::default()),
+        stats: stats.clone(),
         counters: counters.clone(),
         tuning,
         link: link.clone(),
     };
-    Wrapped { echo, uecho, run: tokio::spawn(client.run(stop_rx)), stop, counters, link, _guards: vec![g1, g2] }
+    Wrapped { echo, uecho, run: tokio::spawn(client.run(stop_rx)), stop, counters, stats, link, _guards: vec![g1, g2] }
 }
 
 async fn eventually(what: &str, secs: u64, f: impl Fn() -> bool) {
@@ -207,6 +218,23 @@ async fn echo_on(conn: &mut TcpStream, payload: &[u8], got: &mut [u8]) {
     let (sent, read) = tokio::join!(w.write_all(payload), r.read_exact(got));
     sent.unwrap();
     read.unwrap();
+}
+
+/// [`echo_on`] for a connection that may be ended under it: the error instead of a panic.
+async fn try_echo_on(conn: &mut TcpStream, payload: &[u8], got: &mut [u8]) -> std::io::Result<()> {
+    let (mut r, mut w) = conn.split();
+    let both = async {
+        let (sent, read) = tokio::join!(w.write_all(payload), r.read_exact(got));
+        sent.and(read.map(|_| ()))
+    };
+    tokio::time::timeout(Duration::from_secs(15), both).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
+/// How an idle connection ends for the application that holds it: `Ok(0)` is a clean end,
+/// an error an abnormal one.
+async fn end_of(conn: &mut TcpStream, within: u64) -> Result<usize, std::io::ErrorKind> {
+    let mut buf = [0u8; 64];
+    tokio::time::timeout(Duration::from_secs(within), conn.read(&mut buf)).await.expect("the connection ended").map_err(|e| e.kind())
 }
 
 fn pattern(n: usize) -> Vec<u8> {
@@ -486,14 +514,23 @@ async fn a_stream_open_at_the_key_bound_is_not_cut_and_new_streams_get_fresh_key
     assert_eq!(w.link.lock().unwrap().draining, 0);
     assert_eq!(w.counters.refused.load(Ordering::SeqCst), 0);
     assert_eq!(rig.hits.load(Ordering::SeqCst), 2, "two connections reached the service: the long one and the small one");
+    // A drain that ends within its limit (the default: 10 min or 256 MiB) is not a forced
+    // end: nothing was reset, nothing is counted as such, on either side.
+    assert_eq!(w.counters.drain_forced.load(Ordering::SeqCst) + rig.shared.counters.drain_forced.load(Ordering::SeqCst), 0);
+    assert_eq!(w.stats.streams_cut.load(Ordering::SeqCst) + rig.shared.stats.streams_cut.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.aborted.load(Ordering::SeqCst), 0, "the service saw both connections end cleanly");
 }
 
-/// A bound on draining, where one is configured, is kept: the stream that outlives it ends.
+/// Decision 28, the time bound: a drain is never unbounded. A stream that is still open when
+/// the drain time of its session is used up is ended in order and not silently: the
+/// application sees a reset (never a clean end that would pass for a complete transfer), the
+/// path is closed with the code of the drain limit, both sides count the forced end and the
+/// stream -- and until the limit the stream works as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_configured_drain_time_bounds_how_long_an_old_session_lives() {
+async fn at_the_drain_time_limit_the_old_stream_is_reset_in_order_and_not_a_moment_before() {
     let tuning = Tuning {
         rekey: RekeyPolicy { max_bytes: 200 * 1024, max_age: Duration::from_secs(3600) },
-        drain_max: Some(Duration::from_secs(2)),
+        drain_max: DrainPolicy::for_tests(Duration::from_secs(3), u64::MAX),
         ..Tuning::default()
     };
     let rig = rig_with(tuning, false).await;
@@ -503,16 +540,143 @@ async fn a_configured_drain_time_bounds_how_long_an_old_session_lives() {
     let mut long = TcpStream::connect(w.echo).await.unwrap();
     let mut got = vec![0u8; chunk.len()];
     echo_on(&mut long, &chunk, &mut got).await;
-    eventually("the successor is up", 10, || w.counters.established.load(Ordering::SeqCst) == 2).await;
-    eventually("the old session ended at its drain bound", 10, || {
-        w.counters.sessions.load(Ordering::SeqCst) == 1 && w.counters.rekeys.load(Ordering::SeqCst) == 1
+    eventually("the session past its key bound drains", 10, || w.link.lock().unwrap().draining == 1).await;
+    let seen_draining = Instant::now();
+    // Before the limit: the old stream carries data in both directions, nothing is cut.
+    let small = pattern(2048);
+    let mut back = vec![0u8; small.len()];
+    for round in 0..3 {
+        echo_on(&mut long, &small, &mut back).await;
+        assert!(back == small, "round {round} within the drain time");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    assert!(seen_draining.elapsed() < Duration::from_millis(2500), "the checks above ran before the limit");
+    assert_eq!(w.counters.drain_forced.load(Ordering::SeqCst) + rig.shared.counters.drain_forced.load(Ordering::SeqCst), 0);
+    assert_eq!(w.stats.streams_cut.load(Ordering::SeqCst) + rig.shared.stats.streams_cut.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.aborted.load(Ordering::SeqCst), 0);
+    assert_eq!(w.counters.sessions.load(Ordering::SeqCst), 2, "the old session is still there");
+    // At the limit: a reset, for the application too.
+    assert_eq!(end_of(&mut long, 10).await, Err(std::io::ErrorKind::ConnectionReset), "an abnormal end, not a clean one");
+    let lasted = seen_draining.elapsed();
+    assert!(lasted >= Duration::from_millis(2700), "the stream was ended {lasted:?} into a drain of 3 s: too early");
+    assert!(lasted < Duration::from_secs(8), "the stream was ended {lasted:?} into a drain of 3 s: too late");
+    eventually("both sides count one forced end and one stream, and the old session is gone", 10, || {
+        w.counters.drain_forced.load(Ordering::SeqCst) == 1
+            && rig.shared.counters.drain_forced.load(Ordering::SeqCst) == 1
+            && w.stats.streams_cut.load(Ordering::SeqCst) == 1
+            && rig.shared.stats.streams_cut.load(Ordering::SeqCst) == 1
+            && w.counters.sessions.load(Ordering::SeqCst) == 1
+            && rig.shared.counters.sessions.load(Ordering::SeqCst) == 1
     })
     .await;
-    let mut rest = Vec::new();
-    let _ = long.read_to_end(&mut rest).await;
-    assert!(rest.is_empty(), "the stream of the ended session is closed");
-    let small = pattern(4096);
-    assert!(echo_once(w.echo, &small).await.unwrap() == small, "the successor serves");
+    // The service behind the channel is not left with a transfer that looks complete either.
+    eventually("the service saw its connection reset", 5, || rig.aborted.load(Ordering::SeqCst) == 1).await;
+    // A forced end is still an end for fresh keys, and the only one here.
+    assert_eq!(w.counters.rekeys.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.shared.counters.rekeys.load(Ordering::SeqCst), 1);
+    assert_eq!(w.link.lock().unwrap().draining, 0);
+    assert_eq!(w.counters.refused.load(Ordering::SeqCst), 0);
+    let fresh = pattern(4096);
+    assert!(echo_once(w.echo, &fresh).await.unwrap() == fresh, "the session with fresh keys serves");
+    assert_eq!(w.counters.sessions.load(Ordering::SeqCst), 1);
+}
+
+/// Decision 28, the byte bound: with the time bound far away, the bytes a draining session
+/// carries end the drain. Below the bound the stream is not touched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_the_drain_byte_limit_the_old_stream_is_reset_and_below_it_it_is_not() {
+    let tuning = Tuning {
+        rekey: RekeyPolicy { max_bytes: 200 * 1024, max_age: Duration::from_secs(3600) },
+        drain_max: DrainPolicy::for_tests(Duration::from_secs(3600), 600 * 1024),
+        ..Tuning::default()
+    };
+    let rig = rig_with(tuning, false).await;
+    let join = rig.member("alice", 3600).await;
+    let w = wrap_with(join, &rig.plane_url, tuning).await;
+    let chunk = pattern(160 * 1024);
+    let mut long = TcpStream::connect(w.echo).await.unwrap();
+    let mut got = vec![0u8; chunk.len()];
+    // 320 KiB before the drain: what a session carried before it began to drain does not count.
+    echo_on(&mut long, &chunk, &mut got).await;
+    eventually("the session past its key bound drains", 10, || w.link.lock().unwrap().draining == 1).await;
+    // 100 KiB out and back is 200 KiB of the 600 KiB: two rounds stay below the bound.
+    let piece = pattern(100 * 1024);
+    let mut back = vec![0u8; piece.len()];
+    for round in 0..2 {
+        echo_on(&mut long, &piece, &mut back).await;
+        assert!(back == piece, "round {round} below the byte bound");
+        // Longer than the interval the bound is checked at.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(w.counters.drain_forced.load(Ordering::SeqCst), 0, "{} KiB of 600 KiB: not cut", 200 * (round + 1));
+        assert_eq!(w.stats.streams_cut.load(Ordering::SeqCst), 0);
+    }
+    // The third round reaches 600 KiB. It may still complete (the bound is looked at five
+    // times a second); the stream is reset then or in the round after.
+    let mut ended = None;
+    for _ in 0..4 {
+        match try_echo_on(&mut long, &piece, &mut back).await {
+            Ok(()) => tokio::time::sleep(Duration::from_millis(500)).await,
+            Err(e) => {
+                ended = Some(e.kind());
+                break;
+            }
+        }
+    }
+    let ended = ended.expect("the stream was ended at the byte bound");
+    assert!(
+        matches!(ended, std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe),
+        "an abnormal end for the application, not {ended:?}"
+    );
+    eventually("both sides count one forced end and one stream", 10, || {
+        w.counters.drain_forced.load(Ordering::SeqCst) == 1
+            && rig.shared.counters.drain_forced.load(Ordering::SeqCst) == 1
+            && w.stats.streams_cut.load(Ordering::SeqCst) == 1
+            && rig.shared.stats.streams_cut.load(Ordering::SeqCst) == 1
+            && w.counters.sessions.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    eventually("the service saw its connection reset", 5, || rig.aborted.load(Ordering::SeqCst) == 1).await;
+    let fresh = pattern(4096);
+    assert!(echo_once(w.echo, &fresh).await.unwrap() == fresh, "the session with fresh keys serves");
+}
+
+/// Decision 28 on the accepting side: a member that does not move on at the key bound cannot
+/// keep one set of keys in use either. At twice the bound `expose` takes no new stream on the
+/// session, and its own drain limit runs from there; at the limit it resets what is left, and
+/// the member builds a session with fresh keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_accepting_side_enforces_the_drain_limit_on_a_member_that_does_not_move_on() {
+    let provider = Tuning {
+        rekey: RekeyPolicy { max_bytes: 100 * 1024, max_age: Duration::from_secs(3600) },
+        drain_max: DrainPolicy::for_tests(Duration::from_secs(2), u64::MAX),
+        ..Tuning::default()
+    };
+    let rig = rig_with(provider, false).await;
+    let join = rig.member("alice", 3600).await;
+    // This member's key bound is the default, 1 GiB: it never asks for a new session here.
+    let w = wrap_with(join, &rig.plane_url, Tuning::default()).await;
+    let chunk = pattern(160 * 1024);
+    let mut long = TcpStream::connect(w.echo).await.unwrap();
+    let mut got = vec![0u8; chunk.len()];
+    // 320 KiB: past twice the provider's bound of 100 KiB.
+    echo_on(&mut long, &chunk, &mut got).await;
+    let small = pattern(1024);
+    let mut back = vec![0u8; small.len()];
+    echo_on(&mut long, &small, &mut back).await;
+    assert_eq!(rig.shared.counters.drain_forced.load(Ordering::SeqCst), 0);
+    assert_eq!(end_of(&mut long, 15).await, Err(std::io::ErrorKind::ConnectionReset), "reset by the provider at its drain limit");
+    eventually("both sides count the forced end; the member has a new session", 15, || {
+        rig.shared.counters.drain_forced.load(Ordering::SeqCst) == 1
+            && rig.shared.stats.streams_cut.load(Ordering::SeqCst) == 1
+            && w.counters.drain_forced.load(Ordering::SeqCst) == 1
+            && w.stats.streams_cut.load(Ordering::SeqCst) == 1
+            && w.counters.established.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    eventually("the service saw its connection reset", 5, || rig.aborted.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(w.counters.refused.load(Ordering::SeqCst), 0);
+    let fresh = pattern(4096);
+    assert!(echo_once(w.echo, &fresh).await.unwrap() == fresh, "the session with fresh keys serves");
 }
 
 /// G5: the hop is hybrid because the profile says so, not because the process was started

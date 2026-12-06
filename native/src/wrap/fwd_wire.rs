@@ -119,6 +119,10 @@ pub enum ResetCode {
     Observe,
     /// The side that sent it is shutting down.
     Shutdown,
+    /// The session's keys are past their bound and the time or the bytes it had left to
+    /// finish its streams are used up (the rekey drain limit). The stream was working; a new
+    /// connection runs under fresh keys.
+    RekeyDrain,
 }
 
 impl ResetCode {
@@ -134,6 +138,7 @@ impl ResetCode {
             ResetCode::Abort => 7,
             ResetCode::Observe => 8,
             ResetCode::Shutdown => 9,
+            ResetCode::RekeyDrain => 10,
         }
     }
 
@@ -149,6 +154,7 @@ impl ResetCode {
             6 => ResetCode::Protocol,
             8 => ResetCode::Observe,
             9 => ResetCode::Shutdown,
+            10 => ResetCode::RekeyDrain,
             _ => ResetCode::Abort,
         }
     }
@@ -165,6 +171,7 @@ impl ResetCode {
             ResetCode::Abort => "abort",
             ResetCode::Observe => "observe",
             ResetCode::Shutdown => "shutdown",
+            ResetCode::RekeyDrain => "rekey-drain",
         }
     }
 }
@@ -541,7 +548,7 @@ mod tests {
 
     #[test]
     fn unknown_reset_codes_stay_a_reset() {
-        for b in [0u8, 7, 10, 200] {
+        for b in [0u8, 7, 11, 200] {
             assert_eq!(ResetCode::from_byte(b), ResetCode::Abort);
         }
         for code in [
@@ -554,9 +561,13 @@ mod tests {
             ResetCode::Abort,
             ResetCode::Observe,
             ResetCode::Shutdown,
+            ResetCode::RekeyDrain,
         ] {
             assert_eq!(ResetCode::from_byte(code.as_byte()), code);
         }
+        // The drain limit has a code and a name of its own: a stream it ended is told apart
+        // from one that failed.
+        assert_eq!((ResetCode::RekeyDrain.as_byte(), ResetCode::RekeyDrain.label()), (10, "rekey-drain"));
     }
 
     // Property: any sequence of random valid frames survives encoding, concatenation and

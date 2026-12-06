@@ -88,6 +88,9 @@ pub struct Counters {
     pub revoked: AtomicU64,
     /// Sessions ended to be rebuilt with fresh keys.
     pub rekeys: AtomicU64,
+    /// Of those: sessions that used up their rekey drain limit, so that the streams they
+    /// still carried were reset (enforced on this side, or by the peer and seen here).
+    pub drain_forced: AtomicU64,
     /// Grants issued.
     pub redemptions: AtomicU64,
 }

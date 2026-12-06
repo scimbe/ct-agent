@@ -33,10 +33,16 @@
 //! old session takes no new stream from then on, the streams it carries run to their own end
 //! under the keys they started with, and every new stream goes to a session with fresh keys
 //! that is built at that moment (see [`Client::run`]). A session that only finishes its
-//! streams is *draining*; [`Tuning::drain_max`] bounds how long it may, if the provider or
-//! the member wants a bound. The accepting side does not end a session for its age or
-//! volume while it carries a stream; at twice a bound it stops accepting new streams on it,
-//! which a correct initiator never notices.
+//! streams is *draining*, and a drain is never unbounded: [`Tuning::drain_max`] is a time and
+//! a number of bytes since the drain began (10 minutes or 256 MiB unless configured), and
+//! whichever is used up first ends it. At 80 % of either the log says so. At the limit the
+//! streams that are still open are ended in order, none of them silently: each gets a reset
+//! with the code `rekey-drain` on the wire and at its local end, the path is closed with
+//! [`CLOSE_DRAIN_LIMIT`], and the session is counted ([`Counters::drain_forced`]). The
+//! accepting side does not end a session for its age or volume while the member may still
+//! move on; at twice a bound it stops accepting new streams on it, which a correct initiator
+//! never notices, and from then on the same drain limit runs on its side. So no set of keys
+//! is in use for longer than twice the key bound plus the drain limit, whatever the peer does.
 
 use std::collections::HashMap;
 use std::io;
@@ -48,6 +54,7 @@ use std::time::Duration;
 use ct_common::channel::CHANNEL_ENDPOINT_RELAY_ONLY;
 use ct_common::channel_wire::{ChannelJoinOutcome, PHASE_MARKER_RELAY};
 use ct_common::ctwrap::channel_id::{EdgeEntry, WrapChannelDescriptor};
+use ct_common::ctwrap::drain::{DrainBound, DrainPolicy, DrainState};
 use ct_common::ctwrap::join::{present_wrap_join_quic, WrapJoinRequest};
 use ct_common::ctwrap::e2e::{e2e_initiate, e2e_respond, Admission, Authorized, E2eError, Established, GateKey, RekeyPolicy, SUITE_NAME};
 use ct_common::ctwrap::grant::{authorize_handshake_peer, verify_grant_for_wrap_channel, SignedChannelGrantV2};
@@ -77,6 +84,18 @@ pub const CLOSE_REVOKED: u32 = 77;
 /// QUIC application close code: the session ended because its keys reached their bound and
 /// its last stream is done; the next stream runs on a session with fresh keys.
 pub const CLOSE_REKEY: u32 = 78;
+/// QUIC application close code: the session was past its key bound and used up the time or
+/// the bytes it had to finish its streams ([`Tuning::drain_max`]). The streams it still
+/// carried were reset with the code `rekey-drain`; a new connection runs under fresh keys.
+pub const CLOSE_DRAIN_LIMIT: u32 = 79;
+/// The reason text that goes with [`CLOSE_DRAIN_LIMIT`].
+const DRAIN_LIMIT_REASON: &str = "rekey drain limit";
+/// How often a draining session is measured against its limit. The byte bound is exceeded by
+/// at most what the session carries in this time.
+const DRAIN_TICK: Duration = Duration::from_millis(200);
+/// After the streams of a session were reset at its drain limit: how long the session waits
+/// for both directions to end in order before it closes the path regardless.
+const CUT_GRACE: Duration = Duration::from_secs(3);
 
 /// The key exchange of the hop under a session, as `status` names it: the one group of the
 /// provider every listener and dial of this module is built on.
@@ -107,9 +126,9 @@ pub struct Tuning {
     pub recheck: Duration,
     /// The oldest revocation list the initiating side accepts.
     pub revocation_max_age: Duration,
-    /// How long a session past its key bound may go on finishing the streams it carries.
-    /// `None`: until they end by themselves.
-    pub drain_max: Option<Duration>,
+    /// How long, and for how many bytes, a session past its key bound may go on finishing
+    /// the streams it carries. There is no value that means "until they end by themselves".
+    pub drain_max: DrainPolicy,
 }
 
 impl Default for Tuning {
@@ -118,7 +137,7 @@ impl Default for Tuning {
             rekey: RekeyPolicy::DEFAULT,
             recheck: plane::REVOCATION_RECHECK,
             revocation_max_age: plane::REVOCATION_MAX_AGE,
-            drain_max: None,
+            drain_max: DrainPolicy::DEFAULT,
         }
     }
 }
@@ -149,12 +168,73 @@ fn backstop_due(policy: &RekeyPolicy, bytes: u64, age: Duration) -> bool {
     bytes >= policy.max_bytes.saturating_mul(2) || age >= policy.max_age.saturating_mul(2)
 }
 
-/// Whether a session that has been draining since `since` has used up [`Tuning::drain_max`].
-fn drain_over(tuning: &Tuning, since: Option<Instant>) -> bool {
-    match (tuning.drain_max, since) {
-        (Some(max), Some(since)) => since.elapsed() >= max,
-        _ => false,
+/// A session that takes no new stream and finishes the ones it carries, measured against
+/// [`Tuning::drain_max`] from the moment that began.
+struct Draining {
+    since: Instant,
+    /// What the session had carried when the drain began; only what comes after counts.
+    bytes_at_start: u64,
+    warned: bool,
+    /// Set when the limit was reached: which bound, and until when the session waits for an
+    /// end in order.
+    cut: Option<(DrainBound, Instant)>,
+}
+
+/// What a draining session has to do now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainStep {
+    Nothing,
+    /// 80 % of this bound is used: say so, once.
+    Warn(DrainBound),
+    /// This bound is reached: reset the streams that are left.
+    Cut(DrainBound),
+    /// The streams were reset and the path did not end in order in time: close it.
+    GraceOver,
+}
+
+impl Draining {
+    fn begin(session_bytes: u64) -> Self {
+        Self { since: Instant::now(), bytes_at_start: session_bytes, warned: false, cut: None }
     }
+
+    /// Seconds and bytes of the limit that are used.
+    fn used(&self, session_bytes: u64) -> (u64, u64) {
+        (self.since.elapsed().as_secs(), session_bytes.saturating_sub(self.bytes_at_start))
+    }
+
+    /// Whether the limit was reached (and the streams reset).
+    fn forced(&self) -> bool {
+        self.cut.is_some()
+    }
+
+    fn step(&mut self, policy: &DrainPolicy, session_bytes: u64) -> DrainStep {
+        if let Some((_, deadline)) = self.cut {
+            return if Instant::now() >= deadline { DrainStep::GraceOver } else { DrainStep::Nothing };
+        }
+        match policy.state(self.since.elapsed(), session_bytes.saturating_sub(self.bytes_at_start)) {
+            DrainState::Over(bound) => {
+                self.cut = Some((bound, Instant::now() + CUT_GRACE));
+                DrainStep::Cut(bound)
+            }
+            DrainState::Warn(bound) if !self.warned => {
+                self.warned = true;
+                DrainStep::Warn(bound)
+            }
+            DrainState::Warn(_) | DrainState::Within => DrainStep::Nothing,
+        }
+    }
+
+    /// `time: 480 of 600 s, 1024 of 268435456 bytes`: where the session stands, for the log.
+    fn progress(&self, bound: DrainBound, policy: &DrainPolicy, session_bytes: u64) -> String {
+        let (secs, bytes) = self.used(session_bytes);
+        format!("{}: {secs} of {} s, {bytes} of {} bytes", bound.label(), policy.max_age().as_secs(), policy.max_bytes())
+    }
+}
+
+fn drain_tick() -> tokio::time::Interval {
+    let mut tick = tokio::time::interval(DRAIN_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
 }
 
 /// What a session runs over: one QUIC stream and the connection it belongs to. The session
@@ -242,12 +322,12 @@ fn session_bytes(stats: &FwdStats) -> u64 {
 
 /// Adds what one session counted to the counters of the whole process, tick by tick.
 struct Fold {
-    last: [u64; 6],
+    last: [u64; 7],
 }
 
 impl Fold {
     fn new() -> Self {
-        Self { last: [0; 6] }
+        Self { last: [0; 7] }
     }
 
     fn run(&mut self, session: &FwdStats, total: &FwdStats) {
@@ -258,6 +338,7 @@ impl Fold {
             (&session.streams_refused, &total.streams_refused),
             (&session.datagrams_in, &total.datagrams_in),
             (&session.datagrams_out, &total.datagrams_out),
+            (&session.streams_cut, &total.streams_cut),
         ];
         for (i, (from, to)) in pairs.into_iter().enumerate() {
             let now = from.load(Ordering::Relaxed);
@@ -710,24 +791,35 @@ pub(crate) async fn serve_session(
 
     let Carrier { send, recv, conn, .. } = carrier;
     let (stop, stop_rx) = watch::channel(false);
+    let (cut, cut_rx) = watch::channel(false);
     let stats = Arc::new(FwdStats::default());
-    let (plain, engine) = fwd::spawn_acceptor(resolver, &holder, limits, stats.clone(), stop_rx);
+    let (plain, engine) = fwd::spawn_acceptor(resolver, &holder, limits, stats.clone(), stop_rx, cut_rx);
     let pump = ct_common::noise::noise_pump(established.transport, tokio::io::join(recv, send), plain);
     tokio::pin!(pump);
     let started = Instant::now();
-    let mut draining: Option<Instant> = None;
+    let mut draining: Option<Draining> = None;
     let mut revocations = shared.revocations.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut drain_tick = drain_tick();
     let mut fold = Fold::new();
     let (code, why): (u32, &str) = loop {
         tokio::select! {
             _ = &mut pump => {
                 // Why the member ended the session is in the code it closes the connection
                 // with, right after its last frame: a session that moved on to fresh keys
-                // and finished its last stream says so.
+                // and finished its last stream says so, and so does one that reset the
+                // streams it had left at its drain limit.
                 let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
-                let rekeyed = draining.is_some() || peer_close_code(&conn) == Some(CLOSE_REKEY);
-                break if rekeyed { (CLOSE_REKEY, "rekey") } else { (CLOSE_NORMAL, "closed") };
+                let peer = peer_close_code(&conn);
+                let forced = draining.as_ref().is_some_and(Draining::forced) || peer == Some(CLOSE_DRAIN_LIMIT);
+                let rekeyed = draining.is_some() || peer == Some(CLOSE_REKEY);
+                break if forced {
+                    (CLOSE_DRAIN_LIMIT, "rekey: drain limit")
+                } else if rekeyed {
+                    (CLOSE_REKEY, "rekey")
+                } else {
+                    (CLOSE_NORMAL, "closed")
+                };
             }
             _ = revocations.changed() => {
                 if shared.is_revoked(&digest) {
@@ -743,14 +835,34 @@ pub(crate) async fn serve_session(
                     break (CLOSE_REVOKED, "expired");
                 }
                 if draining.is_none() && backstop_due(&tuning.rekey, session_bytes(&stats), started.elapsed()) {
-                    // The member did not move on at the bound. No stream is cut: this session
-                    // takes no new one, the ones it carries finish, then it ends.
-                    draining = Some(Instant::now());
+                    // The member did not move on at the bound. This session takes no new
+                    // stream; the ones it carries may finish within the drain limit, which
+                    // starts here, then it ends.
+                    draining = Some(Draining::begin(session_bytes(&stats)));
                     let _ = stop.send(true);
                     eprintln!("ct-agent expose: session of member {holder} is past twice its key bound; it takes no new stream");
                 }
-                if drain_over(&tuning, draining) {
-                    break (CLOSE_REKEY, "rekey: drain time over");
+            }
+            _ = drain_tick.tick(), if draining.is_some() => {
+                let Some(drain) = draining.as_mut() else { continue };
+                let (bytes, open) = (session_bytes(&stats), stats.streams_open.load(Ordering::Relaxed));
+                match drain.step(&tuning.drain_max, bytes) {
+                    DrainStep::Nothing => {}
+                    DrainStep::Warn(bound) => eprintln!(
+                        "ct-agent expose: warning: session of member {holder} has used {} % of its rekey drain limit ({}); {open} stream(s) still open will be reset at the limit",
+                        ct_common::ctwrap::drain::DRAIN_WARN_PERCENT,
+                        drain.progress(bound, &tuning.drain_max, bytes)
+                    ),
+                    DrainStep::Cut(bound) => {
+                        eprintln!(
+                            "ct-agent expose: session of member {holder} reached its rekey drain limit ({}); resetting {open} stream(s) (code rekey-drain)",
+                            drain.progress(bound, &tuning.drain_max, bytes)
+                        );
+                        // The engine resets every stream and ends in order; the pump above
+                        // ends with it. The grace bounds a peer that does not follow.
+                        let _ = cut.send(true);
+                    }
+                    DrainStep::GraceOver => break (CLOSE_DRAIN_LIMIT, "rekey: drain limit"),
                 }
             }
             _ = stopped(&mut shutdown) => {
@@ -762,7 +874,7 @@ pub(crate) async fn serve_session(
     // Dropping the engine closes every connection it holds to a service, at once.
     drop(engine);
     fold.run(&stats, &shared.stats);
-    conn.close(VarInt::from_u32(code), why.as_bytes());
+    conn.close(VarInt::from_u32(code), if code == CLOSE_DRAIN_LIMIT { DRAIN_LIMIT_REASON.as_bytes() } else { why.as_bytes() });
     shared.counters.sessions.fetch_sub(1, Ordering::Relaxed);
     match code {
         CLOSE_REVOKED => {
@@ -771,6 +883,10 @@ pub(crate) async fn serve_session(
         }
         CLOSE_REKEY => {
             shared.counters.rekeys.fetch_add(1, Ordering::Relaxed);
+        }
+        CLOSE_DRAIN_LIMIT => {
+            shared.counters.rekeys.fetch_add(1, Ordering::Relaxed);
+            shared.counters.drain_forced.fetch_add(1, Ordering::Relaxed);
         }
         _ => {}
     }
@@ -832,6 +948,10 @@ enum End {
     /// The session was past its key bound and its last stream is done (or the accepting side
     /// ended it for its age). Nothing to report; the successor is up already or built at once.
     Rekey,
+    /// The session was past its key bound and its drain limit was used up, here or on the
+    /// accepting side: the streams it still carried were reset. The session said so in the
+    /// log; the successor is up already or built at once.
+    DrainLimit,
 }
 
 /// A session that is up, before its loop starts.
@@ -1204,7 +1324,7 @@ impl Client {
                         connect_at = Instant::now() + pause;
                         pause = (pause * 2).min(Duration::from_secs(30));
                     }
-                    Err(End::Rekey) => connect_at = Instant::now(),
+                    Err(End::Rekey | End::DrainLimit) => connect_at = Instant::now(),
                 }
                 continue;
             }
@@ -1222,7 +1342,7 @@ impl Client {
                     match end {
                         End::Shutdown => {}
                         End::Fatal(code, message) => break Some((code, message)),
-                        End::Rekey => {
+                        End::Rekey | End::DrainLimit => {
                             if was_current {
                                 pause = Duration::from_millis(500);
                                 connect_at = Instant::now();
@@ -1298,8 +1418,10 @@ async fn run_session(
     let Session { carrier, established, descriptor, own_digest, own_expiry, peer_digest, peer_expiry } = session;
     let Carrier { send, recv, conn, .. } = carrier;
     let (stop, stop_rx) = watch::channel(false);
+    let (cut, cut_rx) = watch::channel(false);
     let stats = Arc::new(FwdStats::default());
-    let (plain, engine, closed_to_new) = fwd::spawn_initiator_handing_over(shared.queue.clone(), shared.limits.clone(), stats.clone(), stop_rx);
+    let (plain, engine, closed_to_new) =
+        fwd::spawn_initiator_handing_over(shared.queue.clone(), shared.limits.clone(), stats.clone(), stop_rx, cut_rx);
     let pump = ct_common::noise::noise_pump(established.transport, tokio::io::join(recv, send), plain);
     tokio::pin!(pump);
     // The engine's word that it is closed to new requests is passed on as it is: `retired`
@@ -1308,9 +1430,10 @@ async fn run_session(
     tokio::pin!(closed_to_new);
     let started = Instant::now();
     let mut asked = false;
-    let mut draining: Option<Instant> = None;
+    let mut draining: Option<Draining> = None;
     let mut last_list = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut drain_tick = drain_tick();
     let mut recheck = tokio::time::interval_at(Instant::now() + shared.tuning.recheck, shared.tuning.recheck);
     let mut fold = Fold::new();
     let end = loop {
@@ -1322,6 +1445,16 @@ async fn run_session(
                         _ if now_unix() >= own_expiry => End::Fatal(EXIT_REFUSED, "this member's grant has expired".to_string()),
                         _ => End::Retry("the provider ended the session: grant revoked".to_string()),
                     },
+                    // The streams this session had left were reset at its drain limit and both
+                    // directions ended in order: the end this side asked for.
+                    _ if draining.as_ref().is_some_and(Draining::forced) => End::DrainLimit,
+                    // The accepting side enforced its own drain limit (this session was past
+                    // twice its key bound): its resets with the code rekey-drain are counted.
+                    Some(CLOSE_DRAIN_LIMIT) => End::DrainLimit,
+                    _ if stats.streams_cut.load(Ordering::Relaxed) > 0 => {
+                        eprintln!("ct-agent wrap: session {id}: the provider reset its streams at the rekey drain limit (code rekey-drain); new connections use fresh keys");
+                        End::DrainLimit
+                    }
                     Some(CLOSE_REKEY) => End::Rekey,
                     // Its last stream is done: the end this session was waiting for.
                     _ if draining.is_some() => End::Rekey,
@@ -1352,8 +1485,27 @@ async fn run_session(
                     asked = true;
                     let _ = moved_on.send(id);
                 }
-                if drain_over(&shared.tuning, draining) {
-                    break End::Rekey;
+            }
+            _ = drain_tick.tick(), if draining.is_some() => {
+                let Some(drain) = draining.as_mut() else { continue };
+                let (bytes, open) = (session_bytes(&stats), stats.streams_open.load(Ordering::Relaxed));
+                match drain.step(&shared.tuning.drain_max, bytes) {
+                    DrainStep::Nothing => {}
+                    DrainStep::Warn(bound) => eprintln!(
+                        "ct-agent wrap: warning: session {id} has used {} % of its rekey drain limit ({}); {open} stream(s) still open will be reset at the limit",
+                        ct_common::ctwrap::drain::DRAIN_WARN_PERCENT,
+                        drain.progress(bound, &shared.tuning.drain_max, bytes)
+                    ),
+                    DrainStep::Cut(bound) => {
+                        eprintln!(
+                            "ct-agent wrap: session {id} reached its rekey drain limit ({}); resetting {open} stream(s) (code rekey-drain), new connections use fresh keys",
+                            drain.progress(bound, &shared.tuning.drain_max, bytes)
+                        );
+                        // The engine resets every stream and ends in order; the pump above
+                        // ends with it. The grace bounds a peer that does not follow.
+                        let _ = cut.send(true);
+                    }
+                    DrainStep::GraceOver => break End::DrainLimit,
                 }
             }
             _ = &mut closed_to_new, if retired.is_some() => {
@@ -1361,7 +1513,7 @@ async fn run_session(
             }
             changed = retire.changed(), if draining.is_none() => {
                 if changed.is_ok() && *retire.borrow() {
-                    draining = Some(Instant::now());
+                    draining = Some(Draining::begin(session_bytes(&stats)));
                     // A stop is a drain: no new stream, the open ones finish, then the engine
                     // ends and with it the pump above.
                     let _ = stop.send(true);
@@ -1388,13 +1540,18 @@ async fn run_session(
             shared.counters.rekeys.fetch_add(1, Ordering::Relaxed);
             CLOSE_REKEY
         }
+        End::DrainLimit => {
+            shared.counters.rekeys.fetch_add(1, Ordering::Relaxed);
+            shared.counters.drain_forced.fetch_add(1, Ordering::Relaxed);
+            CLOSE_DRAIN_LIMIT
+        }
         End::Fatal(..) => {
             shared.counters.revoked.fetch_add(1, Ordering::Relaxed);
             CLOSE_REVOKED
         }
         _ => CLOSE_NORMAL,
     };
-    conn.close(VarInt::from_u32(code), b"");
+    conn.close(VarInt::from_u32(code), if code == CLOSE_DRAIN_LIMIT { DRAIN_LIMIT_REASON.as_bytes() } else { b"" });
     (id, end)
 }
 
@@ -1426,12 +1583,67 @@ mod tests {
         assert!(!backstop_due(&p, 2 * gib - 1, 2 * hour - Duration::from_secs(1)));
         assert!(backstop_due(&p, 2 * gib, Duration::ZERO));
         assert!(backstop_due(&p, 0, 2 * hour));
-        // Draining has no deadline unless one is configured.
-        let long_ago = Instant::now() - Duration::from_secs(1);
-        assert!(!drain_over(&Tuning::default(), Some(long_ago)));
-        assert!(!drain_over(&Tuning { drain_max: Some(Duration::from_secs(60)), ..Tuning::default() }, Some(long_ago)));
-        assert!(drain_over(&Tuning { drain_max: Some(Duration::from_millis(500)), ..Tuning::default() }, Some(long_ago)));
-        assert!(!drain_over(&Tuning { drain_max: Some(Duration::ZERO), ..Tuning::default() }, None));
+    }
+
+    #[test]
+    fn a_drain_always_has_a_limit_and_the_default_is_ten_minutes_or_256_mib() {
+        let d = Tuning::default().drain_max;
+        assert_eq!((d.max_age(), d.max_bytes()), (Duration::from_secs(600), 256 << 20));
+        assert_eq!(d, DrainPolicy::DEFAULT);
+    }
+
+    /// The steps of a draining session against the product default, on a clock the test
+    /// moves: nothing below 80 %, one warning, the cut at the limit and not a tick before,
+    /// then the grace.
+    #[tokio::test(start_paused = true)]
+    async fn a_draining_session_warns_once_at_80_percent_and_is_cut_at_the_time_limit_not_before() {
+        let policy = DrainPolicy::DEFAULT;
+        let mut d = Draining::begin(5000);
+        assert_eq!(d.step(&policy, 5000), DrainStep::Nothing);
+        tokio::time::advance(Duration::from_secs(479)).await;
+        assert_eq!(d.step(&policy, 5000), DrainStep::Nothing);
+        assert!(!d.forced());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(d.step(&policy, 5000), DrainStep::Warn(DrainBound::Time), "80 % of ten minutes");
+        assert_eq!(d.progress(DrainBound::Time, &policy, 5100), "time: 480 of 600 s, 100 of 268435456 bytes");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(d.step(&policy, 5000), DrainStep::Nothing, "the warning is said once");
+        tokio::time::advance(Duration::from_millis(59_999)).await;
+        assert_eq!(d.step(&policy, 5000), DrainStep::Nothing, "one millisecond before the limit nothing is cut");
+        assert!(!d.forced());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(d.step(&policy, 5000), DrainStep::Cut(DrainBound::Time));
+        assert!(d.forced());
+        assert_eq!(d.step(&policy, 5000), DrainStep::Nothing, "the cut is asked for once; then the session waits for the end in order");
+        tokio::time::advance(CUT_GRACE - Duration::from_millis(1)).await;
+        assert_eq!(d.step(&policy, 5000), DrainStep::Nothing);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(d.step(&policy, 5000), DrainStep::GraceOver);
+    }
+
+    /// The byte bound counts what the session carried since the drain began, not before, and
+    /// ends the drain when the time bound is far away.
+    #[tokio::test(start_paused = true)]
+    async fn a_draining_session_is_cut_at_the_byte_limit_whichever_comes_first() {
+        let policy = DrainPolicy::DEFAULT;
+        let before: u64 = 900 << 20;
+        let mut d = Draining::begin(before);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(d.step(&policy, before), DrainStep::Nothing, "what the session carried before the drain does not count");
+        assert_eq!(d.step(&policy, before + 214_748_364), DrainStep::Nothing);
+        assert_eq!(d.step(&policy, before + 214_748_365), DrainStep::Warn(DrainBound::Bytes), "80 % of 256 MiB");
+        assert_eq!(d.step(&policy, before + (256 << 20) - 1), DrainStep::Nothing, "one byte before the limit nothing is cut");
+        assert!(!d.forced());
+        assert_eq!(d.step(&policy, before + (256 << 20)), DrainStep::Cut(DrainBound::Bytes));
+        assert_eq!(d.used(before + (256 << 20)), (5, 256 << 20));
+        // A drain that reaches a bound without passing 80 % first (a burst between two
+        // looks) is cut all the same.
+        let mut burst = Draining::begin(0);
+        assert_eq!(burst.step(&policy, 300 << 20), DrainStep::Cut(DrainBound::Bytes));
+        // Time first, when time comes first.
+        let mut slow = Draining::begin(0);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert_eq!(slow.step(&policy, 1), DrainStep::Cut(DrainBound::Time));
     }
 
     #[test]
