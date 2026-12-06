@@ -19,8 +19,8 @@ use super::fwd_wire::Proto;
 use super::plane::{self, Counters, PlaneClient, PlaneError, Redeemed, RevocationList, Shared};
 use super::policy::{loopback_trust_hint, probe_loopback_trust};
 use super::session::{self, Client, Link, Tuning};
-use super::state::{self, ExposeConfig, ExposeState, JoinState, Journal, LimitsConfig, ServiceConfig};
-use super::{ingress, EXIT_REFUSED, EXIT_STATE, EXIT_UNAVAILABLE, EXIT_USAGE, EXIT_VERIFY};
+use super::state::{self, ExposeConfig, ExposeState, JoinState, Journal, LimitsConfig, ServiceConfig, WebConfig, WEB_SERVICE};
+use super::{ingress, web, EXIT_REFUSED, EXIT_STATE, EXIT_UNAVAILABLE, EXIT_USAGE, EXIT_VERIFY};
 use crate::codec::{hex_encode, now_unix};
 use crate::secret_file::write_durable;
 
@@ -36,6 +36,7 @@ ct-agent expose -- offer local TCP/UDP services over an end-to-end encrypted cha
 
 USAGE:
     ct-agent expose <HOST:PORT | PORT> [--name NAME] [the options of init] [--label TEXT] [--observe]
+    ct-agent expose --web <HOST:PORT | PORT> --web-listen IP:PORT [--name NAME] [the web options] [--label TEXT]
     ct-agent expose init <name> --config wrap.toml
     ct-agent expose init <name> --listen IP:PORT --advertise HOST:PORT --service NAME=[udp:]HOST:PORT[@PORT]...
                                 [--plane-listen IP:PORT] [--plane-url URL] [--confirm]
@@ -48,6 +49,7 @@ USAGE:
     ct-agent expose members <name> [--json]
     ct-agent expose confirm <name> <id>
     ct-agent expose revoke <name> <id|label>
+    ct-agent expose web <name> [off | on]
     ct-agent expose rotate <name> --yes
     ct-agent expose remove <name> --yes
 
@@ -75,6 +77,32 @@ USAGE:
                  --listen and --advertise are optional: a provider behind NAT has neither.
     --edge-ca FILE        The CA certificate (PEM or DER) the relay's certificate is issued
                  under. Pinned, and part of the channel id.
+    --web HOST:PORT       A web application for browsers, without any installation on their
+                 side: this expose delivers the page, service worker and wasm module that
+                 make a browser a member of the channel (hybrid handshake in the browser,
+                 the application through the tunnel only), on --web-listen. The channel has
+                 this one service, `web`. A member opens `<origin>/#<invite code>` once.
+                 The web options:
+                 --web-listen IP:PORT    the browser entrance (TCP)
+                 --web-tls-cert FILE --web-tls-key FILE   PEM; the entrance then speaks TLS 1.3
+                          with X25519MLKEM768 only. Without them it speaks plain HTTP: for
+                          a loopback entrance behind a TLS terminator on this host. Browsers
+                          run a service worker on https:// (and on localhost) only.
+                 --web-origin URL        the origin browsers use (https://app.example) when
+                          it is not the entrance's own address
+                 --web-bundle DIR        the shell bundle (else CT_WRAP_WEB_BUNDLE, else
+                          ct-wrap-web next to this binary)
+                 --web-signed-by FILE    deliver the bundle only if its manifest is signed
+                          by this hybrid public key
+                 --web-grant-valid 1h    lifetime of the grant a browser holds; it is renewed
+                          over the session, membership lasts as `invite --grant-valid` says
+                 --web-script-cookies    show cookies that are not HttpOnly to page scripts
+                 --web-host HOST         the Host header the application expects
+                 --web-max-body BYTES    largest request body
+                 --web-forwarded-for     behind a local TLS terminator: rate-limit by the
+                          address in X-Forwarded-For
+    web          Show the browser entrance, or switch it `off` (every browser deletes its
+                 keys and unregisters the worker; running browser sessions end) and `on`.
     invite       Print a one-time invite code. Hand it over out of band together with the
                  fingerprint `show` prints. The grant is signed here, when the code is redeemed.
     confirm      With --confirm at init: issue the grant of a redemption that is waiting.
@@ -225,9 +253,17 @@ fn parse_service(text: &str) -> Result<ServiceConfig, String> {
     Ok(ServiceConfig { name: name.to_string(), proto: proto.to_string(), target: target.to_string(), port })
 }
 
-const CONFIG_FLAGS: [&str; 3] = ["confirm", "allow-remote", "accept-loopback-trust"];
-const CONFIG_VALUES: [&str; 9] =
-    ["config", "listen", "advertise", "service", "plane-listen", "plane-url", "control-plane", "edge", "edge-ca"];
+const CONFIG_FLAGS: [&str; 5] = ["confirm", "allow-remote", "accept-loopback-trust", "web-script-cookies", "web-forwarded-for"];
+const CONFIG_VALUES: [&str; 19] = [
+    "config", "listen", "advertise", "service", "plane-listen", "plane-url", "control-plane", "edge", "edge-ca",
+    "web", "web-listen", "web-origin", "web-bundle", "web-signed-by", "web-tls-cert", "web-tls-key", "web-grant-valid",
+    "web-host", "web-max-body",
+];
+/// The value options of the browser entrance other than `--web` itself.
+const WEB_VALUES: [&str; 9] = [
+    "web-listen", "web-origin", "web-bundle", "web-signed-by", "web-tls-cert", "web-tls-key", "web-grant-valid", "web-host",
+    "web-max-body",
+];
 
 /// A CA certificate file, PEM (the first certificate in it) or DER, as lowercase hex DER.
 fn read_ca(path: &str) -> Result<String, (i32, String)> {
@@ -264,8 +300,8 @@ fn config_from(args: &Args) -> Result<ExposeConfig, (i32, String)> {
             // listener: it gets one on loopback, on a port nobody is told.
             listen: match args.one("listen")? {
                 Some(l) => l.to_string(),
-                None if !args.all("edge").is_empty() => "127.0.0.1:0".to_string(),
-                None => return Err(usage("--listen IP:PORT (or --edge HOST:PORT, or --config wrap.toml) is required")),
+                None if !args.all("edge").is_empty() || args.one("web")?.is_some() => "127.0.0.1:0".to_string(),
+                None => return Err(usage("--listen IP:PORT (or --edge HOST:PORT, or --web HOST:PORT, or --config wrap.toml) is required")),
             },
             advertise: Vec::new(),
             plane_listen: None,
@@ -278,6 +314,7 @@ fn config_from(args: &Args) -> Result<ExposeConfig, (i32, String)> {
             accept_loopback_trust: false,
             limits: LimitsConfig::default(),
             services: Vec::new(),
+            web: None,
         },
     };
     if args.one("config")?.is_some() {
@@ -308,9 +345,58 @@ fn config_from(args: &Args) -> Result<ExposeConfig, (i32, String)> {
     config.confirm |= args.flag("confirm");
     config.allow_remote |= args.flag("allow-remote");
     config.accept_loopback_trust |= args.flag("accept-loopback-trust");
+    web_from(args, &mut config)?;
     config.validate().map_err(usage)?;
     loopback_trust_by_port(&config)?;
     Ok(config)
+}
+
+/// The browser entrance: `--web HOST:PORT` adds the service `web` and the `[web]` table; the
+/// other web options set fields of that table, from the command line over a `wrap.toml`.
+fn web_from(args: &Args, config: &mut ExposeConfig) -> Outcome {
+    if let Some(target) = args.one("web")? {
+        let (target, _) = quick_target(target).ok_or_else(|| usage(format!("--web {target:?}: expected HOST:PORT or PORT")))?;
+        if !config.services.iter().any(|s| s.name == WEB_SERVICE) {
+            config.services.push(ServiceConfig { name: WEB_SERVICE.to_string(), proto: "tcp".to_string(), target, port: None });
+        }
+        if config.web.is_none() {
+            config.web = Some(WebConfig::default());
+        }
+    }
+    let given = WEB_VALUES.iter().any(|k| !args.all(k).is_empty()) || args.flag("web-script-cookies") || args.flag("web-forwarded-for");
+    let Some(web) = config.web.as_mut() else {
+        return if given { Err(usage("the web options need --web HOST:PORT (or a [web] table in wrap.toml)")) } else { Ok(()) };
+    };
+    let text = |key: &str| -> Result<Option<String>, (i32, String)> { Ok(args.one(key)?.map(str::to_string)) };
+    if let Some(v) = text("web-listen")? {
+        web.listen = v;
+    }
+    if web.listen.is_empty() {
+        return Err(usage("--web needs --web-listen IP:PORT, the address of the browser entrance"));
+    }
+    if let Some(v) = text("web-origin")? {
+        web.origin = Some(v.trim_end_matches('/').to_string());
+    }
+    for (key, field) in [
+        ("web-bundle", &mut web.bundle),
+        ("web-signed-by", &mut web.signed_by),
+        ("web-tls-cert", &mut web.tls_cert),
+        ("web-tls-key", &mut web.tls_key),
+        ("web-host", &mut web.host),
+    ] {
+        if let Some(v) = text(key)? {
+            *field = Some(v);
+        }
+    }
+    if let Some(v) = args.one("web-grant-valid")? {
+        web.grant_secs = Some(parse_span(v).map_err(usage)?);
+    }
+    if let Some(v) = args.one("web-max-body")? {
+        web.max_body_bytes = Some(v.parse().map_err(|_| usage(format!("--web-max-body {v:?}: a number of bytes")))?);
+    }
+    web.script_cookies |= args.flag("web-script-cookies");
+    web.forwarded_for |= args.flag("web-forwarded-for");
+    Ok(())
 }
 
 /// Refuse a configuration whose services are known to trust every local client, unless the
@@ -430,6 +516,9 @@ pub async fn expose_command(args: &[String]) -> i32 {
         "show" => expose_show(rest),
         "invite" => expose_invite(rest).await,
         target if quick_target(target).is_some() => expose_quick(args).await,
+        // `expose --web HOST:PORT ...`: the one-command form for a web application.
+        option if option.starts_with("--") && args.iter().any(|a| a == "--web") => expose_quick(args).await,
+        "web" => expose_web(rest),
         "members" => expose_members(rest),
         "confirm" => expose_confirm(rest),
         "revoke" => expose_revoke(rest),
@@ -471,7 +560,62 @@ fn describe(state: &ExposeState) -> String {
     if !state.config.edges.is_empty() {
         text.push_str(&format!("\nrelay        {} ({} pinned CA)", state.config.edges.join(", "), state.edge_cas.len()));
     }
+    if let Some(web) = &state.config.web {
+        text.push_str(&format!(
+            "\nbrowsers     {} ({}), origin {}, grants of {} s{}",
+            web.listen,
+            if web.tls_cert.is_some() { "TLS 1.3, X25519MLKEM768" } else { "plain HTTP: put TLS in front" },
+            web.public_origin(),
+            web.grant_secs(),
+            if web::killed(&state.dir) { ", SWITCHED OFF" } else { "" },
+        ));
+    }
     text
+}
+
+/// What a bundle that does not verify, or an unusable web configuration, ends a command with.
+fn web_err(e: web::WebError) -> (i32, String) {
+    match e {
+        web::WebError::Bundle(_) => (EXIT_VERIFY, e.to_string()),
+        web::WebError::Config(_) => (EXIT_USAGE, e.to_string()),
+    }
+}
+
+/// `ct-agent expose web <name> [off | on]`.
+fn expose_web(args: &[String]) -> Outcome {
+    let args = Args::parse(args, &[], &[])?;
+    let name = args.name("expose web")?;
+    let dir = state::expose_dir(name).map_err(state_err)?;
+    let state = ExposeState::load(&dir).map_err(state_err)?;
+    let Some(web) = &state.config.web else {
+        return Err(usage(format!("{name} has no browser entrance (expose init ... --web HOST:PORT)")));
+    };
+    let flag = dir.join(web::KILL_FILE);
+    match args.positional.get(1).map(String::as_str) {
+        None => {
+            println!("browser entrance  {}", web.listen);
+            println!("origin            {}", web.public_origin());
+            println!("state             {}", if web::killed(&dir) { "off" } else { "on" });
+            match web::load_bundle(web) {
+                Ok(bundle) => println!("bundle            build {}", bundle.build_id()),
+                Err(e) => println!("bundle            {e}"),
+            }
+        }
+        Some("off") => {
+            write_durable(&flag, b"off\n").map_err(state_err)?;
+            println!("browser entrance of {name} switched off: every browser that asks deletes its keys and its worker; running browser sessions end within two seconds");
+        }
+        Some("on") => {
+            match std::fs::remove_file(&flag) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(state_err(e)),
+            }
+            println!("browser entrance of {name} switched on; a browser that was switched off needs a new invitation");
+        }
+        Some(other) => return Err(usage(format!("expose web {name} {other:?}: off or on"))),
+    }
+    Ok(())
 }
 
 fn expose_init(args: &[String], reconfigure: bool) -> Outcome {
@@ -485,6 +629,10 @@ fn init_channel(args: &[String], reconfigure: bool) -> Result<String, (i32, Stri
     let name = args.name("expose init")?;
     let dir = state::expose_dir(name).map_err(state_err)?;
     let config = config_from(&args)?;
+    if let Some(web) = &config.web {
+        // Before any key is created: a bundle that does not verify is delivered to nobody.
+        web::load_bundle(web).map_err(web_err)?;
+    }
     let mut text = String::new();
     let state = if reconfigure {
         let mut state = ExposeState::load(&dir).map_err(state_err)?;
@@ -538,13 +686,40 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>) -> 
             }
         }
     }
+    // The shell bundle is verified before anything is bound.
+    let bundle = match &state.config.web {
+        Some(web) => Some(web::load_bundle(web).map_err(web_err)?),
+        None => None,
+    };
     let shared = Shared::new(state, observe).map_err(state_err)?;
     let (stop, stop_rx) = watch::channel(false);
-    let running = session::start_expose(shared.clone(), Tuning::default(), stop_rx)
+    let running = session::start_expose(shared.clone(), Tuning::default(), stop_rx.clone())
         .await
         .map_err(|e| (EXIT_UNAVAILABLE, e.to_string()))?;
+    let entrance = match bundle {
+        Some(bundle) => match web::start(shared.clone(), bundle, stop_rx).await {
+            Ok(entrance) => Some(entrance),
+            Err(e) => {
+                let _ = stop.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(5), running.stop()).await;
+                return Err(match e {
+                    web::WebError::Bundle(_) => web_err(e),
+                    web::WebError::Config(why) => (EXIT_UNAVAILABLE, why),
+                });
+            }
+        },
+        None => None,
+    };
     eprintln!("{LICENCE_NOTICE}");
     eprintln!("ct-agent expose: serving {name}\n{}", describe(&shared.state));
+    if let Some(entrance) = &entrance {
+        eprintln!(
+            "ct-agent expose: browser entrance {} ({}), shell build {}",
+            entrance.addr,
+            if entrance.tls { "TLS 1.3, X25519MLKEM768" } else { "plain HTTP" },
+            entrance.build
+        );
+    }
     let store = match running.plane {
         Some(addr) => format!("byte store {addr} (TCP)"),
         None => format!("published at {}", shared.state.config.plane_url()),
@@ -553,6 +728,7 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>) -> 
     let status_dir = dir.clone();
     let status_shared = shared.clone();
     let (quic, plane_addr) = (running.quic, running.plane);
+    let web_addr = entrance.as_ref().map(|e| e.addr);
     let status = crate::task_guard::TaskGuard::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
@@ -575,6 +751,10 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>) -> 
                     map.insert("relays".into(), status_shared.state.config.edges.clone().into());
                     map.insert("relay_parked_at".into(), status_shared.relay_parked_at.load(Ordering::Relaxed).into());
                 }
+                if let Some(addr) = web_addr {
+                    map.insert("web".into(), addr.to_string().into());
+                    map.insert("web_off".into(), web::killed(&status_dir).into());
+                }
                 map.insert("observe".into(), status_shared.observe.into());
                 map.insert("updated".into(), now_unix().into());
             }
@@ -585,7 +765,14 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>) -> 
         let Some(label) = first_invite else { return Ok(()) };
         if Journal::open(&dir).map_err(state_err)?.members().is_empty() {
             let code = new_invitation(&shared.state, label, 24 * 3600, 90 * 86_400).await?;
-            eprintln!("ct-agent expose: on the other side run:  ct-agent wrap <code>   (fingerprint {})", short_fingerprint(&shared.channel));
+            match &shared.state.config.web {
+                Some(web) => eprintln!(
+                    "ct-agent expose: the member opens once, in a browser:  {}/#<code>   (fingerprint {})",
+                    web.public_origin(),
+                    short_fingerprint(&shared.channel)
+                ),
+                None => eprintln!("ct-agent expose: on the other side run:  ct-agent wrap <code>   (fingerprint {})", short_fingerprint(&shared.channel)),
+            }
             println!("{code}");
         } else {
             eprintln!("ct-agent expose: this channel has members or open invitations already; `ct-agent expose invite {name}` prints a new code");
@@ -605,6 +792,7 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>) -> 
     eprintln!("ct-agent expose: stopping");
     let _ = stop.send(true);
     drop(status);
+    drop(entrance);
     let _ = tokio::time::timeout(Duration::from_secs(5), running.stop()).await;
     let _ = std::fs::remove_file(dir.join("status.json"));
     outcome
@@ -627,11 +815,17 @@ async fn expose_quick(args: &[String]) -> Outcome {
     let mut flags: Vec<&str> = CONFIG_FLAGS.to_vec();
     flags.push("observe");
     let parsed = Args::parse(args, &flags, &values)?;
-    let (target, port) = parsed.positional.first().and_then(|t| quick_target(t)).ok_or_else(|| usage("expose <HOST:PORT>"))?;
-    if parsed.positional.len() > 1 {
-        return Err(usage(format!("expose {target}: one service per command; unexpected {:?}", parsed.positional[1])));
+    // The service is the one positional, or, for a web application, the value of --web.
+    let for_browsers = parsed.one("web")?.is_some();
+    let named = match parsed.one("web")? {
+        Some(t) => Some(t),
+        None => parsed.positional.first().map(String::as_str),
+    };
+    let (target, port) = named.and_then(quick_target).ok_or_else(|| usage("expose <HOST:PORT>, or expose --web <HOST:PORT>"))?;
+    if parsed.positional.len() > usize::from(!for_browsers) {
+        return Err(usage(format!("expose {target}: one service per command; unexpected {:?}", parsed.positional[usize::from(!for_browsers)])));
     }
-    let default_name = format!("s{port}");
+    let default_name = if for_browsers { format!("web{port}") } else { format!("s{port}") };
     let name = parsed.one("name")?.unwrap_or(&default_name).to_string();
     let dir = state::expose_dir(&name).map_err(state_err)?;
     if dir.join("operator.key").exists() {
@@ -644,7 +838,17 @@ async fn expose_quick(args: &[String]) -> Outcome {
     } else {
         // The options of init, with the environment standing in for the three that say
         // where members find the channel.
-        let mut init: Vec<String> = vec![name.clone(), "--service".into(), format!("{name}={target}")];
+        let mut init: Vec<String> = vec![name.clone()];
+        if for_browsers {
+            init.extend(["--web".into(), target.clone()]);
+            for key in WEB_VALUES {
+                for v in parsed.all(key) {
+                    init.extend([format!("--{key}"), v.clone()]);
+                }
+            }
+        } else {
+            init.extend(["--service".into(), format!("{name}={target}")]);
+        }
         let given = |key: &str| !parsed.all(key).is_empty();
         for (key, env) in [("control-plane", "CT_WRAP_CONTROL_PLANE"), ("edge", "CT_WRAP_EDGE"), ("edge-ca", "CT_WRAP_EDGE_CA")] {
             let from: Vec<String> = if given(key) { parsed.all(key).to_vec() } else { env_list(env) };
@@ -662,7 +866,7 @@ async fn expose_quick(args: &[String]) -> Outcome {
                 init.push(format!("--{flag}"));
             }
         }
-        if !init.iter().any(|a| a == "--listen" || a == "--edge" || a == "--config") {
+        if !for_browsers && !init.iter().any(|a| a == "--listen" || a == "--edge" || a == "--config") {
             return Err(usage(format!(
                 "expose {target}: say where members find this channel:\n  --control-plane URL --edge HOST:PORT --edge-ca FILE   through a control plane and its edge relay (works behind NAT)\n  --listen IP:PORT --advertise HOST:PORT                 directly, at an address members can dial\n(or set CT_WRAP_CONTROL_PLANE, CT_WRAP_EDGE and CT_WRAP_EDGE_CA once)"
             )));
@@ -741,7 +945,10 @@ async fn new_invitation(state: &ExposeState, label: &str, valid: u64, grant_vali
     }
     eprintln!("invitation {} for channel {}", &hex_encode(&commit)[..12], short_fingerprint(&state.channel()));
     eprintln!("redeem within {} s; the grant is then valid for {} days", valid, grant_valid / 86_400);
-    eprintln!("hand this code over out of band; it works once:");
+    match &state.config.web {
+        Some(web) => eprintln!("hand this code over out of band; it works once, in a browser at {}/#<code>:", web.public_origin()),
+        None => eprintln!("hand this code over out of band; it works once:"),
+    }
     Ok(invitation.code.to_code_string().as_str().to_string())
 }
 

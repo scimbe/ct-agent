@@ -96,6 +96,9 @@ fn kem_window() -> u64 {
     now_unix() / 10
 }
 
+/// A cached browser grant: when it was signed, the lifetime asked for, its bytes.
+type WebGrant = (u64, u64, Vec<u8>);
+
 /// Everything the listeners of one running `expose` share.
 pub struct Shared {
     /// Keys and configuration.
@@ -129,6 +132,22 @@ pub struct Shared {
     pub relay_parked_at: AtomicU64,
     signed_revocations: Mutex<Option<(u64, u64, Vec<u8>)>>,
     redeem_window: Mutex<(u64, u32)>,
+    /// The newest short-lived grant of each member of the browser entrance: member, when it
+    /// was signed, the lifetime that was asked for, its bytes. Asked again for the same
+    /// lifetime within a quarter of it, a member gets the same bytes: no signature and no
+    /// journal line per request.
+    web_grants: Mutex<HashMap<[u8; 32], WebGrant>>,
+}
+
+/// Why a member did not get a further grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewRefusal {
+    /// The grant shown is not one this journal issued.
+    NotAMember,
+    /// The member's grant was revoked, or membership has run out.
+    Ended,
+    /// The journal could not be read or written, or the grant could not be signed.
+    Unavailable,
 }
 
 /// Handshakes one source address may start per 10 s.
@@ -165,6 +184,7 @@ impl Shared {
             relay_parked_at: AtomicU64::new(0),
             signed_revocations: Mutex::new(None),
             redeem_window: Mutex::new((0, 0)),
+            web_grants: Mutex::new(HashMap::new()),
             state,
         }))
     }
@@ -181,13 +201,17 @@ impl Shared {
     /// Read what another process appended to the journal; tell the sessions if a grant was
     /// revoked. Called once a second by the running `expose`.
     pub fn refresh(&self) -> std::io::Result<()> {
-        let (before, after) = {
-            let mut j = self.journal();
-            let before = j.revoked().len();
-            j.reload()?;
-            (before, j.revoked().len())
-        };
-        if before != after {
+        let mut journal = self.journal();
+        self.reload(&mut journal)
+    }
+
+    /// Read what was appended to the journal, and tell the sessions and the publisher if the
+    /// set of revoked grants changed by it. Every reload of a running `expose` goes through
+    /// here: whichever path reads a revocation first is the one that announces it.
+    fn reload(&self, journal: &mut Journal) -> std::io::Result<()> {
+        let before = journal.revoked();
+        journal.reload()?;
+        if before != journal.revoked() {
             self.revocations.send_modify(|g| *g += 1);
         }
         Ok(())
@@ -221,6 +245,21 @@ impl Shared {
         Ok(bytes)
     }
 
+    /// The signed invitation with this seed commitment, for the browser entrance: `None` if
+    /// there is none or it was withdrawn. `expose invite` and `expose revoke` are other
+    /// processes; what they appended to the journal counts from the moment they return, not
+    /// from this process's next look at it.
+    pub fn invitation(&self, commit: &[u8; 32]) -> Option<Vec<u8>> {
+        {
+            let mut journal = self.journal();
+            self.reload(&mut journal).ok()?;
+            if matches!(journal.lookup(commit), None | Some(JournalEntry::Revoked { .. })) {
+                return None;
+            }
+        }
+        std::fs::read(self.state.dir.join("invitations").join(hex_encode(commit))).ok()
+    }
+
     fn redemption_allowed(&self) -> bool {
         let window = kem_window();
         let mut w = self.redeem_window.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -247,7 +286,7 @@ impl Shared {
             return (StatusCode::SERVICE_UNAVAILABLE, b"journal unavailable".to_vec());
         };
         let mut journal = self.journal();
-        if journal.reload().is_err() {
+        if self.reload(&mut journal).is_err() {
             return (StatusCode::SERVICE_UNAVAILABLE, b"journal unavailable".to_vec());
         }
         let now = now_unix();
@@ -287,6 +326,60 @@ impl Shared {
             // signature. Nothing here tells a guesser which.
             Err(_) => (StatusCode::FORBIDDEN, b"refused".to_vec()),
         }
+    }
+}
+
+impl Shared {
+    /// A grant of `lifetime` seconds for the member that holds `shown` (a grant of this
+    /// journal's: the one of the redemption or an earlier renewal), never past the end of the
+    /// membership the invitation set. The browser entrance hands these out: at redemption and
+    /// over an established session. A revoked member gets none.
+    pub fn member_grant(&self, shown: &SignedChannelGrantV2, lifetime: u64) -> Result<Vec<u8>, RenewRefusal> {
+        let now = now_unix();
+        let digest = shown.digest();
+        {
+            // What another process appended (a revocation, above all) counts from now.
+            let mut journal = self.journal();
+            self.reload(&mut journal).map_err(|_| RenewRefusal::Unavailable)?;
+            let member = journal.member_of(&digest).ok_or(RenewRefusal::NotAMember)?;
+            if journal.member_revoked(&member) {
+                return Err(RenewRefusal::Ended);
+            }
+            let cache = self.web_grants.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((signed_at, asked, bytes)) = cache.get(&member) {
+                // The answer to the same question, asked again a moment later (a lost answer,
+                // a second tab): the same bytes, no signature and no journal line.
+                if *asked == lifetime && now.saturating_sub(*signed_at) < (lifetime / 4).max(1) {
+                    return Ok(bytes.clone());
+                }
+            }
+        }
+        // A signature and an fsync, under the lock every writer of the journal takes: "not
+        // revoked" is true at the moment this grant comes into existence.
+        let _lock = lock(&self.state.dir).map_err(|_| RenewRefusal::Unavailable)?;
+        let mut journal = self.journal();
+        self.reload(&mut journal).map_err(|_| RenewRefusal::Unavailable)?;
+        let member = journal.member_of(&digest).ok_or(RenewRefusal::NotAMember)?;
+        if journal.member_revoked(&member) {
+            return Err(RenewRefusal::Ended);
+        }
+        let until = journal
+            .grant(&member)
+            .and_then(|g| SignedChannelGrantV2::decode(g).ok())
+            .map(|g| g.grant.base.expires_at)
+            .ok_or(RenewRefusal::NotAMember)?;
+        if now >= until {
+            return Err(RenewRefusal::Ended);
+        }
+        let mut claims = shown.grant.clone();
+        claims.base.expires_at = (now + lifetime).min(until);
+        let fresh = SignedChannelGrantV2::sign(claims, &self.state.operator, &mut OsRng).map_err(|_| RenewRefusal::Unavailable)?;
+        journal.record_renewed(&member, &fresh.digest(), fresh.grant.base.expires_at).map_err(|_| RenewRefusal::Unavailable)?;
+        let bytes = fresh.encode();
+        let mut cache = self.web_grants.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|_, (signed_at, asked, _)| now.saturating_sub(*signed_at) < *asked);
+        cache.insert(member, (now, lifetime, bytes.clone()));
+        Ok(bytes)
     }
 }
 
@@ -912,6 +1005,71 @@ mod tests {
         let stolen = request(&rig, &inv, &thief).await;
         assert_eq!(rig.client.redeem(stolen).await, Err(PlaneError::Refused(409, "already redeemed".into())));
         assert_eq!(rig.shared.counters.redemptions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_member_gets_short_grants_until_it_is_revoked_or_its_membership_runs_out() {
+        let rig = rig(false).await;
+        let inv = invite(&rig, 600);
+        let mut m = member(&rig, "m");
+        m.accept_manifest(&rig.client.manifest().await.unwrap()).unwrap();
+        let req = request(&rig, &inv, &m).await;
+        let Redeemed::Grant(first) = rig.client.redeem(req).await.unwrap() else { panic!("no grant") };
+        let first = SignedChannelGrantV2::decode(&first).unwrap();
+        let until = first.grant.base.expires_at;
+        let holder = m.holder.verifying_key().to_bytes();
+        let check = |grant: &[u8]| {
+            verify_grant_for_wrap_channel(&rig.shared.descriptor, grant, &holder, &m.noise_public, m.mlkem.public(), now_unix()).unwrap();
+            SignedChannelGrantV2::decode(grant).unwrap()
+        };
+
+        // A short grant for the same keys, recorded under the member.
+        let short = check(&rig.shared.member_grant(&first, 40).unwrap());
+        assert!(short.grant.base.expires_at <= now_unix() + 40 && short.grant.base.expires_at < until);
+        assert_eq!((short.grant.noise_pubkey, short.grant.base.holder), (first.grant.noise_pubkey, first.grant.base.holder));
+        let commit = inv.code.seed_commit();
+        assert_eq!(rig.shared.journal().member_of(&short.digest()), Some(commit));
+        // Asked again within a quarter of the lifetime: the same bytes, no new journal line.
+        let lines = || std::fs::read_to_string(rig.shared.state.dir.join("journal.jsonl")).unwrap().lines().count();
+        let before = lines();
+        assert_eq!(rig.shared.member_grant(&short, 40).unwrap(), short.encode());
+        assert_eq!(rig.shared.member_grant(&first, 40).unwrap(), short.encode());
+        assert_eq!(lines(), before);
+        // With a lifetime so short that a quarter of it is over: a new grant, shown the short one.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let next = check(&rig.shared.member_grant(&short, 2).unwrap());
+        assert_ne!(next.digest(), short.digest());
+        assert_eq!(lines(), before + 1);
+        // Never past the end of the membership the invitation set.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let long = check(&rig.shared.member_grant(&next, 10 * 365 * 86_400).unwrap());
+        assert_eq!(long.grant.base.expires_at, until);
+
+        // A grant this journal did not issue gets nothing, whoever signed it.
+        let mut foreign = first.grant.clone();
+        foreign.base.expires_at += 1;
+        let foreign = SignedChannelGrantV2::sign(foreign, &rig.shared.state.operator, &mut OsRng).unwrap();
+        assert_eq!(rig.shared.member_grant(&foreign, 40), Err(RenewRefusal::NotAMember));
+
+        // Revoked by another process, the way `expose revoke` does it: nothing more, at once
+        // (not a second later), whichever of its grants the member shows.
+        let mut other = Journal::open(&rig.shared.state.dir).unwrap();
+        other.revoke_grant(&first.digest()).unwrap();
+        let mut announced = rig.shared.revocations.subscribe();
+        assert_eq!(rig.shared.member_grant(&first, 40), Err(RenewRefusal::Ended));
+        assert!(announced.has_changed().unwrap(), "the path that read the revocation first told the sessions");
+        announced.borrow_and_update();
+        rig.shared.refresh().unwrap();
+        assert!(!announced.has_changed().unwrap(), "and it is announced once");
+        for shown in [&first, &short, &next, &long] {
+            assert_eq!(rig.shared.member_grant(shown, 40), Err(RenewRefusal::Ended));
+            assert!(rig.shared.is_revoked(&shown.digest()));
+        }
+        // The list members and the edge read names the renewed grants too.
+        let list = RevocationList::verify(&rig.shared.descriptor, &rig.shared.revocation_list().unwrap(), now_unix(), 30).unwrap();
+        for shown in [&first, &short, &next, &long] {
+            assert!(list.contains(&shown.digest()));
+        }
     }
 
     #[tokio::test]

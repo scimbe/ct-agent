@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# Build the ct-wrap bundle and the reference provider, then run the interoperability test
-# (node) and the browser test (Playwright, Chromium) against them.
+# Build the ct-wrap bundle, the reference provider and ct-agent, then run the
+# interoperability test (node) and the browser test (Playwright, Chromium) against each
+# provider: the reference provider of the shell crate, and the product, `ct-agent expose
+# --web` (plus agent.mjs, which tests what only the product has).
 #
 #   wasm/tests/run.sh [interop|browser|all]      default: all
+#
+#   CT_WRAP_PROVIDERS="reference agent"   which providers (default: both)
+#   CT_WRAP_AGENT=/path/to/ct-agent       use this binary as the product instead of building one
 #
 # Needs: the Rust toolchain with wasm32-unknown-unknown, wasm-bindgen (see ../web/build.sh),
 # node >= 22, python3, and for the browser test the Chromium of the pinned playwright-core
@@ -23,15 +28,37 @@ target=${CARGO_TARGET_DIR:-$repo/target}
 cargo build --manifest-path "$repo/Cargo.toml" -p ct-wrap-shell --example reference_provider --locked
 export CT_WRAP_PROVIDER=$target/debug/examples/reference_provider
 
+providers=${CT_WRAP_PROVIDERS:-reference agent}
+agent=${CT_WRAP_AGENT:-}
+case " $providers " in
+  *" agent "*)
+    if [ -z "$agent" ]; then
+      cargo build --manifest-path "$repo/Cargo.toml" -p ct-agent --locked
+      agent=$target/debug/ct-agent
+    fi
+    ;;
+esac
+
 cd "$here"
 if [ "$what" != interop ] && [ ! -d node_modules/playwright-core ]; then
   npm ci --no-audit --no-fund
 fi
 status=0
-if [ "$what" = interop ] || [ "$what" = all ]; then
-  timeout 600 node --test --test-reporter=spec interop.mjs || status=1
-fi
-if [ "$what" = browser ] || [ "$what" = all ]; then
-  timeout 1200 node --test --test-reporter=spec browser.mjs || status=1
-fi
+for provider in $providers; do
+  case "$provider" in
+    reference) unset CT_WRAP_AGENT ;;
+    agent) export CT_WRAP_AGENT=$agent ;;
+    *) echo "run.sh: unknown provider $provider (reference, agent)" >&2; exit 64 ;;
+  esac
+  echo "== provider: $provider"
+  if [ "$what" = interop ] || [ "$what" = all ]; then
+    timeout 600 node --test --test-reporter=spec interop.mjs || status=1
+  fi
+  if [ "$what" = browser ] || [ "$what" = all ]; then
+    timeout 1200 node --test --test-reporter=spec browser.mjs || status=1
+    if [ "$provider" = agent ]; then
+      timeout 600 node --test --test-reporter=spec agent.mjs || status=1
+    fi
+  fi
+done
 exit $status

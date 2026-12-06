@@ -1,7 +1,11 @@
-// Shared by interop.mjs and browser.mjs: start the reference application and the reference
-// provider on free ports, stop them again.
-import { spawn } from 'node:child_process';
+// Shared by interop.mjs and browser.mjs: start the reference application and a provider on
+// free ports, stop them again. The provider is the reference provider of the shell crate
+// (CT_WRAP_PROVIDER) or, with CT_WRAP_AGENT set to a ct-agent binary, the product itself:
+// `ct-agent expose --web`, driven through its command line only.
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -43,8 +47,126 @@ function start(command, args, log) {
   return { child, ready, lines };
 }
 
-// env: CT_WRAP_PROVIDER (the reference_provider binary), CT_WRAP_BUNDLE (bundle directory)
+// Which provider the stack runs: 'ct-agent expose --web' or 'reference provider'.
+export const providerKind = process.env.CT_WRAP_AGENT ? 'ct-agent expose --web' : 'reference provider';
+
+// The product as the provider. Everything the tests do to it is a command an operator has:
+// `expose init --web`, `expose run`, `expose invite`, `expose web off|on`, `expose revoke`.
+// What the reference provider's admin port offers beyond that is done from outside: the
+// tunnel sockets are cut in a relay in front of the entrance (a network that drops them), and
+// the handshake hashes of established sessions are read from the agent's event log.
+async function startAgentStack(options) {
+  const agent = process.env.CT_WRAP_AGENT;
+  const bundle = options.bundle || process.env.CT_WRAP_BUNDLE;
+  if (!bundle) throw new Error('CT_WRAP_BUNDLE must be set (use run.sh)');
+  const [appPort, port] = [await freePort(), await freePort()];
+  const log = [];
+  const state = mkdtempSync(path.join(tmpdir(), 'ct-wrap-agent-'));
+  const env = { ...process.env, CT_AGENT_STATE_DIR: state, CT_AGENT_LOG_FORMAT: 'json' };
+  const run = (args) =>
+    new Promise((resolve, reject) => {
+      execFile(agent, args, { env, timeout: 60000 }, (error, stdout, stderr) => {
+        log.push(stderr);
+        if (error) reject(Object.assign(new Error('ct-agent ' + args.join(' ') + ' exited with ' + error.code + ': ' + stderr), { code: error.code, port }));
+        else resolve(stdout.trim());
+      });
+    });
+  const app = start('python3', [path.join(here, 'webapp', 'app.py'), String(appPort)], log);
+  // The browser always talks to a relay in front of the entrance; with options.record it and
+  // one on the application's leg keep what they carry.
+  const front = await recorder(port);
+  const back = options.record ? await recorder(appPort) : null;
+  const origin = (options.tls ? 'https' : 'http') + '://127.0.0.1:' + front.port;
+  let child = null;
+  let build = null;
+  // `expose run`, up when it has said where its browser entrance listens.
+  const launch = async () => {
+    child = spawn(agent, ['expose', 'run', 'web'], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    const mine = child;
+    const up = new Promise((resolve, reject) => {
+      let buffer = '';
+      mine.stderr.on('data', (chunk) => {
+        log.push(String(chunk));
+        if (log.length > 400) log.shift();
+        buffer += chunk;
+        const found = /browser entrance \S+ \([^)]*\), shell build ([0-9a-f]{64})/.exec(buffer);
+        if (found) {
+          build = found[1];
+          resolve();
+        }
+      });
+      mine.on('close', (code) => reject(Object.assign(new Error('ct-agent expose run exited with ' + code + ': ' + log.join('')), { code, port })));
+    });
+    up.catch(() => {});
+    await up;
+  };
+  const stop = () => {
+    app.child.kill('SIGKILL');
+    if (child) child.kill('SIGKILL');
+    front.close();
+    if (back) back.close();
+    rmSync(state, { recursive: true, force: true });
+  };
+  app.ready.catch(() => {});
+  try {
+    const init = ['expose', 'init', 'web', '--web', '127.0.0.1:' + (back ? back.port : appPort), '--web-listen', '127.0.0.1:' + port,
+      '--web-bundle', bundle, '--web-grant-valid', String(options.grantSecs || 900) + 's'];
+    if (options.scriptCookies) init.push('--web-script-cookies');
+    if (options.signedBy) init.push('--web-signed-by', options.signedBy);
+    // Behind the relay the entrance cannot know its public address by itself when it speaks
+    // TLS: the origin is said.
+    if (options.tls) init.push('--web-tls-cert', options.tls.cert, '--web-tls-key', options.tls.key, '--web-origin', origin);
+    const described = await run(init);
+    await Promise.all([app.ready, launch()]);
+    const events = () => {
+      const lines = [];
+      for (const name of ['events.jsonl.1', 'events.jsonl']) {
+        const file = path.join(state, name);
+        if (existsSync(file)) lines.push(...readFileSync(file, 'utf8').split('\n').filter(Boolean));
+      }
+      return lines.map((l) => JSON.parse(l));
+    };
+    return {
+      origin,
+      host: '127.0.0.1:' + front.port,
+      log,
+      front,
+      back,
+      stop,
+      build,
+      channel: /^channel\s+([0-9a-f]{64})$/m.exec(described)[1],
+      invite: () => run(['expose', 'invite', 'web', '--valid', '10m', '--grant-valid', '1h']),
+      kill: () => run(['expose', 'web', 'web', 'off']),
+      unkill: () => run(['expose', 'web', 'web', 'on']),
+      show: () => run(['expose', 'web', 'web']),
+      drop: async () => front.cut(),
+      revoke: async () => {
+        for (const member of JSON.parse(await run(['expose', 'members', 'web', '--json']))) {
+          if (member.state === 'member' || member.state === 'invited') await run(['expose', 'revoke', 'web', member.id]);
+        }
+      },
+      revokeMember: (id) => run(['expose', 'revoke', 'web', id]),
+      // SIGTERM, wait for the exit, start again on the same state directory.
+      restart: async () => {
+        const old = child;
+        const gone = new Promise((resolve) => old.on('close', resolve));
+        old.kill('SIGTERM');
+        await gone;
+        await launch();
+      },
+      events,
+      sessions: async () => events().filter((e) => e.kind === 'pq_e2e_established' && e.path === 'web').map((e) => e.handshake),
+    };
+  } catch (e) {
+    stop();
+    throw e;
+  }
+}
+
+// env: CT_WRAP_PROVIDER (the reference_provider binary), CT_WRAP_BUNDLE (bundle directory),
+// or CT_WRAP_AGENT (a ct-agent binary: the product is the provider)
 export async function startStack(options = {}) {
+  if (process.env.CT_WRAP_AGENT) return startAgentStack(options);
   const provider = process.env.CT_WRAP_PROVIDER;
   const bundle = options.bundle || process.env.CT_WRAP_BUNDLE;
   if (!provider || !bundle) throw new Error('CT_WRAP_PROVIDER and CT_WRAP_BUNDLE must be set (use run.sh)');
@@ -110,9 +232,9 @@ export async function recorder(target) {
   const connections = [];
   const sockets = new Set();
   const server = createServer((near) => {
-    const record = { up: [], down: [] };
-    connections.push(record);
     const far = connect(target, '127.0.0.1');
+    const record = { up: [], down: [], near, far };
+    connections.push(record);
     for (const s of [near, far]) {
       sockets.add(s);
       s.on('error', () => {});
@@ -131,6 +253,18 @@ export async function recorder(target) {
     port: server.address().port,
     // [{ up: Buffer, down: Buffer }] of everything carried so far
     recorded: () => connections.map((c) => ({ up: Buffer.concat(c.up), down: Buffer.concat(c.down) })),
+    // Cut every connection that is open, as a network does; the relay keeps listening.
+    // Returns how many of them were tunnel sockets (WebSocket upgrades).
+    cut: () => {
+      let tunnels = 0;
+      for (const c of connections) {
+        if (c.near.destroyed) continue;
+        if (/\r\nupgrade: websocket\r\n/i.test(Buffer.concat(c.up).subarray(0, 4096).toString('latin1'))) tunnels += 1;
+        c.near.destroy();
+        c.far.destroy();
+      }
+      return tunnels;
+    },
     close: () => {
       server.close();
       sockets.forEach((s) => s.destroy());

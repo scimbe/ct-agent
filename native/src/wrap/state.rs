@@ -236,6 +236,111 @@ impl LimitsConfig {
     }
 }
 
+/// Name of the one service of a channel with a browser entrance.
+pub const WEB_SERVICE: &str = "web";
+/// Lifetime of a grant a browser holds, unless `[web] grant_secs` says otherwise.
+pub const WEB_GRANT_SECS: u64 = 3600;
+
+/// The `[web]` table of a `wrap.toml` (`expose --web`): the browser entrance of a channel.
+/// The agent delivers the shell (page, service worker, wasm module) on this listener, answers
+/// the shell's requests below `/.ct-wrap/` and is the far end of the tunnel socket. The
+/// application itself is the channel's service `web`, reached through the tunnel only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    /// Address the browser entrance binds (TCP, HTTP), `ip:port`.
+    pub listen: String,
+    /// The origin browsers use, `https://app.example` (no path). The tunnel socket is given
+    /// to pages of this origin only. Absent: the origin a request names itself (`Host`), which
+    /// is right for a listener browsers reach directly and wrong behind anything that
+    /// rewrites `Host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Directory of the shell bundle (the output of `wasm/web/build.sh`, or the bundle of a
+    /// release). `CT_WRAP_WEB_BUNDLE`, then `ct-wrap-web` next to the binary, if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
+    /// File with the hybrid public key the bundle's `manifest.sig` must verify with. With it
+    /// a bundle that is not signed by that key is delivered to nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_by: Option<String>,
+    /// TLS certificate chain (PEM) of the listener. With `tls_key`: the listener speaks TLS
+    /// 1.3 with the hybrid key exchange X25519MLKEM768 and nothing else. Without: plain HTTP,
+    /// for a loopback listener behind something that terminates TLS on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<String>,
+    /// Private key (PEM, PKCS#8) to `tls_cert`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<String>,
+    /// Lifetime of a grant a browser holds, seconds ([`WEB_GRANT_SECS`] if absent). The
+    /// browser renews it over its session at half of that; membership itself lasts as long
+    /// as the invitation said (`expose invite --grant-valid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_secs: Option<u64>,
+    /// Make cookies that are not `HttpOnly` visible to the application's page scripts.
+    #[serde(default)]
+    pub script_cookies: bool,
+    /// The `Host` the application expects, if it is not the public host name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Upper bound of a request body in bytes (the worker holds a body in memory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<u64>,
+    /// Count handshakes against the address in `X-Forwarded-For` when the connection comes
+    /// from this host. For a listener behind a local TLS terminator that sets the header;
+    /// never for a listener browsers reach directly (they could name any address).
+    #[serde(default)]
+    pub forwarded_for: bool,
+}
+
+impl WebConfig {
+    /// Lifetime of a browser's grant.
+    pub fn grant_secs(&self) -> u64 {
+        self.grant_secs.unwrap_or(WEB_GRANT_SECS)
+    }
+
+    /// The bundle directory: configured, else `CT_WRAP_WEB_BUNDLE`, else `ct-wrap-web` next
+    /// to the running binary.
+    pub fn bundle_dir(&self) -> Result<PathBuf, String> {
+        if let Some(dir) = &self.bundle {
+            return Ok(PathBuf::from(dir));
+        }
+        if let Some(dir) = std::env::var("CT_WRAP_WEB_BUNDLE").ok().filter(|d| !d.trim().is_empty()) {
+            return Ok(PathBuf::from(dir));
+        }
+        let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("ct-wrap-web")));
+        match beside {
+            Some(dir) if dir.join("manifest.json").is_file() => Ok(dir),
+            _ => Err("web: no shell bundle: say --web-bundle DIR (bundle = \"DIR\" under [web]) or set CT_WRAP_WEB_BUNDLE".to_string()),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.listen.parse::<std::net::SocketAddr>().map_err(|e| format!("web listen {:?}: {e}", self.listen))?;
+        if let Some(origin) = &self.origin {
+            let rest = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
+            if !rest.is_some_and(|r| !r.is_empty() && !r.contains(['/', '?', '#', ' '])) {
+                return Err(format!("web origin {origin:?}: an origin looks like https://app.example or https://app.example:8443"));
+            }
+        }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err("web: tls_cert and tls_key belong together".to_string());
+        }
+        match self.grant_secs {
+            Some(s) if !(10..=90 * 86_400).contains(&s) => Err("web grant_secs: between 10 seconds and 90 days".to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The origin browsers use: configured, else derived from the listener.
+    pub fn public_origin(&self) -> String {
+        match &self.origin {
+            Some(o) => o.clone(),
+            None => format!("{}://{}", if self.tls_cert.is_some() { "https" } else { "http" }, self.listen),
+        }
+    }
+}
+
 /// A `wrap.toml`: everything an `expose` is configured with.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -283,6 +388,10 @@ pub struct ExposeConfig {
     /// Services.
     #[serde(default, rename = "service")]
     pub services: Vec<ServiceConfig>,
+    /// The browser entrance (`expose --web`). A channel with one has exactly one service,
+    /// `web` (TCP): a grant held by a browser reaches the web application and nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebConfig>,
 }
 
 impl ExposeConfig {
@@ -323,7 +432,22 @@ impl ExposeConfig {
         if let Some(p) = &self.plane_listen {
             p.parse::<std::net::SocketAddr>().map_err(|e| format!("plane_listen {p:?}: {e}"))?;
         }
-        if self.advertise.is_empty() && self.edges.is_empty() {
+        if let Some(web) = &self.web {
+            web.validate()?;
+            if self.confirm {
+                // The shell has no state for "wait until the provider confirmed".
+                return Err("web: a channel with a browser entrance cannot have confirm = true".to_string());
+            }
+            let only_web = matches!(self.services.as_slice(), [s] if s.name == WEB_SERVICE && s.proto == "tcp");
+            if !only_web {
+                return Err(format!(
+                    "web: a channel with a browser entrance has exactly one service, {WEB_SERVICE:?} (tcp): what a browser's grant reaches is that application and nothing else"
+                ));
+            }
+        }
+        // A channel with a browser entrance needs no address for `wrap`: browsers come in
+        // through the entrance.
+        if self.advertise.is_empty() && self.edges.is_empty() && self.web.is_none() {
             return Err("advertise: at least one host:port members can reach, or an edge relay (edges)".to_string());
         }
         for a in &self.advertise {
@@ -365,7 +489,12 @@ impl ExposeConfig {
         match (&self.control_plane, &self.plane_url) {
             (Some(cp), _) => cp.trim_end_matches('/').to_string(),
             (None, Some(u)) => u.trim_end_matches('/').to_string(),
-            (None, None) => format!("http://{}", self.advertise.first().map(String::as_str).unwrap_or("")),
+            (None, None) => match (self.advertise.first(), &self.web) {
+                (Some(first), _) => format!("http://{first}"),
+                // Browsers only: what an invitation names is the entrance itself.
+                (None, Some(web)) => web.public_origin(),
+                (None, None) => "http://".to_string(),
+            },
         }
     }
 
@@ -648,6 +777,9 @@ enum Record {
     Redeemed { commit: String, holder: String, noise: String, mlkem: String, grant: String, at: u64 },
     InviteRevoked { commit: String, at: u64 },
     GrantRevoked { digest: String, at: u64 },
+    /// A further grant for the member of `commit`: the same claims with another expiry (the
+    /// short-lived grants of the browser entrance). Only its digest and expiry are kept.
+    Renewed { commit: String, digest: String, expires_at: u64, at: u64 },
 }
 
 /// One member, as `expose members` shows it.
@@ -677,6 +809,12 @@ pub struct Journal {
     pending: BTreeMap<[u8; 32], Vec<u8>>,
     revoked: BTreeSet<[u8; 32]>,
     order: Vec<[u8; 32]>,
+    /// Every grant issued to a member, by digest: the member it belongs to, its expiry, and
+    /// whether it is a renewal (not the grant of the redemption).
+    lineage: HashMap<[u8; 32], ([u8; 32], u64, bool)>,
+    /// Members with a revoked grant. Revocation is of the member: it covers every grant in
+    /// the member's lineage, the ones issued before and any that could be issued after.
+    revoked_members: BTreeSet<[u8; 32]>,
 }
 
 impl Journal {
@@ -690,6 +828,8 @@ impl Journal {
             pending: BTreeMap::new(),
             revoked: BTreeSet::new(),
             order: Vec::new(),
+            lineage: HashMap::new(),
+            revoked_members: BTreeSet::new(),
         };
         j.reload()?;
         Ok(j)
@@ -703,7 +843,7 @@ impl Journal {
                 // Moved aside by a rotation: start over.
                 let had = self.good_len > 0;
                 if had {
-                    *self = Self { path: self.path.clone(), good_len: 0, entries: HashMap::new(), labels: HashMap::new(), pending: BTreeMap::new(), revoked: BTreeSet::new(), order: Vec::new() };
+                    *self = Self { path: self.path.clone(), good_len: 0, entries: HashMap::new(), labels: HashMap::new(), pending: BTreeMap::new(), revoked: BTreeSet::new(), order: Vec::new(), lineage: HashMap::new(), revoked_members: BTreeSet::new() };
                 }
                 return Ok(had);
             }
@@ -712,7 +852,7 @@ impl Journal {
         let len = file.metadata()?.len();
         if len < self.good_len {
             // Replaced by a shorter file (rotation and a new first record): read it afresh.
-            *self = Self { path: self.path.clone(), good_len: 0, entries: HashMap::new(), labels: HashMap::new(), pending: BTreeMap::new(), revoked: BTreeSet::new(), order: Vec::new() };
+            *self = Self { path: self.path.clone(), good_len: 0, entries: HashMap::new(), labels: HashMap::new(), pending: BTreeMap::new(), revoked: BTreeSet::new(), order: Vec::new(), lineage: HashMap::new(), revoked_members: BTreeSet::new() };
         }
         if len == self.good_len {
             return Ok(false);
@@ -760,6 +900,10 @@ impl Journal {
                 let holder_mlkem = MlKemPublicKey::from_bytes(&unhex(&mlkem).ok_or_else(|| invalid("journal: malformed key"))?)
                     .map_err(|e| invalid(format!("journal: {e}")))?;
                 self.pending.remove(&c);
+                let grant = unhex(&grant).ok_or_else(|| invalid("journal: malformed grant"))?;
+                if let Ok(any) = GrantAny::decode(&grant) {
+                    self.lineage.insert(any.digest(), (c, any.claims().expires_at, false));
+                }
                 self.entries.insert(
                     c,
                     JournalEntry::Redeemed {
@@ -767,7 +911,7 @@ impl Journal {
                         holder: id(&holder)?,
                         noise_pubkey: id(&noise)?,
                         holder_mlkem,
-                        grant: unhex(&grant).ok_or_else(|| invalid("journal: malformed grant"))?,
+                        grant,
                     },
                 );
             }
@@ -780,7 +924,26 @@ impl Journal {
                 }
             }
             Record::GrantRevoked { digest, .. } => {
-                self.revoked.insert(id(&digest)?);
+                let d = id(&digest)?;
+                self.revoked.insert(d);
+                // One revoked grant revokes the member: every grant of its lineage.
+                if let Some((member, ..)) = self.lineage.get(&d).copied() {
+                    self.revoked_members.insert(member);
+                    let all: Vec<[u8; 32]> = self.lineage.iter().filter(|(_, (m, ..))| *m == member).map(|(d, _)| *d).collect();
+                    self.revoked.extend(all);
+                }
+            }
+            Record::Renewed { commit, digest, expires_at, .. } => {
+                let (c, d) = (id(&commit)?, id(&digest)?);
+                if !matches!(self.entries.get(&c), Some(JournalEntry::Redeemed { .. })) {
+                    return Err(invalid("journal: renewal for an invitation that was not redeemed"));
+                }
+                self.lineage.insert(d, (c, expires_at, true));
+                // The lock discipline keeps a renewal from following a revocation; a journal
+                // that says otherwise does not get a valid grant out of it.
+                if self.revoked_members.contains(&c) {
+                    self.revoked.insert(d);
+                }
             }
         }
         Ok(())
@@ -844,9 +1007,39 @@ impl Journal {
         self.revoked.contains(digest)
     }
 
-    /// Every revoked digest, sorted.
+    /// The member (seed commitment of its invitation) the grant with `digest` was issued to.
+    pub fn member_of(&self, digest: &[u8; 32]) -> Option<[u8; 32]> {
+        self.lineage.get(digest).map(|(member, ..)| *member)
+    }
+
+    /// Whether the member `commit` has a revoked grant, which revokes all of them.
+    pub fn member_revoked(&self, commit: &[u8; 32]) -> bool {
+        self.revoked_members.contains(commit)
+    }
+
+    /// Record a further grant for the member `commit` (see [`Record::Renewed`]). Refused for
+    /// anything but a member in good standing: the caller holds the directory lock and has
+    /// reloaded, so "not revoked" is true at the moment the grant comes into existence.
+    pub fn record_renewed(&mut self, commit: &[u8; 32], digest: &[u8; 32], expires_at: u64) -> io::Result<()> {
+        if !matches!(self.entries.get(commit), Some(JournalEntry::Redeemed { .. })) || self.revoked_members.contains(commit) {
+            return Err(invalid("renewal for someone who is not a member"));
+        }
+        if self.lineage.contains_key(digest) {
+            return Ok(());
+        }
+        self.append(Record::Renewed { commit: hex_encode(commit), digest: hex_encode(digest), expires_at, at: now_unix() })
+    }
+
+    /// Every revoked digest, sorted: what the signed revocation list carries. A renewal that
+    /// expired more than ten minutes ago is left out -- no clock accepts it any more, and a
+    /// member that renewed for months would otherwise make the list grow without bound.
     pub fn revoked(&self) -> Vec<[u8; 32]> {
-        self.revoked.iter().copied().collect()
+        let now = now_unix();
+        self.revoked
+            .iter()
+            .filter(|d| !matches!(self.lineage.get(*d), Some((_, expires_at, true)) if expires_at + 600 < now))
+            .copied()
+            .collect()
     }
 
     /// The stored grant of the invitation `commit`, if it was redeemed.
@@ -1193,6 +1386,117 @@ mod tests {
         .unwrap();
         journal.record_issued(&inv.signed.invitation.seed_commit, &inv.redeem_key).unwrap();
         inv
+    }
+
+    #[test]
+    fn a_web_table_makes_a_channel_for_browsers_and_only_for_the_one_web_application() {
+        let web = |more: &str, services: &str| {
+            ExposeConfig::from_toml(&format!("listen = \"127.0.0.1:0\"\n{more}\n[web]\nlisten = \"127.0.0.1:8443\"\n{services}"))
+        };
+        let only = "[[service]]\nname = \"web\"\ntarget = \"127.0.0.1:8080\"\n";
+        // No address for `wrap` is needed: browsers come in through the entrance, and that is
+        // what an invitation names.
+        let c = web("", only).unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.plane_url(), "http://127.0.0.1:8443");
+        assert_eq!(c.web.as_ref().unwrap().grant_secs(), WEB_GRANT_SECS);
+        let said = web("", &format!("origin = \"https://app.example\"\ngrant_secs = 600\n{only}")).unwrap();
+        said.validate().unwrap();
+        assert_eq!(said.plane_url(), "https://app.example");
+        assert_eq!(said.web.as_ref().unwrap().grant_secs(), 600);
+        // What a browser's grant reaches is the web application and nothing else.
+        let two = format!("{only}[[service]]\nname = \"db\"\ntarget = \"127.0.0.1:5432\"\n");
+        assert!(web("", &two).unwrap().validate().unwrap_err().contains("exactly one service"));
+        let other = "[[service]]\nname = \"db\"\ntarget = \"127.0.0.1:5432\"\n";
+        assert!(web("", other).unwrap().validate().unwrap_err().contains("exactly one service"));
+        let udp = "[[service]]\nname = \"web\"\nproto = \"udp\"\ntarget = \"127.0.0.1:8080\"\n";
+        assert!(web("", udp).unwrap().validate().unwrap_err().contains("exactly one service"));
+        assert!(web("confirm = true", only).unwrap().validate().unwrap_err().contains("confirm"));
+        for bad in ["origin = \"app.example\"", "origin = \"https://app.example/x\"", "tls_cert = \"c.pem\"", "grant_secs = 5"] {
+            assert!(web("", &format!("{bad}\n{only}")).unwrap().validate().is_err(), "{bad}");
+        }
+        assert!(web("", &format!("no_such_key = 1\n{only}")).is_err(), "the table is parsed strictly");
+        // A channel without the table is stored (config.json) as it was before the table
+        // existed, and a stored configuration from before it is read as one without.
+        let plain = serde_json::to_string(&config()).unwrap();
+        assert!(!plain.contains("web"), "{plain}");
+        assert_eq!(serde_json::from_str::<ExposeConfig>(&plain).unwrap(), config());
+        assert_eq!(serde_json::from_value::<ExposeConfig>(serde_json::to_value(&said).unwrap()).unwrap(), said);
+    }
+
+
+    #[test]
+    fn a_renewal_belongs_to_its_member_and_revoking_one_grant_revokes_every_grant_of_the_member() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("x");
+        let state = ExposeState::create(&dir, config()).unwrap();
+        let d = state.descriptor();
+        let mut j = Journal::open(&dir).unwrap();
+        let member = |j: &mut Journal, n: &str| {
+            let inv = invite(&state, j);
+            let m = JoinState::create(&tmp.path().join(n), d.channel_id(), "http://127.0.0.1:7443").unwrap();
+            let request =
+                RedeemRequest::build(&inv.code, &inv.signed, &d, &m.holder, &m.noise_public, m.mlkem.public(), now_unix()).unwrap();
+            let issued = issue_grant(&state.operator, &d, &request, j, now_unix(), &mut OsRng).unwrap();
+            (inv.signed.invitation.seed_commit, issued.grant.digest())
+        };
+        let (alice, alice_first) = member(&mut j, "a");
+        let (bob, bob_first) = member(&mut j, "b");
+        let now = now_unix();
+        // Renewals: one current, one long expired.
+        let (current, expired, bobs) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        j.record_renewed(&alice, &current, now + 60).unwrap();
+        j.record_renewed(&alice, &expired, now - 3600).unwrap();
+        j.record_renewed(&bob, &bobs, now + 60).unwrap();
+        assert_eq!(j.member_of(&current), Some(alice));
+        assert_eq!(j.member_of(&alice_first), Some(alice));
+        assert_eq!(j.member_of(&[9u8; 32]), None);
+        // Not for someone who is not a member: an open invitation, an unknown id.
+        let open = invite(&state, &mut j).signed.invitation.seed_commit;
+        assert!(j.record_renewed(&open, &[4u8; 32], now + 60).is_err());
+        assert!(j.record_renewed(&[7u8; 32], &[4u8; 32], now + 60).is_err());
+        assert!(!j.is_revoked(&current) && !j.member_revoked(&alice));
+
+        // What `expose revoke` does: the grant of the redemption, by digest.
+        j.revoke_grant(&alice_first).unwrap();
+        for digest in [alice_first, current, expired] {
+            assert!(j.is_revoked(&digest), "every grant of the member is revoked");
+        }
+        assert!(j.member_revoked(&alice));
+        assert!(!j.is_revoked(&bob_first) && !j.is_revoked(&bobs) && !j.member_revoked(&bob));
+        // No further grant for a revoked member, and nothing was written for the attempt.
+        assert!(j.record_renewed(&alice, &[5u8; 32], now + 60).is_err());
+        assert_eq!(j.member_of(&[5u8; 32]), None);
+        // The signed list carries the grants a clock could still accept, not the expired renewal.
+        let list = j.revoked();
+        assert!(list.contains(&alice_first) && list.contains(&current) && !list.contains(&expired), "{}", list.len());
+        assert_eq!(j.members().iter().find(|m| m.commit == alice).unwrap().state, "revoked");
+        assert_eq!(j.members().iter().find(|m| m.commit == bob).unwrap().state, "member");
+
+        // All of it is what the file says: another process and a restart see the same.
+        let k = Journal::open(&dir).unwrap();
+        for digest in [alice_first, current, expired] {
+            assert!(k.is_revoked(&digest));
+        }
+        assert!(k.member_revoked(&alice) && !k.member_revoked(&bob) && !k.is_revoked(&bobs));
+
+        // Revoking through a renewal reaches the first grant too.
+        let mut k = k;
+        k.revoke_grant(&bobs).unwrap();
+        assert!(k.is_revoked(&bob_first) && k.member_revoked(&bob));
+        assert!(j.reload().unwrap());
+        assert!(j.is_revoked(&bob_first));
+
+        // A journal in which a renewal follows the revocation (the lock keeps that from
+        // happening) does not make that grant valid.
+        let line = format!(
+            "{{\"t\":\"renewed\",\"commit\":\"{}\",\"digest\":\"{}\",\"expires_at\":{},\"at\":{}}}\n",
+            hex_encode(&alice), hex_encode(&[6u8; 32]), now + 60, now
+        );
+        let mut file = OpenOptions::new().append(true).open(dir.join("journal.jsonl")).unwrap();
+        file.write_all(line.as_bytes()).unwrap();
+        let late = Journal::open(&dir).unwrap();
+        assert!(late.is_revoked(&[6u8; 32]));
     }
 
     #[test]

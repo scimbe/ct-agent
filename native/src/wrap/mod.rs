@@ -6,8 +6,8 @@
 //! cryptography is `ct_common::ctwrap`; this module is everything around it: keys and the
 //! redemption journal on disk ([`state`]), the byte store invitations and grants pass through
 //! ([`plane`]), the session ([`session`]), the stream multiplexer inside it ([`fwd`]), the
-//! target policy ([`policy`]), the local entrances of `wrap` ([`ingress`]) and the two
-//! commands ([`cli`]).
+//! target policy ([`policy`]), the local entrances of `wrap` ([`ingress`]), the browser
+//! entrance of `expose` ([`web`]) and the two commands ([`cli`]).
 //!
 //! Nothing in here is reachable from the existing commands: the classic channels, the mesh
 //! and the tunnel do not call into this module and keep their suite, grant v1 and wire format.
@@ -21,6 +21,7 @@ pub mod policy;
 pub mod release;
 pub mod session;
 pub mod state;
+pub mod web;
 
 #[cfg(test)]
 mod e2e_tests;

@@ -1328,8 +1328,10 @@ pub use forward::*;
 // scimbe/ct-agent#255 slice 2: the wire framing and the stream engine that
 // actually run a channel TCP forward -- the initiate side's local listener and the byte-
 // transparent per-connection pump on both sides, built on `forward`'s policy gate above.
-mod forward_stream;
-mod forward_wire;
+// Visible in the crate, not outside it: the browser entrance of `expose` puts this accept
+// engine, unchanged, behind its own sessions.
+pub(crate) mod forward_stream;
+pub(crate) mod forward_wire;
 #[allow(unused_imports)] // re-export for the forward tests; the lib itself uses the module path (ct-agent#255)
 pub(crate) use forward_stream::*;
 

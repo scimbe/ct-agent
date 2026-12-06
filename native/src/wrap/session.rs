@@ -552,7 +552,7 @@ async fn relay_accept_loop(
     }
 }
 
-fn source_key(addr: SocketAddr) -> GateKey {
+pub(super) fn source_key(addr: SocketAddr) -> GateKey {
     match addr.ip() {
         std::net::IpAddr::V4(ip) => GateKey::source(&ip.octets()),
         // One /64 is one source: an attacker with a prefix does not get 2^64 budgets.
@@ -563,7 +563,7 @@ fn source_key(addr: SocketAddr) -> GateKey {
     }
 }
 
-fn refused(side: &str, channel: &str, source: Option<SocketAddr>, reason: &str) {
+pub(super) fn refused(side: &str, channel: &str, source: Option<SocketAddr>, reason: &str) {
     events::emit_limited(
         events::PQ_REFUSED,
         serde_json::json!({

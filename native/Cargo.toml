@@ -92,7 +92,12 @@ rcgen = "0.13"
 # ACME renewal reads the issued chain's notBefore/notAfter (already in the tree via
 # rcgen/libp2p; no new crate).
 x509-parser = "0.17"
-axum = "0.7"
+# `ws`: the tunnel socket of the browser entrance (`expose --web`, src/wrap/web.rs).
+axum = { version = "0.7", features = ["ws"] }
+# Delivery of the browser shell by `expose --web`: verified bundle, headers, kill switch.
+ct-wrap-shell = { path = "../wasm/shell" }
+# The two halves of the tunnel socket.
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 # observe.rs serves its listener through hyper directly (not `axum::serve`) to bound
 # connections and header reads. Both are already in the tree via axum at these versions.
 hyper = { version = "1", features = ["server", "http1"] }

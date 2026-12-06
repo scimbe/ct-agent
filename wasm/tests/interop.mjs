@@ -153,7 +153,16 @@ test('a live session against the native responder: same handshake hash, HTTP thr
 
     // Membership ended: no renewal, and no new session with the old grant.
     await stack.revoke();
-    await assert.rejects(session.renewGrant(member), (e) => e.code === 'stream_reset');
+    // The reference provider refuses on the stream. The product does that and also ends the
+    // member's session; which of the two the member sees first is not defined, that the
+    // session is gone within the deadline of a revocation is.
+    const product = !!process.env.CT_WRAP_AGENT;
+    await assert.rejects(session.renewGrant(member), (e) => e.code === 'stream_reset' || (product && e.code === 'closed'));
+    if (product) {
+      const deadline = Date.now() + 3000;
+      while (session.alive && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+      assert.ok(!session.alive, 'a revocation ends the session of the member');
+    }
     session.close();
     await assert.rejects(CtWrap.Channel.connect(url, member.grant, member), (e) => e.code === 'handshake_failed' || e.code === 'pq_refused', 'a revoked member gets no session');
   } finally {
