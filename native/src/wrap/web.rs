@@ -217,7 +217,12 @@ pub async fn start(shared: Arc<Shared>, bundle: Bundle, shutdown: watch::Receive
         max_body_bytes: config.max_body_bytes,
     };
     let build = bundle.build_id().to_string();
-    let on = Delivery::new(bundle.clone(), settings.clone());
+    // The operator's statement about the bundle: the browser checks it against the channel id
+    // of its invite code (hybrid signature), so that the WebPKI certificate of this entrance
+    // is not the only thing that says which code a member runs.
+    let statement = ct_common::ctwrap::shell::sign_shell(&shared.state.operator, &shared.descriptor.channel_id(), bundle.manifest(), &mut OsRng)
+        .map_err(|_| WebError::Bundle("the operator key cannot sign the shell statement".to_string()))?;
+    let on = Delivery::new(bundle.clone(), settings.clone()).with_statement(statement);
     let off = Delivery::new(bundle, Settings { kill: true, ..settings });
     let listen: SocketAddr = config.listen.parse().map_err(|e| WebError::Config(format!("web listen: {e}")))?;
     let listener = tokio::net::TcpListener::bind(listen)

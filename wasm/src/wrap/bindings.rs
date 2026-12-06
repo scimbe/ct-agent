@@ -211,6 +211,16 @@ pub fn wrap_verify_descriptor(channel: &[u8], descriptor: &[u8]) -> Result<Strin
     Ok(short_fingerprint(&channel))
 }
 
+/// Verify the operator's statement about the shell: `manifest` (the bytes of `manifest.json`)
+/// is signed, Ed25519 and ML-DSA-65, by the operator key of the channel the caller trusts
+/// (the id from the invite code or the stored grant). Throws `shell_unsigned` otherwise.
+#[wasm_bindgen(js_name = wrapVerifyShell)]
+pub fn wrap_verify_shell(channel: &[u8], descriptor: &[u8], manifest: &[u8], statement: &[u8]) -> Result<(), JsError> {
+    let channel = ChannelId(array32(channel, "channel")?);
+    let descriptor = WrapChannelDescriptor::decode(descriptor).map_err(|e| coded("descriptor_invalid", e))?;
+    ct_common::ctwrap::shell::verify_shell(&channel, &descriptor, manifest, statement).map_err(|e| coded("shell_unsigned", e))
+}
+
 /// The fingerprint of a channel id for display.
 #[wasm_bindgen(js_name = wrapFingerprint)]
 pub fn wrap_fingerprint(channel: &[u8]) -> Result<String, JsError> {

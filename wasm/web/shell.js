@@ -5,12 +5,23 @@
 // The build writes window.CT_WRAP_BUILD = { build, wasmSha256, swSha256 } in front. The
 // chain of integrity: index.html names this file, the SDK and the wasm glue with SRI; this
 // file names the wasm module and the service worker by SHA-256 and checks both before use.
+//
+// That chain starts at a page delivered under a WebPKI certificate. The second chain starts
+// at the invite code: the channel id in it fixes the operator's hybrid key, and the operator
+// signs the manifest of the shell (CtWrap.verifyShell). An invite code is redeemed and a
+// worker is registered only if this code is the signed build and every file the provider
+// delivers has the signed hash. What stays: this file is the one that checks. Who replaces
+// the page as a whole on its way runs code that does not (ADR-0028, "Browser path").
 (function () {
   'use strict';
 
   const BASE = '/.ct-wrap/';
   const BUILD = window.CT_WRAP_BUILD;
   const RELOAD_KEY = 'ct-wrap-reloads';
+  const SIGNED = {
+    expect: { build: BUILD.build, wasmSha256: BUILD.wasmSha256, swSha256: BUILD.swSha256 },
+    files: ['index.html', 'shell.js', 'shell.css', 'ct-wrap.js', 'ct-wrap-wasm.js', 'ct-wrap.wasm', 'sw.js'],
+  };
   const $ = (id) => document.getElementById(id);
 
   function show(state, detail) {
@@ -114,7 +125,7 @@
 
     if (code) {
       show('Redeeming the invitation.');
-      const result = await CtWrap.enroll(code, { base: BASE });
+      const result = await CtWrap.enroll(code, { base: BASE, shell: SIGNED });
       code = null;
       enrolled = true;
       $('fingerprint').textContent = result.fingerprint;
@@ -149,6 +160,9 @@
     }
 
     show('Starting the protected connection.');
+    // Every start, not only the first: the channel id stored with the member is the anchor.
+    const member = await CtWrap.Store.get('member');
+    await CtWrap.verifyShell(member.channel, member.descriptor, SIGNED.expect, { base: BASE, files: SIGNED.files });
     await registerWorker();
 
     if (!onStatusPage) {

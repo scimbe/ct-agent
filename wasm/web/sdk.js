@@ -774,10 +774,65 @@
     return new Uint8Array(await response.arrayBuffer());
   }
 
+  // Check the code this origin delivers against the channel's operator key. The provider
+  // delivers manifest.json (the SHA-256 of every file of the shell) and shell.sig, the
+  // operator's hybrid signature (Ed25519 and ML-DSA-65) over channel id and manifest. The
+  // channel id is the anchor: it comes from the invite code, later from the stored member,
+  // never from this origin's TLS certificate.
+  //   expect.build, expect.wasmSha256, expect.swSha256: what the running code was built with
+  //     (CT_WRAP_BUILD); each given value must be the signed one.
+  //   options.base: the provider's ct-wrap path, default '/.ct-wrap/'
+  //   options.files: names of bundle files to fetch and compare with the signed hashes
+  // Returns the signed manifest. Throws 'integrity' and starts nothing otherwise.
+  async function verifyShell(channel, descriptor, expect, options) {
+    const base = (options && options.base) || '/.ct-wrap/';
+    const refuse = (why) => new CtWrapError('integrity', why);
+    let manifestBytes;
+    let statement;
+    try {
+      manifestBytes = await fetchBytes(base + 'manifest.json');
+      statement = await fetchBytes(base + 'shell.sig');
+    } catch (e) {
+      throw refuse('the provider delivers no signed statement about this shell (' + coded(e).message + ')');
+    }
+    try {
+      wasm().wrapVerifyShell(u8(channel), u8(descriptor), manifestBytes, statement);
+    } catch (e) {
+      throw refuse(coded(e).message);
+    }
+    let manifest;
+    try {
+      manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
+    } catch (_) {
+      throw refuse('the signed manifest is not JSON');
+    }
+    const files = (manifest && manifest.files) || {};
+    const signed = (name) => (files[name] && typeof files[name].sha256 === 'string' ? files[name].sha256 : null);
+    const want = expect || {};
+    if (want.build && manifest.build !== want.build) {
+      throw refuse('this code is build ' + want.build + ', the operator signed build ' + manifest.build);
+    }
+    if (want.wasmSha256 && signed('ct-wrap.wasm') !== want.wasmSha256) throw refuse('the wasm module of this code is not the signed one');
+    if (want.swSha256 && signed('sw.js') !== want.swSha256) throw refuse('the service worker of this code is not the signed one');
+    for (const name of (options && options.files) || []) {
+      let bytes;
+      try {
+        bytes = await fetchBytes(base + name);
+      } catch (e) {
+        throw refuse(name + ' is not delivered (' + coded(e).message + ')');
+      }
+      const digest = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+      if (digest !== signed(name)) throw refuse(name + ' is not the signed one (sha256 ' + digest + ')');
+    }
+    return manifest;
+  }
+
   // Redeem an invite code at the provider that delivered this page. Creates the member's
   // three keys in the wasm module, proves possession of the code, verifies the grant that
   // comes back against the channel id in the code, and stores the sealed result.
   //   options.base: the provider's ct-wrap path, default '/.ct-wrap/'
+  //   options.shell: { expect, files } for verifyShell. The code is redeemed only at a
+  //     provider whose shell the operator of the code's channel signed.
   async function enroll(code, options) {
     const w = wasm();
     const base = (options && options.base) || '/.ct-wrap/';
@@ -793,6 +848,9 @@
       const descriptor = await fetchBytes(base + 'channel');
       // Everything the provider says from here on is checked against the id in the code.
       const fingerprint = w.wrapVerifyDescriptor(channel, descriptor);
+      if (options && options.shell) {
+        await verifyShell(channel, descriptor, options.shell.expect, { base, files: options.shell.files });
+      }
       const invitation = await fetchBytes(base + 'invitation/' + hex(invite.seedCommit()));
       identity = w.WrapIdentity.generate();
       const request = invite.redeemRequest(identity, descriptor, invitation, nowSecs());
@@ -952,6 +1010,7 @@
     Store,
     Pool,
     enroll,
+    verifyShell,
     CtWrapError,
     hex,
     unhex,

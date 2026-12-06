@@ -34,7 +34,22 @@
 
   const nowSecs = () => Math.floor(Date.now() / 1000);
 
-  self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()));
+  // This build, or the build `expect` names, is one the operator of the member's channel
+  // signed (CtWrap.verifyShell: hybrid signature, anchored in the channel id stored with the
+  // member). A worker is registered by the shell after enrollment only, so a worker without
+  // a member has nothing to carry and does not install.
+  async function signedBuild(expect, files) {
+    const record = await self.CtWrap.Store.get('member');
+    if (!record || record.v !== 1) throw new E('not_enrolled', 'this browser holds no grant for the channel');
+    await self.CtWrap.init({ wasm: BASE + 'ct-wrap.wasm', sha256: BUILD.wasmSha256 });
+    return self.CtWrap.verifyShell(record.channel, record.descriptor, expect, { base: BASE, files });
+  }
+
+  // A worker takes over only as a signed build: a rejected install leaves the worker that
+  // is running in place. Never skipWaiting before the check.
+  self.addEventListener('install', (event) =>
+    event.waitUntil(signedBuild({ build: BUILD.build, wasmSha256: BUILD.wasmSha256 }, ['sw.js']).then(() => self.skipWaiting())),
+  );
   self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 
   // -------------------------------------------------------------------------------------
@@ -86,8 +101,15 @@
           maxBodyBytes: Number.isFinite(doc.maxBodyBytes) && doc.maxBodyBytes > 0 ? doc.maxBodyBytes : DEFAULT_MAX_BODY,
         });
         if (typeof doc.build === 'string' && doc.build !== BUILD.build) {
-          // The provider delivers another build: fetch it. It takes over when installed.
-          self.registration.update().catch(() => {});
+          // The provider names another build. The control document is not authenticated
+          // beyond TLS: the build is fetched only if the operator signed it, and it takes
+          // over only after its own check at install.
+          try {
+            await signedBuild({ build: doc.build });
+            self.registration.update().catch(() => {});
+          } catch (_) {
+            // not a signed build: this worker stays
+          }
         }
       } catch (_) {
         // no change
@@ -252,8 +274,12 @@
   // Requests
 
   // 0 same-site, 1 cross-site safe top-level navigation, 2 any other cross-site request.
-  // A service worker sees the referrer, not Sec-Fetch-Site. Without a referrer a safe
-  // navigation counts as the user's own (address bar, bookmark); an unsafe one does not.
+  // A service worker sees the referrer of a navigation and nothing else about where it came
+  // from: Sec-Fetch-Site and Origin are added below it and are not in event.request. A
+  // navigation without a referrer is the address bar or a bookmark -- or another site that
+  // suppressed the referrer (rel=noreferrer, Referrer-Policy: no-referrer). The two cannot
+  // be told apart here, so it counts as cross-site: SameSite=Strict cookies stay behind,
+  // SameSite=Lax ones travel with a safe navigation, as from a link on another site.
   function siteOf(request) {
     const safe = request.method === 'GET' || request.method === 'HEAD';
     if (request.referrer) {
@@ -266,7 +292,7 @@
       if (origin === self.location.origin) return 0;
       return request.mode === 'navigate' && safe ? 1 : 2;
     }
-    if (request.mode === 'navigate') return safe ? 0 : 2;
+    if (request.mode === 'navigate') return safe ? 1 : 2;
     // Subresource requests reach this worker only from pages of this origin.
     return 0;
   }
@@ -351,7 +377,7 @@
       }
       out.push(['Origin', origin]);
     }
-    out.push(['Sec-Fetch-Site', site === 0 ? (request.referrer ? 'same-origin' : 'none') : 'cross-site']);
+    out.push(['Sec-Fetch-Site', site === 0 ? 'same-origin' : 'cross-site']);
     out.push(['Sec-Fetch-Mode', request.mode]);
     out.push(['Sec-Fetch-Dest', request.destination || 'empty']);
     return out;

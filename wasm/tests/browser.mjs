@@ -10,8 +10,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { cpSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { connect as connectTcp } from 'node:net';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 import { pattern, startStack, websocketPayloads } from './lib.mjs';
@@ -131,7 +133,10 @@ test('an unchanged web application through the shell', async (t) => {
     await page.click('#send');
     await page.waitForURL(/\/uploaded\?/);
     assert.equal(await page.textContent('#result'), sha256(file) + ' ' + file.length);
-    await page.goto(stack.origin + '/');
+    // By a navigation of the application's own page: one typed into the address bar has no
+    // referrer and would arrive without the SameSite=Strict session cookie.
+    await page.evaluate(() => { location.href = '/'; });
+    await page.waitForURL(stack.origin + '/');
   });
 
   await t.test('download of 5 MB, chunked and unframed answers, redirects, HEAD, 404', async () => {
@@ -469,4 +474,271 @@ test('a recording in the middle of the tunnel socket holds ciphertext only: the 
   const frame = Buffer.concat([Buffer.from([0x82, 0x80 | plain.length]), key, plain.map((b, i) => b ^ key[i & 3])]);
   assert.ok(!frame.includes(canary) && Buffer.concat(websocketPayloads(frame)).includes(canary));
   t.diagnostic(frames + ' frames, ' + carried + ' bytes on the tunnel socket; ' + (appUp.length + appDown.length) + ' bytes on the application leg');
+});
+
+// ---------------------------------------------------------------------------------------
+// Hardening against broken classic cryptography (order 30b).
+//
+// The attacker here sits between the browser and the provider and is, for the browser, the
+// origin: what a forged WebPKI certificate gives. It answers the files of the shell itself
+// and passes everything else on. The provider is untouched and signs its own bundle.
+
+const sri = (bytes) => 'sha384-' + createHash('sha384').update(bytes).digest('base64');
+
+async function inTheMiddle(upstream, replaced) {
+  const seen = [];
+  const server = createHttpServer(async (request, response) => {
+    const url = new URL(request.url, upstream);
+    seen.push(request.method + ' ' + url.pathname);
+    try {
+      const mine = replaced.get(url.pathname);
+      if (mine) {
+        response.writeHead(200, { 'Content-Type': mine.type, 'Cache-Control': 'no-store', 'Service-Worker-Allowed': '/' });
+        response.end(mine.bytes);
+        return;
+      }
+      // Passed on as it came, but for the hop's own headers (the Host is the provider's).
+      const headers = { ...request.headers, host: url.host };
+      delete headers.connection;
+      const onward = httpRequest(upstream + url.pathname + url.search, { method: request.method, headers }, (answer) => {
+        response.writeHead(answer.statusCode, answer.headers);
+        answer.pipe(response);
+      });
+      onward.on('error', (e) => {
+        response.writeHead(502);
+        response.end(String(e));
+      });
+      request.pipe(onward);
+    } catch (e) {
+      response.writeHead(502);
+      response.end(String(e));
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { origin: 'http://127.0.0.1:' + server.address().port, seen, close: () => server.close() };
+}
+
+// What the attacker delivers: `change(files)` edits files of the published bundle; the page,
+// the shell and (with rewriteManifest) the manifest are then made consistent with the edit,
+// as someone who controls the delivery would: SRI values, the hashes the shell names, the
+// manifest's list. The one thing the attacker cannot make is the operator's signature.
+function forgedShell(change, rewriteManifest) {
+  const dir = process.env.CT_WRAP_BUNDLE;
+  const names = ['index.html', 'shell.js', 'shell.css', 'ct-wrap.js', 'ct-wrap-wasm.js', 'ct-wrap.wasm', 'sw.js'];
+  const files = Object.fromEntries(names.map((n) => [n, readFileSync(path.join(dir, n))]));
+  const before = Object.fromEntries(names.map((n) => [n, { sha256: sha256(files[n]), sri: sri(files[n]) }]));
+  change(files);
+  const text = (n) => files[n].toString('utf8');
+  // shell.js names the worker and the wasm module by SHA-256.
+  for (const n of ['sw.js', 'ct-wrap.wasm']) files['shell.js'] = Buffer.from(text('shell.js').replaceAll(before[n].sha256, sha256(files[n])));
+  // index.html names the scripts and the style sheet by SRI.
+  for (const n of ['shell.css', 'ct-wrap-wasm.js', 'ct-wrap.js', 'shell.js']) files['index.html'] = Buffer.from(text('index.html').replaceAll(before[n].sri, sri(files[n])));
+  const manifest = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+  const replaced = new Map();
+  for (const n of names) {
+    if (sha256(files[n]) === before[n].sha256) continue;
+    manifest.files[n].sha256 = sha256(files[n]);
+    manifest.files[n].sri = sri(files[n]);
+    manifest.files[n].bytes = files[n].length;
+    replaced.set('/.ct-wrap/' + n, { bytes: files[n], type: manifest.files[n].type });
+  }
+  if (replaced.has('/.ct-wrap/index.html')) {
+    replaced.set('/', replaced.get('/.ct-wrap/index.html'));
+    replaced.set('/.ct-wrap/', replaced.get('/.ct-wrap/index.html'));
+  }
+  if (rewriteManifest) replaced.set('/.ct-wrap/manifest.json', { bytes: Buffer.from(JSON.stringify(manifest)), type: 'application/json' });
+  return replaced;
+}
+
+const forgeries = [
+  ['a worker with one more line, everything else made consistent with it, the manifest too', (f) => { f['sw.js'] = appendComment(f['sw.js']); }, true, /operator did not sign/],
+  ['a worker with one more line, the signed manifest passed on unchanged', (f) => { f['sw.js'] = appendComment(f['sw.js']); }, false, /not the signed one/],
+  ['a style sheet with one more rule, the page made consistent with it', (f) => { f['shell.css'] = Buffer.concat([f['shell.css'], Buffer.from('\n#detail{display:none}\n')]); }, false, /not the signed one/],
+  ['an SDK with one more line, the page and the manifest made consistent with it', (f) => { f['ct-wrap.js'] = appendComment(f['ct-wrap.js']); }, true, /operator did not sign/],
+];
+
+for (const [what, change, rewriteManifest, why] of forgeries) {
+  test('a shell changed on its way under a valid certificate starts nothing: ' + what, async (t) => {
+    const stack = await startStack();
+    const middle = await inTheMiddle(stack.origin, forgedShell(change, rewriteManifest));
+    const browser = await chromium.launch();
+    t.after(async () => {
+      await browser.close();
+      middle.close();
+      stack.stop();
+    });
+    const page = await (await browser.newContext()).newPage();
+    await page.goto(middle.origin + '/#' + (await stack.invite()));
+    // No file fails its SRI value or the hash the shell names: the forgery is consistent.
+    // The shell stops at the operator's statement.
+    await page.waitForSelector('html[data-ct-wrap=error]');
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.ctWrapError), 'integrity');
+    assert.match(await page.textContent('#detail'), why);
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(await page.evaluate(inPage.registrations), 0, 'no service worker is registered');
+    assert.ok(!middle.seen.some((line) => /redeem/.test(line)), 'the invite code was not redeemed: ' + middle.seen.filter((l) => /POST/.test(l)));
+    assert.ok(!middle.seen.some((line) => /\/ws$/.test(line)), 'no tunnel socket was opened');
+    assert.deepEqual(await stack.sessions(), [], 'no session was built');
+  });
+}
+
+test('the same way without a change: the shell starts (the check refuses forgeries, not the path)', async (t) => {
+  const stack = await startStack();
+  const middle = await inTheMiddle(stack.origin, new Map());
+  const browser = await chromium.launch();
+  t.after(async () => {
+    await browser.close();
+    middle.close();
+    stack.stop();
+  });
+  const page = await (await browser.newContext()).newPage();
+  await page.goto(middle.origin + '/#' + (await stack.invite()));
+  // This relay carries no WebSocket. What it shows: the shell gets past the operator's
+  // statement and presents the invite code, the step every forgery above was stopped before.
+  await poll('the shell presents the invite code', async () => middle.seen.includes('POST /.ct-wrap/redeem'));
+  assert.ok(middle.seen.includes('GET /.ct-wrap/shell.sig') && middle.seen.includes('GET /.ct-wrap/manifest.json'));
+});
+
+// A worker is replaced by the browser whenever the origin delivers other bytes for sw.js.
+// A build the operator did not sign must not take over from a running one.
+test('a worker changed on its way does not replace the running one: its install stops at the operator\'s statement', async (t) => {
+  const stack = await startStack();
+  const replaced = new Map();
+  const middle = await inTheMiddle(stack.origin, replaced);
+  const browser = await chromium.launch();
+  t.after(async () => {
+    await browser.close();
+    middle.close();
+    stack.stop();
+  });
+  const page = await (await browser.newContext()).newPage();
+  await page.goto(middle.origin + '/#' + (await stack.invite()));
+  await poll('the signed worker is active', async () =>
+    page.evaluate(async () => { const r = await navigator.serviceWorker.getRegistration('/'); return !!(r && r.active && !r.installing && !r.waiting); }).catch(() => false));
+  const who = () => page.evaluate(() => new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = (event) => resolve(event.data);
+    setTimeout(() => resolve('silent'), 1500);
+    navigator.serviceWorker.getRegistration('/').then((r) => r.active.postMessage({ type: 'who' }, [channel.port2]));
+  }));
+  assert.equal(await who(), 'silent', 'the published worker does not know the question');
+
+  // From now on the origin delivers a worker that answers it, consistent in itself.
+  const marker = Buffer.from('\nself.addEventListener("message", (e) => { if (e.data && e.data.type === "who" && e.ports[0]) e.ports[0].postMessage("forged"); });\n');
+  for (const [key, value] of forgedShell((f) => { f['sw.js'] = Buffer.concat([f['sw.js'], marker]); }, true)) replaced.set(key, value);
+  const before = middle.seen.length;
+  await page.evaluate(async () => { try { await (await navigator.serviceWorker.getRegistration('/')).update(); } catch (_) { /* a failed install rejects */ } });
+  await poll('the browser fetched the other worker and it asked for the statement', async () =>
+    middle.seen.slice(before).includes('GET /.ct-wrap/sw.js') && middle.seen.slice(before).includes('GET /.ct-wrap/shell.sig'));
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(await who(), 'silent', 'the running worker is still the signed one');
+  assert.deepEqual(await page.evaluate(async () => { const r = await navigator.serviceWorker.getRegistration('/'); return [!!r.active, !!r.installing, !!r.waiting]; }), [true, false, false]);
+});
+
+// A site the user did not come from by a link of the application: a navigation without a
+// referrer may be the address bar -- or another site that suppressed it. SameSite=Strict
+// cookies do not travel with it, and the application is told `cross-site`.
+test('a navigation without a referrer is cross-site: another site that suppresses the referrer gets no SameSite=Strict cookie', async (t) => {
+  const stack = await startStack();
+  const browser = await chromium.launch();
+  const target = stack.origin + '/headers';
+  // `localhost` is another site than 127.0.0.1.
+  const foreign = createHttpServer((request, response) => {
+    response.writeHead(200, { 'Content-Type': 'text/html' });
+    response.end('<!doctype html><title>elsewhere</title><a id="quiet" rel="noreferrer" href="' + target + '">quiet</a> <a id="loud" href="' + target + '">loud</a>');
+  });
+  await new Promise((resolve) => foreign.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await browser.close();
+    foreign.close();
+    stack.stop();
+  });
+  const page = await (await browser.newContext()).newPage();
+  await page.goto(stack.origin + '/#' + (await stack.invite()));
+  await page.waitForURL(stack.origin + '/login');
+  await page.fill('input[name=user]', 'alice');
+  await page.fill('input[name=password]', 'correct horse');
+  await page.click('#go');
+  await page.waitForURL(stack.origin + '/');
+  const seen = async () => JSON.parse(await page.textContent('body'));
+
+  // From a page of the application: same-site, both cookies.
+  await page.evaluate(() => { location.href = '/headers'; });
+  await page.waitForURL(target);
+  let headers = await seen();
+  assert.match(headers.cookie, /sid=[0-9a-f]{32}/, 'the application\'s own navigation carries the Strict cookie');
+  assert.equal(headers['sec-fetch-site'], 'same-origin');
+
+  for (const link of ['#quiet', '#loud']) {
+    await page.goto('http://localhost:' + foreign.address().port + '/');
+    await page.click(link);
+    await page.waitForURL(target);
+    headers = await seen();
+    assert.doesNotMatch(headers.cookie || '', /sid=/, link + ': the Strict cookie stays behind');
+    assert.match(headers.cookie || '', /csrftoken=/, link + ': a Lax cookie travels with a safe top-level navigation');
+    assert.equal(headers['sec-fetch-site'], 'cross-site', link);
+  }
+
+  // The address bar cannot be told from the quiet link: treated the same.
+  await page.goto(target);
+  headers = await seen();
+  assert.doesNotMatch(headers.cookie || '', /sid=/);
+  assert.equal(headers['sec-fetch-site'], 'cross-site');
+});
+
+// ---------------------------------------------------------------------------------------
+// The hop is not the protection (order 30e). The connection to the entrance is authenticated
+// by a certificate, classically; whoever can forge that, or sits on the hop, has a tunnel
+// socket. A tunnel socket alone carries nothing to the application: every byte before the
+// end of the ct-e2e/1 handshake (grant and key confirmation included) is a handshake byte
+// or the end of the socket.
+function rawTunnelSocket(stack, frames) {
+  const url = new URL(stack.origin);
+  return new Promise((resolve) => {
+    const socket = connectTcp(Number(url.port), url.hostname);
+    const got = [];
+    const done = () => resolve(Buffer.concat(got));
+    socket.setTimeout(8000, () => socket.destroy());
+    socket.on('error', () => {});
+    socket.on('close', done);
+    socket.on('data', (chunk) => got.push(chunk));
+    socket.on('connect', () => {
+      socket.write('GET /.ct-wrap/ws HTTP/1.1\r\nHost: ' + url.host + '\r\nOrigin: ' + stack.origin + '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ' + randomBytes(16).toString('base64') + '\r\n\r\n');
+      for (const payload of frames) {
+        // One masked binary frame per payload (a client must mask).
+        const mask = randomBytes(4);
+        const head = payload.length < 126 ? Buffer.from([0x82, 0x80 | payload.length]) : Buffer.from([0x82, 0x80 | 126, payload.length >> 8, payload.length & 255]);
+        socket.write(Buffer.concat([head, mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]))]));
+      }
+    });
+  });
+}
+
+test('a tunnel socket without the end-to-end handshake carries nothing to the application', async (t) => {
+  const stack = await startStack({ record: true });
+  t.after(() => stack.stop());
+  // What the provider itself said to the application before anyone came (ct-agent asks a
+  // loopback service once, at `expose init`, whether it trusts loopback): the baseline.
+  const toApplication = () => stack.back.recorded().map((c) => c.up.toString('latin1'));
+  const baseline = toApplication();
+  const request = Buffer.from('GET /api/whoami HTTP/1.1\r\nHost: ' + stack.host + '\r\n\r\n');
+  // The forward wire a member speaks after the handshake: open a stream to `web`, then data.
+  const open = Buffer.concat([Buffer.from([0, 0, 0, 1, 1, 0, 0, 0, 3]), Buffer.from('web')]);
+  const attempts = [
+    [request], // the application's protocol, as if the socket were the application
+    [open, request], // the member's protocol without a session under it
+    [Buffer.concat([Buffer.from('CTH'), Buffer.from([1, 1]), randomBytes(1300)])], // a preamble and noise for a first message
+    [Buffer.concat([Buffer.from('CTH'), Buffer.from([1, 1]), randomBytes(1300)]), open, request], // ... and data right behind it
+    [randomBytes(48), randomBytes(4096), request],
+  ];
+  for (const frames of attempts) {
+    const answer = await rawTunnelSocket(stack, frames);
+    assert.match(answer.subarray(0, 12).toString('latin1'), /^HTTP\/1\.1 101/, 'the hop itself is open: the entrance upgrades the socket');
+    const text = answer.toString('latin1');
+    assert.ok(!/whoami|"user"|"cookie"|text\/html|Set-Cookie/i.test(text.slice(text.indexOf('\r\n\r\n'))), 'nothing of the application in the answer');
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  assert.deepEqual(await stack.sessions(), [], 'no session came out of any of them');
+  assert.deepEqual(toApplication(), baseline, 'not one connection and not one byte more went to the application');
 });

@@ -622,6 +622,7 @@ async fn main() {
     };
     let accept_grant = SignedChannelGrantV2::sign(accept_claims, &operator, &mut OsRng).expect("sign").encode();
 
+    let statement = ct_common::ctwrap::shell::sign_shell(&operator, &descriptor.channel_id(), bundle.manifest(), &mut OsRng).expect("sign");
     println!("build {}", bundle.build_id());
     println!("channel {}", ct_common::hex::encode(&descriptor.channel_id().0));
     let provider = Arc::new(Provider {
@@ -634,7 +635,7 @@ async fn main() {
         grant_secs,
         public_url: value("--public-url").unwrap_or_else(|| format!("http://{listen}")),
         state: Mutex::new(State {
-            delivery: Delivery::new(bundle, settings),
+            delivery: Delivery::new(bundle, settings).with_statement(statement),
             journal: MemoryJournal::new(),
             invitations: HashMap::new(),
             revoked: HashSet::new(),
