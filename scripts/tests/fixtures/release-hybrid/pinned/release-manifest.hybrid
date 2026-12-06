@@ -1,0 +1,8 @@
+ct-agent-release v1
+version 9.9.9
+issued 1796557192
+artifact 941f5e6bd9a6202ac570c9f1126adfd3218f55ee16977adb02a426e2cebd0e9c 20 ct-agent-darwin-aarch64
+artifact 941f5e6bd9a6202ac570c9f1126adfd3218f55ee16977adb02a426e2cebd0e9c 20 ct-agent-darwin-x86_64
+artifact 941f5e6bd9a6202ac570c9f1126adfd3218f55ee16977adb02a426e2cebd0e9c 20 ct-agent-linux-aarch64
+artifact 941f5e6bd9a6202ac570c9f1126adfd3218f55ee16977adb02a426e2cebd0e9c 20 ct-agent-linux-i686
+artifact 941f5e6bd9a6202ac570c9f1126adfd3218f55ee16977adb02a426e2cebd0e9c 20 ct-agent-linux-x86_64

@@ -287,18 +287,331 @@ function Get-ReleaseText([string]$url) {
 
 # Download the release asset of this machine, check it, and put it in place as .\ct-agent.exe.
 #  1. It must hash to its published <asset>.sha256 (always).
-#  2. A release with a hybrid manifest (release-manifest.hybrid: every asset's size and digest
-#     under an Ed25519 AND an ML-DSA-65 signature) must list this download with exactly its
-#     size and digest, and the two signatures must verify. They are checked by the downloaded
-#     binary against the release key it pins (`release-manifest verify --pinned`): Windows
-#     PowerShell has neither Ed25519 nor ML-DSA-65. That adds that the hybrid statement is
-#     present, consistent and about this very file; the check that needs no trust in the
-#     download is the one `ct-agent update` makes from then on.
+#  2. The hybrid manifest (release-manifest.hybrid: every asset's size and digest under an
+#     Ed25519 AND an ML-DSA-65 signature) must be there, must list this download with exactly
+#     its size and digest, and its two signatures must verify against the key pinned below.
+#     They are checked by this script's own verifier (scripts/ct-release-verify.py, carried
+#     below, run with Python 3) or by a ct-agent already on this machine
+#     ($env:CT_AGENT_VERIFIER) -- never by the file that was just downloaded. Without a
+#     checker the install is refused: there is no "checksum only".
+#     $env:CT_AGENT_ALLOW_CLASSIC_RELEASE = '1' installs a release from before the hybrid
+#     signature on its checksum.
+$ReleaseHybridPubkeys = '01b6f74cea93e9e515708cc932051f9e553db9871135b79bc11c59792cc8f600acb54bf921da5da03c13f652104756d256d2fa751574f01a09b1c1a20dafec7d82ea243507c153036c858e0d61030ce684719f6b1f6ac60fac9c13ada4d021dfbd5573e22af3e03dc7a0b37752afcd44d3514c8f3f3652a96a881a843dd2b47227863da4cab05f777afb45daae47ae33235877ab2888d34be6c40b28c1ea2f4931331165e438d7ae4b88b443c44fd991f7c2946e3ee172bb043d60c87878b51fddb40e9fa428b65f68d7f2b54d58577bff871c085d6a688684a24162274a9f82e5cea5e2a639db5ca48627111de651f3e6e83199a1940a3e64a8a0219c7ccbef3e73278b5d36abda9b9e3c9fd9a2a510b7cc9dc2758569688f03956f03099aef3a3c047dbb165870c5900651ac873d8d80d159a4ba406af5a39cf05203075d7890b4e4a40853d1abc1d3f1021c4f7ceccaced8392b81ff73d45a70d17371bdea4db41522e55f71216b1b794f2eab4be6f1f96e72a92d71c646bc0761b7b47a8b62289e3bfe962d763c8b85eea5a936869446b18ae75306e2fe5be39b4c5ad4f994467b1a0e775cf1824a44dd2c083e7e1e916ccd4dc9753f9002d99c1a035ec0383f3a5d7f25605c16a4a88f58734a5e1f51f491dcd34141aea037fa7cec577daa4a962203220509fa3d231ae4aa3fdbad1b4cc6a2579c6bf184571af636b9f793fcd6bfe2ebf28835e83cdf20e59e0bf468a252154e0ba8bca9bedacba5bf781c5676aaef7738a971cac20154d4083b556061e44afa54a8488632fe560c061f07ed3c83408afd4bc4078f0288560e79db4e21fe3e1b34826f9357464cd5cf6f53b0ebbdc59ff643dd5a8c357119bbad90af027efaab286317eb7ad99121107a7d08e4a1cc14ba65290a2770eed8346cca7fca74c7fce8c405fc65b02169531e3533fc5d99caeeffe47e4a81719cf1df6f6e58d988d7f1a3a295f7c431ed6893978e5145e7b416178328ca1e94b9af7d201c04bdbf3baa4faf8257a8c2137bd216272eb0c1fb9409129bd2c69451f9947e4342ba4cfd64d76f8edccba23b83df8d2bb55fd53ee246bbc35849b02606cd957111a9828785220e94218c24502548a820563e83dcdf75c3b5ffed61ba3e541c946babc4413a14a75866446e67926725a94ab1c7b8290ad0c0eb59c7b8089ae3f30eac9db072659f95767f1b85eee16237b15d673d514376b7a0b6a734d37ea4d657d8b59dddb7e1fbdb035139cb97ff0bd887a45e87523a1f103a1c4239771df933499535009df37d8cbdf2f619baef6647fae7d092623ce301586d9fe63afbd46a16bc27bc194fb81f814253500c3836ad513cf207e1a96e17b98fe853daaf990eae5847ce0360294faf71a698e4cfc971f79ca0ef3a40df8d87e7d43e85f9d386ff51799198523ae6b7ff69be9ceeebfb13f5624881cd1e3df8f61737238b81a947736d068fee58061dc3760f3157f4c3ae5e705563b4748c87a2227313d379f3e279641b98909f308d386158d6c52c01beffad43f2fdb6ae87fc80254ab64fb8010c25b539ee54d0280608f54b2d2880cdf2aa26fefc60164538a8ede413ac421c0d1dedfa2d773e3eb1e2eed9bd698c71773e8606c1ab7c11e23a6fe200023c7ff74a4748b847c5f5742de5e14e9c41fc1ecfb3bf30f57ac7604ca171f7654a7b46c0e3fc139eb2f6e9d81b71510bca9f0d462daa88b286eeb197e29c226f666d7a5e49c47c12e11237ffaa3b3248ccb3f2855425c44eff4a20023a5033e7d081791cf258fc194a55d8c186958480407d88f8015fc55c2a31846cacace60fb44340333e8b78028adbaff6112029145dc096d8f6cb3929c9fa97b02db0ac7f27a9e6771e4d86f38fa3798168cd72da2be0e2d7514777974f2533edb1027c2bfb1b78b670f522f8d5066b1504444d97cbccc2ae7ef8fbc7c33270f7f5f0f693f960e39aa70f95755443a467c721b260ac15dc85c3789248a78d3e6a2f014463dda402724fcd5e3910ec1108ae11fd4e5cfd2b95918c387dbcf56f99e04b81cf00afedd61762b9759a32ed8d4974e19e9f108f2d7404e804b428769212b56193c505661464f949090d679890e6383a95701e042b6429dca6b9cbcc15f8484a2c1b70f3df708e8e170e678b5c29ee6efa6c117a755cc36e0b9eb32dcd4240f92b6aaef290310ab558dd5e779329fd6d3328ce4d9ae5a9c5e8548b7b2b9d94c55a7bb0c718c1a035d55d45d189f05c8601197da9a8a5f8b7d3a56610908d2f60d965310b338075fd18c721a80a1cf4955b705a335a37916531e94c321d77b940abf29bfdda20a0d718f0124ad03f511afa70d924d4835b9bdab7232edbc26666f5b50149adc3cb56b9786462ae7181739b2f144b6607147b8c19cb98a831c71d63a07fad8c3f8b1ed9423aa0e25fcf6897fb5cc5c76128fc89a6198dd001dc42821829a3a5718785798831a1278de7c77c7b8058e8c39928418bb0fd7f0d4e7c355697eed2f461a88ab1e5ca3e820578de1c4f9a63683b9e8e9c924adbec1dd8c73bf661fd9c12ee01bc8010ce423a9f26f78544a11fd5bd763aaaadaf04bdadd1cd3a1e899db0693601c9d676cd63867c8034dc5ca705656532e10bb45bc081f4d70084b11641fe946320dda232cecb52dd9e017b6bf7de6a400a1a07562e09a70f4fcfc59ae6c75487353a1341c787983aa17968a79c0bdf075ae0ad90b350dc1648af3d10d1b71bb31eeffb93b1a6b94c083958a005c633aec19b0c2ef763a66f0a6cfbfa7c8f7d01a3b13f4da59a'
+# The one release from before the hybrid signature, v0.8.1, by the SHA-256 of its assets:
+# without a hybrid manifest only these files install.
+$PreHybridSha256 = @{
+  'ct-agent-windows-aarch64.exe' = '4d7a21daccdc1537f554e7f40ec0d295d2428212d6a11ae4df1bc87e99d72010'
+  'ct-agent-windows-i686.exe' = '88387b8efbb0fd92a51b2165f192c4cdf1e765845c5d8be793a016925aa8a291'
+  'ct-agent-windows-x86_64.exe' = 'fa0cd5101f23a2af2b673f1128ac4720e465210dbb6456ab7ee238de78e3bc71'
+}
+$ReleaseVerifier = @'
+# >>> ct-release-verify.py
+#!/usr/bin/env python3
+# ct-release-verify: verify the hybrid signature (Ed25519 AND ML-DSA-65) of a ct-agent
+# release manifest. Standard library only, verification only (no secret is ever handled).
+#
+#   ct-release-verify.py MANIFEST SIGNATURE PUBKEY_HEX [PUBKEY_HEX...]
+#
+# MANIFEST is release-manifest.hybrid, SIGNATURE release-manifest.hybrid.sig (hex of
+# alg(1) | Ed25519(64) | ML-DSA-65(3309)), each PUBKEY_HEX a pinned release key (hex of
+# alg(1) | Ed25519(32) | ML-DSA-65(1952)). Exit 0 if both halves verify under one of the
+# keys, 1 if not, 2 on a usage or format error.
+#
+# This is the installer's own check: it does not run the binary it is about to install.
+# The same statement is verified by ct-agent (native/src/wrap/release.rs, libcrux) from
+# then on; scripts/tests/test-release-verify.sh holds the two against each other.
+# ML-DSA-65 as in FIPS 204 (ML-DSA.Verify with a context string), Ed25519 as in RFC 8032.
+import hashlib
+import sys
+
+FRAME_DOMAIN = b"ct-hybrid-sig-v1"
+FINGERPRINT_DOMAIN = b"ct-hybrid-pk-v1"
+RELEASE_DOMAIN = b"ct-agent-release-manifest-v1"
+ALG_HYBRID = 1
+
+# ---------------------------------------------------------------------- ML-DSA-65 (FIPS 204)
+Q = 8380417
+D = 13
+K, L = 6, 5
+TAU = 49
+CTILDE = 48
+GAMMA1 = 1 << 19
+GAMMA2 = (Q - 1) // 32
+BETA = 196
+OMEGA = 55
+PK_LEN = 32 + K * 320
+SIG_LEN = CTILDE + L * 640 + OMEGA + K
+
+
+def _brv8(x):
+    return int("{:08b}".format(x)[::-1], 2)
+
+
+ZETAS = [pow(1753, _brv8(i), Q) for i in range(256)]
+
+
+def _ntt(a):
+    a = list(a)
+    k, ln = 0, 128
+    while ln >= 1:
+        for start in range(0, 256, 2 * ln):
+            k += 1
+            z = ZETAS[k]
+            for j in range(start, start + ln):
+                t = z * a[j + ln] % Q
+                a[j + ln] = (a[j] - t) % Q
+                a[j] = (a[j] + t) % Q
+        ln //= 2
+    return a
+
+
+def _intt(a):
+    a = list(a)
+    k, ln = 256, 1
+    while ln < 256:
+        for start in range(0, 256, 2 * ln):
+            k -= 1
+            z = -ZETAS[k]
+            for j in range(start, start + ln):
+                t = a[j]
+                a[j] = (t + a[j + ln]) % Q
+                a[j + ln] = z * (t - a[j + ln]) % Q
+        ln *= 2
+    return [x * 8347681 % Q for x in a]
+
+
+def _bits(data, width, count):
+    value = int.from_bytes(data, "little")
+    mask = (1 << width) - 1
+    return [(value >> (width * i)) & mask for i in range(count)]
+
+
+def _rej_ntt_poly(seed):
+    out, n = [], 1024
+    while True:
+        stream = hashlib.shake_128(seed).digest(n)
+        out = []
+        for i in range(0, n - 2, 3):
+            c = stream[i] | (stream[i + 1] << 8) | ((stream[i + 2] & 0x7F) << 16)
+            if c < Q:
+                out.append(c)
+                if len(out) == 256:
+                    return out
+        n *= 2
+
+
+def _sample_in_ball(ctilde):
+    n = 512
+    while True:
+        stream = hashlib.shake_256(ctilde).digest(n)
+        signs = int.from_bytes(stream[:8], "little")
+        c, pos, short = [0] * 256, 8, False
+        for i in range(256 - TAU, 256):
+            while True:
+                if pos >= n:
+                    short = True
+                    break
+                j = stream[pos]
+                pos += 1
+                if j <= i:
+                    break
+            if short:
+                break
+            c[i] = c[j]
+            c[j] = Q - 1 if signs & 1 else 1
+            signs >>= 1
+        if not short:
+            return c
+        n *= 2
+
+
+def _use_hint(h, r):
+    r0 = r % (2 * GAMMA2)
+    if r0 > GAMMA2:
+        r0 -= 2 * GAMMA2
+    if r - r0 == Q - 1:
+        r1, r0 = 0, r0 - 1
+    else:
+        r1 = (r - r0) // (2 * GAMMA2)
+    if h:
+        return (r1 + 1) % 16 if r0 > 0 else (r1 - 1) % 16
+    return r1
+
+
+def mldsa65_verify(pk, message, context, sig):
+    if len(pk) != PK_LEN or len(sig) != SIG_LEN or len(context) > 255:
+        return False
+    rho = pk[:32]
+    t1 = [_bits(pk[32 + 320 * i:32 + 320 * (i + 1)], 10, 256) for i in range(K)]
+    ctilde = sig[:CTILDE]
+    z = []
+    for i in range(L):
+        packed = sig[CTILDE + 640 * i:CTILDE + 640 * (i + 1)]
+        z.append([GAMMA1 - v for v in _bits(packed, 20, 256)])
+    if any(abs(c) >= GAMMA1 - BETA for poly in z for c in poly):
+        return False
+    y = sig[CTILDE + 640 * L:]
+    hints, index = [[0] * 256 for _ in range(K)], 0
+    for i in range(K):
+        end = y[OMEGA + i]
+        if end < index or end > OMEGA:
+            return False
+        first = index
+        while index < end:
+            if index > first and y[index - 1] >= y[index]:
+                return False
+            hints[i][y[index]] = 1
+            index += 1
+    if any(y[i] for i in range(index, OMEGA)):
+        return False
+
+    tr = hashlib.shake_256(pk).digest(64)
+    mu = hashlib.shake_256(tr + bytes([0, len(context)]) + context + message).digest(64)
+    c_hat = _ntt(_sample_in_ball(ctilde))
+    z_hat = [_ntt([c % Q for c in poly]) for poly in z]
+    w1 = bytearray()
+    for i in range(K):
+        acc = [0] * 256
+        for s in range(L):
+            a = _rej_ntt_poly(rho + bytes([s, i]))
+            zs = z_hat[s]
+            for n in range(256):
+                acc[n] += a[n] * zs[n]
+        t_hat = _ntt([(c << D) % Q for c in t1[i]])
+        w = _intt([(acc[n] - c_hat[n] * t_hat[n]) % Q for n in range(256)])
+        packed = 0
+        for n in range(256):
+            packed |= _use_hint(hints[i][n], w[n]) << (4 * n)
+        w1 += packed.to_bytes(128, "little")
+    return hashlib.shake_256(mu + bytes(w1)).digest(CTILDE) == ctilde
+
+
+# ------------------------------------------------------------------------ Ed25519 (RFC 8032)
+P = 2 ** 255 - 19
+ORDER = 2 ** 252 + 27742317777372353535851937790883648493
+D_ED = -121665 * pow(121666, P - 2, P) % P
+SQRT_M1 = pow(2, (P - 1) // 4, P)
+
+
+def _pt_add(a, b):
+    A = (a[1] - a[0]) * (b[1] - b[0]) % P
+    B = (a[1] + a[0]) * (b[1] + b[0]) % P
+    C = 2 * a[3] * b[3] * D_ED % P
+    Dd = 2 * a[2] * b[2] % P
+    E, F, G, H = B - A, Dd - C, Dd + C, B + A
+    return (E * F % P, G * H % P, F * G % P, E * H % P)
+
+
+def _pt_mul(s, p):
+    q = (0, 1, 1, 0)
+    while s > 0:
+        if s & 1:
+            q = _pt_add(q, p)
+        p = _pt_add(p, p)
+        s >>= 1
+    return q
+
+
+def _pt_eq(a, b):
+    return (a[0] * b[2] - b[0] * a[2]) % P == 0 and (a[1] * b[2] - b[1] * a[2]) % P == 0
+
+
+def _pt_decode(s):
+    y = int.from_bytes(s, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    if y >= P:
+        return None
+    x2 = (y * y - 1) * pow(D_ED * y * y + 1, P - 2, P) % P
+    if x2 == 0:
+        return None if sign else (0, y, 1, 0)
+    x = pow(x2, (P + 3) // 8, P)
+    if (x * x - x2) % P != 0:
+        x = x * SQRT_M1 % P
+    if (x * x - x2) % P != 0:
+        return None
+    if (x & 1) != sign:
+        x = P - x
+    return (x, y, 1, x * y % P)
+
+
+_GY = 4 * pow(5, P - 2, P) % P
+BASE = _pt_decode(_GY.to_bytes(32, "little"))
+
+
+def ed25519_verify(pk, message, sig):
+    if len(pk) != 32 or len(sig) != 64:
+        return False
+    a, r = _pt_decode(pk), _pt_decode(sig[:32])
+    s = int.from_bytes(sig[32:], "little")
+    if a is None or r is None or s >= ORDER:
+        return False
+    h = int.from_bytes(hashlib.sha512(sig[:32] + pk + message).digest(), "little") % ORDER
+    return _pt_eq(_pt_mul(s, BASE), _pt_add(r, _pt_mul(h, a)))
+
+
+# ------------------------------------------------------------------- the hybrid signature
+def _var(b):
+    return len(b).to_bytes(4, "little") + b
+
+
+def hybrid_verify(pubkey, domain, message, signature):
+    """Both halves over the same framed message (ct_common::ctwrap::hybrid_sig)."""
+    if len(pubkey) != 1 + 32 + PK_LEN or len(signature) != 1 + 64 + SIG_LEN:
+        return False
+    if pubkey[0] != ALG_HYBRID or signature[0] != ALG_HYBRID:
+        return False
+    fingerprint = hashlib.sha256(_var(FINGERPRINT_DOMAIN) + pubkey).digest()
+    framed = _var(FRAME_DOMAIN) + bytes([pubkey[0]]) + fingerprint + _var(domain) + _var(message)
+    ed = ed25519_verify(pubkey[1:33], framed, signature[1:65])
+    pq = mldsa65_verify(pubkey[33:], framed, FRAME_DOMAIN, signature[65:])
+    return ed and pq
+
+
+def main(argv):
+    if len(argv) < 4:
+        sys.stderr.write("usage: ct-release-verify.py MANIFEST SIGNATURE PUBKEY_HEX [PUBKEY_HEX...]\n")
+        return 2
+    try:
+        with open(argv[1], "rb") as f:
+            manifest = f.read()
+        with open(argv[2], "rb") as f:
+            signature = bytes.fromhex(f.read().decode("ascii").strip())
+        keys = [bytes.fromhex(k.strip()) for k in argv[3:]]
+    except (OSError, ValueError) as e:
+        sys.stderr.write("ct-release-verify: %s\n" % e)
+        return 2
+    if any(hybrid_verify(key, RELEASE_DOMAIN, manifest, signature) for key in keys):
+        return 0
+    sys.stderr.write("ct-release-verify: not signed (Ed25519 and ML-DSA-65) by a pinned release key\n")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+# <<< ct-release-verify.py
+'@
+
+# The Python 3 to run the verifier with: $env:CT_AGENT_PYTHON, python3, python, or py -3.
+function Find-Python {
+  $candidates = @()
+  if ($env:CT_AGENT_PYTHON) { $candidates += ,@($env:CT_AGENT_PYTHON) } else { $candidates += ,@('python3'); $candidates += ,@('python'); $candidates += ,@('py', '-3') }
+  foreach ($c in $candidates) {
+    $exe = $c[0]
+    $rest = @($c | Select-Object -Skip 1)
+    if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { continue }
+    try {
+      & $exe @rest -I -c 'import hashlib, sys; hashlib.shake_256; sys.exit(0 if sys.version_info >= (3, 6) else 1)' 2>&1 | Out-Null
+      if ($LASTEXITCODE -eq 0) { return ,$c }
+    } catch { }
+  }
+  return $null
+}
+
 function Install-Binary {
   $asset = "ct-agent-windows-$($script:Arch).exe"
   $url = "$ReleaseBase/$asset"
   $named = if ($script:Version) { " of release v$($script:Version)" } else { '' }
-  # Ends in .exe so the hybrid check below can start it.
   $download = Join-Path (Get-Location) 'ct-agent.download.exe'
   Log "downloading $asset$named"
   try {
@@ -338,10 +651,36 @@ function Install-Binary {
       New-Item -ItemType Directory -Path $tmp | Out-Null
       try {
         # Written byte for byte: the signatures are over exactly what the release serves.
-        [System.IO.File]::WriteAllText((Join-Path $tmp 'release-manifest.hybrid'), $hybrid, (New-Object System.Text.UTF8Encoding($false)))
-        [System.IO.File]::WriteAllText((Join-Path $tmp 'release-manifest.hybrid.sig'), $sig, (New-Object System.Text.UTF8Encoding($false)))
-        & $download release-manifest verify --pinned (Join-Path $tmp 'release-manifest.hybrid') 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { $refuse = 'the hybrid release signature does not verify' }
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $manifestPath = Join-Path $tmp 'release-manifest.hybrid'
+        $sigPath = Join-Path $tmp 'release-manifest.hybrid.sig'
+        [System.IO.File]::WriteAllText($manifestPath, $hybrid, $utf8)
+        [System.IO.File]::WriteAllText($sigPath, $sig, $utf8)
+        if ($env:CT_AGENT_VERIFIER) {
+          $verifier = $env:CT_AGENT_VERIFIER
+          if (-not (Test-Path $verifier) -or ((Resolve-Path $verifier).Path -eq (Resolve-Path $download).Path)) {
+            $refuse = 'CT_AGENT_VERIFIER must be a ct-agent already on this machine, not the download'
+          } else {
+            & $verifier release-manifest verify --pinned $manifestPath 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { $refuse = 'the hybrid release signature does not verify' }
+            $checkedBy = "the installed ct-agent $verifier"
+          }
+        } else {
+          $python = Find-Python
+          if (-not $python) {
+            $refuse = 'no Python 3 found: this script cannot check the hybrid release signature (install Python 3, or name an installed ct-agent in CT_AGENT_VERIFIER)'
+          } else {
+            $verifyPath = Join-Path $tmp 'ct-release-verify.py'
+            [System.IO.File]::WriteAllText($verifyPath, ($ReleaseVerifier -replace "`r`n", "`n"), $utf8)
+            $keys = if ($env:CT_AGENT_RELEASE_HYBRID_PUBKEY) { $env:CT_AGENT_RELEASE_HYBRID_PUBKEY } else { $ReleaseHybridPubkeys }
+            $keyArgs = @($keys -split '\s+' | Where-Object { $_ })
+            $exe = $python[0]
+            $rest = @($python | Select-Object -Skip 1)
+            & $exe @rest -I $verifyPath $manifestPath $sigPath @keyArgs 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { $refuse = 'the hybrid release signature does not verify' }
+            $checkedBy = "this script's own verifier"
+          }
+        }
       } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
       }
@@ -350,9 +689,14 @@ function Install-Binary {
       Remove-Item $download -ErrorAction SilentlyContinue
       Die "$refuse -- refusing to install $asset"
     }
-    Ok "hybrid release signature verified (Ed25519 and ML-DSA-65, by the release key the binary pins)"
+    Ok "hybrid release signature verified (Ed25519 and ML-DSA-65, by $checkedBy)"
+  } elseif ($PreHybridSha256[$asset] -and ($PreHybridSha256[$asset] -eq $expected.ToLowerInvariant())) {
+    Ok "release v0.8.1, from before the hybrid signature: this file is the one this script pins by SHA-256"
+  } elseif ($env:CT_AGENT_ALLOW_CLASSIC_RELEASE -in @('1', 'true', 'yes', 'on')) {
+    Warn "this release has no hybrid manifest: installed on its checksum alone (CT_AGENT_ALLOW_CLASSIC_RELEASE)"
   } else {
-    Warn "release signature not verified on Windows (checksum only)"
+    Remove-Item $download -ErrorAction SilentlyContinue
+    Die "the release publishes no release-manifest.hybrid (Ed25519 and ML-DSA-65 signature) -- refusing to install $asset. Without it only v0.8.1 installs (pinned by SHA-256); a private mirror of an older build needs CT_AGENT_ALLOW_CLASSIC_RELEASE=1"
   }
   Move-Item -Force $download .\ct-agent.exe
   Ok "ct-agent binary ready$(if ($script:Version) { " (release v$($script:Version))" })"

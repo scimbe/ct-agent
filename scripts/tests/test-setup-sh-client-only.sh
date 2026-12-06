@@ -27,7 +27,7 @@ printf '#!/bin/sh\necho fake-ct-agent\n' > "$mirror/ct-agent-${os}-${arch}"
 
 # --- case 1: piped, no .env, no TTY, no --yes -- must still install the binary.
 dir1="$(mktemp -d)"
-out1=$(cd "$dir1" && env -i PATH="$PATH" HOME="$dir1" CT_RELEASE_BASE="file://$mirror" CT_AGENT_UPDATE_SKIP_VERIFY=1 \
+out1=$(cd "$dir1" && env -i PATH="$PATH" HOME="$dir1" CT_RELEASE_BASE="file://$mirror" CT_AGENT_UPDATE_SKIP_VERIFY=1 CT_AGENT_ALLOW_CLASSIC_RELEASE=1 \
   bash -s -- --client-only < "$SETUP_SH" 2>&1)
 rc1=$?
 [ "$rc1" -eq 0 ] && echo "ok: case 1 exited 0" || { echo "FAIL: case 1 rc=$rc1 output: $out1" >&2; fail=1; }
@@ -68,7 +68,7 @@ publish "$root/v9.9.9-ctwrap.rc.1" "$(fake_agent candidate 0)"
 publish "$root/v0.8.1" "$(fake_agent stable 0)"
 run_setup() { # dir args...
   local d="$1"; shift
-  (cd "$d" && env -i PATH="$PATH" HOME="$d" CT_AGENT_RELEASE_ROOT="file://$root" CT_AGENT_UPDATE_SKIP_VERIFY=1 bash "$SETUP_SH" "$@" 2>&1)
+  (cd "$d" && env -i PATH="$PATH" HOME="$d" CT_AGENT_RELEASE_ROOT="file://$root" CT_AGENT_UPDATE_SKIP_VERIFY=1 CT_AGENT_ALLOW_CLASSIC_RELEASE=1 CT_AGENT_VERIFIER="${VERIFIER:-}" bash "$SETUP_SH" "$@" 2>&1)
 }
 dir3="$(mktemp -d)"
 out3=$(run_setup "$dir3" --client-only --version 9.9.9-ctwrap.rc.1); rc3=$?
@@ -146,9 +146,13 @@ done
 rm -f "$stub/uname"
 
 # --- case 7: a release with a hybrid manifest. It must list the download with its size and
-# digest, and the binary's own check of the two signatures must pass.
+# digest, and the check of the two signatures must pass. The checker here is a ct-agent
+# already on the machine (CT_AGENT_VERIFIER, a stand-in that answers with a given exit code);
+# the download is never asked: it answers the opposite. The script's own verifier and real
+# signatures are in test-setup-sh-verify.sh.
 hybrid_release() { # dir verify-exit-code digest-or-empty
-  publish "$1" "$(fake_agent hybrid "$2")"
+  publish "$1" "$(fake_agent hybrid $((1 - $2)))"
+  fake_agent installed "$2" > "$root/installed-agent"; chmod +x "$root/installed-agent"
   local f="$1/ct-agent-${os}-${arch}" d="$3"
   [ -n "$d" ] || d="$(digest_of "$f")"
   printf 'ct-agent-release v1\nversion 9.9.8\nissued 1790000000\nartifact %s %s %s\n' "$d" "$(wc -c < "$f" | tr -d '[:space:]')" "ct-agent-${os}-${arch}" > "$1/release-manifest.hybrid"
@@ -158,7 +162,7 @@ case7() { # description expectation(installed|refused) verify-exit digest [remov
   rm -rf "$root/v9.9.8"; hybrid_release "$root/v9.9.8" "$3" "$4"
   [ -z "${5:-}" ] || rm -f "$root/v9.9.8/$5"
   local d out rc; d="$(mktemp -d)"
-  out=$(run_setup "$d" --client-only --version 9.9.8); rc=$?
+  out=$(VERIFIER="$root/installed-agent" run_setup "$d" --client-only --version 9.9.8); rc=$?
   if { [ "$2" = installed ] && [ "$rc" -eq 0 ] && [ -x "$d/ct-agent" ]; } || { [ "$2" = refused ] && [ "$rc" -ne 0 ] && [ ! -e "$d/ct-agent" ] && [ ! -e "$d/ct-agent.download" ]; }; then
     echo "ok: case 7 $1: $2"
   else
