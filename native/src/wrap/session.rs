@@ -451,7 +451,7 @@ pub async fn start_expose(shared: Arc<Shared>, tuning: Tuning, shutdown: watch::
         Some(cp) => {
             // A control plane serves the channel: this side publishes there and answers what
             // members leave there. No listener of its own for that.
-            let owner = plane::OwnerClient::new(cp, &shared.channel).map_err(io::Error::other)?;
+            let owner = plane::OwnerClient::new(cp, &shared.state).map_err(io::Error::other)?;
             let publisher = shared.clone();
             let cp = cp.clone();
             tasks.push(TaskGuard::spawn(async move {
