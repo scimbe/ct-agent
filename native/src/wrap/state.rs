@@ -22,6 +22,7 @@ use ct_common::ctwrap::channel_id::{
     edge_ca_list_hash, ManifestBody, ManifestPin, PolicyFlags, ServiceProto, WrapChannelDescriptor, WrapManifest,
     WrapService,
 };
+use ct_common::ctwrap::drain::{self, DrainError, DrainFault, DrainParam, DrainSource};
 use ct_common::ctwrap::e2e::SUITE_ID_E2E1;
 use ct_common::ctwrap::grant::{GrantAny, SignedChannelGrantV2};
 use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
@@ -236,6 +237,80 @@ impl LimitsConfig {
     }
 }
 
+/// The `[rekey]` table of a `wrap.toml`: how long a session past its key bound may go on
+/// finishing the streams it carries (the rekey drain limit). Absent values are the defaults
+/// of `ct_common::ctwrap::drain`; the environment and the command line override this table.
+///
+/// `expose` reads it from the `wrap.toml` it was initialized with. `wrap` reads the same
+/// table from a file `wrap.toml` in the member's state directory ([`MemberConfig`]).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RekeyConfig {
+    /// Seconds a drain may last: 30 to 7200. Never 0, never unbounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_max_secs: Option<i64>,
+    /// Bytes a draining session may carry, both directions together: 1 MiB to 2 GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_max_bytes: Option<i64>,
+}
+
+impl RekeyConfig {
+    /// Whether the table says nothing (and is left out when the configuration is stored).
+    pub fn is_unset(&self) -> bool {
+        self.drain_max_secs.is_none() && self.drain_max_bytes.is_none()
+    }
+
+    /// The two values as the file layer of `ct_common::ctwrap::drain::resolve`. A negative
+    /// number is refused here, with the text of an unbounded drain: that is what it means.
+    pub fn file_values(&self) -> Result<(Option<u64>, Option<u64>), DrainError> {
+        let one = |param: DrainParam, value: Option<i64>| match value {
+            None => Ok(None),
+            Some(v) => u64::try_from(v)
+                .map(Some)
+                .map_err(|_| DrainError { param, source: DrainSource::File, given: v.to_string(), fault: DrainFault::Unbounded }),
+        };
+        Ok((one(DrainParam::Secs, self.drain_max_secs)?, one(DrainParam::Bytes, self.drain_max_bytes)?))
+    }
+
+    /// Check the table on its own.
+    pub fn validate(&self) -> Result<(), String> {
+        let (secs, bytes) = self.file_values().map_err(|e| e.to_string())?;
+        drain::check_file(secs, bytes).map_err(|e| e.to_string())
+    }
+}
+
+/// Name of the optional configuration file in a member's state directory.
+pub const MEMBER_CONFIG_FILE: &str = "wrap.toml";
+
+/// The optional `wrap.toml` of a member (`<state>/wrap/join/<name>/wrap.toml`): what `wrap run`
+/// reads besides its options and the environment. It has one table, `[rekey]`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemberConfig {
+    /// The rekey drain limit.
+    #[serde(default)]
+    pub rekey: RekeyConfig,
+}
+
+impl MemberConfig {
+    /// Parse a member's `wrap.toml`.
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        let config: Self = toml::from_str(text).map_err(|e| format!("{MEMBER_CONFIG_FILE}: {e}"))?;
+        config.rekey.validate()?;
+        Ok(config)
+    }
+
+    /// The file in `dir`, or the empty configuration when there is none.
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        let path = dir.join(MEMBER_CONFIG_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => Self::from_toml(&text).map_err(|e| invalid(format!("{}: {e}", path.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        }
+    }
+}
+
 /// Name of the one service of a channel with a browser entrance.
 pub const WEB_SERVICE: &str = "web";
 /// Lifetime of a grant a browser holds, unless `[web] grant_secs` says otherwise.
@@ -385,6 +460,10 @@ pub struct ExposeConfig {
     /// Limits.
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// The rekey drain limit (`[rekey]`). Not part of the manifest or the channel id: it is
+    /// this side's own rule and can be changed with `expose reconfigure`.
+    #[serde(default, skip_serializing_if = "RekeyConfig::is_unset")]
+    pub rekey: RekeyConfig,
     /// Services.
     #[serde(default, rename = "service")]
     pub services: Vec<ServiceConfig>,
@@ -480,6 +559,7 @@ impl ExposeConfig {
             return Err(format!("plane_url {url:?}: must be an http:// or https:// URL"));
         }
         self.limits.limits()?;
+        self.rekey.validate()?;
         self.targets().map(|_| ())
     }
 
@@ -1332,6 +1412,95 @@ mod tests {
         let mut twice = config();
         twice.services[1].name = "db".into();
         assert!(twice.validate().unwrap_err().contains("twice"));
+    }
+
+    /// Decision 28, the file layer: `[rekey]` in a `wrap.toml`. Inside the range it is kept,
+    /// outside it the configuration is refused with the text of `ct_common::ctwrap::drain`,
+    /// and a channel without the table is stored exactly as before the table existed.
+    #[test]
+    fn the_rekey_table_of_a_wrap_toml_is_checked_and_an_absent_one_changes_nothing() {
+        let base = "listen = \"127.0.0.1:7443\"\nadvertise = [\"127.0.0.1:7443\"]\n";
+        let service = "[[service]]\nname = \"db\"\ntarget = \"127.0.0.1:5432\"\n";
+        let with = |table: &str| ExposeConfig::from_toml(&format!("{base}[rekey]\n{table}\n{service}"));
+        let ok = with("drain_max_secs = 120\ndrain_max_bytes = 1048576").unwrap();
+        ok.validate().unwrap();
+        assert_eq!(ok.rekey, RekeyConfig { drain_max_secs: Some(120), drain_max_bytes: Some(1 << 20) });
+        assert_eq!(ok.rekey.file_values(), Ok((Some(120), Some(1 << 20))));
+        // The edges of the range.
+        for table in ["drain_max_secs = 30", "drain_max_secs = 7200", "drain_max_bytes = 1048576", "drain_max_bytes = 2147483648"] {
+            with(table).unwrap().validate().unwrap();
+        }
+        for (table, says) in [
+            ("drain_max_secs = 0", "wrap.toml [rekey] drain_max_secs = \"0\": a rekey drain is never unbounded"),
+            ("drain_max_bytes = 0", "wrap.toml [rekey] drain_max_bytes = \"0\": a rekey drain is never unbounded"),
+            ("drain_max_secs = -1", "wrap.toml [rekey] drain_max_secs = \"-1\": a rekey drain is never unbounded"),
+            ("drain_max_bytes = -5", "wrap.toml [rekey] drain_max_bytes = \"-5\": a rekey drain is never unbounded"),
+            ("drain_max_secs = 29", "below the minimum of 30 seconds"),
+            ("drain_max_secs = 7201", "above the maximum of 7200 seconds"),
+            ("drain_max_bytes = 1048575", "below the minimum of 1048576 bytes"),
+            ("drain_max_bytes = 2147483649", "above the maximum of 2147483648 bytes"),
+        ] {
+            let e = with(table).unwrap().validate().unwrap_err();
+            assert!(e.contains(says), "{table}: {e}");
+            assert!(e.contains("allowed are"), "{table}: the message says what is allowed: {e}");
+        }
+        // Not a number, a word for "no limit", an unknown key: the file does not parse.
+        for table in ["drain_max_secs = \"unlimited\"", "drain_max_secs = 12.5", "drain_max_bytes = \"256MiB\"", "drain_forever = true"] {
+            assert!(with(table).is_err(), "{table}");
+        }
+        // Without the table: the stored configuration (config.json) is byte for byte what it
+        // was, and a configuration stored before the table existed is read as one without.
+        let plain = serde_json::to_string(&config()).unwrap();
+        assert!(!plain.contains("rekey"), "{plain}");
+        assert_eq!(serde_json::from_str::<ExposeConfig>(&plain).unwrap(), config());
+        assert!(config().rekey.is_unset());
+        // With it: it survives the store.
+        assert_eq!(serde_json::from_value::<ExposeConfig>(serde_json::to_value(&ok).unwrap()).unwrap(), ok);
+    }
+
+    /// The rekey table is this side's own rule: it is not in the manifest and not in the
+    /// channel id, so setting it on an existing channel changes neither.
+    #[test]
+    fn the_rekey_table_is_not_part_of_the_channel_id_or_the_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = ExposeState::create(&tmp.path().join("a"), config()).unwrap();
+        let before = plain.manifest_bytes().unwrap();
+        let mut with = config();
+        with.rekey = RekeyConfig { drain_max_secs: Some(60), drain_max_bytes: Some(4 << 20) };
+        let mut state = ExposeState::load(&tmp.path().join("a")).unwrap();
+        let id = state.channel();
+        state.reconfigure(with.clone()).unwrap();
+        let reloaded = ExposeState::load(&tmp.path().join("a")).unwrap();
+        assert_eq!(reloaded.channel(), id, "the channel id does not move");
+        assert_eq!(reloaded.config.rekey, with.rekey, "the table is stored");
+        let (a, b) = (WrapManifest::decode(&before).unwrap(), WrapManifest::decode(&reloaded.manifest_bytes().unwrap()).unwrap());
+        assert_eq!(a.descriptor, b.descriptor);
+        assert_eq!((&a.body.services, &a.body.edges), (&b.body.services, &b.body.edges), "nothing of it reaches the manifest");
+    }
+
+    #[test]
+    fn a_member_has_an_optional_wrap_toml_with_the_same_rekey_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(MemberConfig::load(tmp.path()).unwrap(), MemberConfig::default(), "no file: nothing set");
+        let file = tmp.path().join(MEMBER_CONFIG_FILE);
+        fs::write(&file, "[rekey]\ndrain_max_secs = 45\n").unwrap();
+        let config = MemberConfig::load(tmp.path()).unwrap();
+        assert_eq!(config.rekey.file_values(), Ok((Some(45), None)));
+        fs::write(&file, "").unwrap();
+        assert!(MemberConfig::load(tmp.path()).unwrap().rekey.is_unset(), "an empty file sets nothing");
+        for (text, says) in [
+            ("[rekey]\ndrain_max_secs = 0\n", "never unbounded"),
+            ("[rekey]\ndrain_max_bytes = 9999999999\n", "above the maximum"),
+            ("[rekey]\ndrain_max = 5\n", "unknown field"),
+            ("[limits]\nmax_streams = 4\n", "unknown field"),
+            ("[rekey\n", "wrap.toml"),
+        ] {
+            fs::write(&file, text).unwrap();
+            let e = MemberConfig::load(tmp.path()).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{text:?}: a configuration error (exit 64), not a state error");
+            assert!(e.to_string().contains(says), "{text:?}: {e}");
+            assert!(e.to_string().contains(&file.display().to_string()), "the message names the file: {e}");
+        }
     }
 
     #[test]

@@ -93,6 +93,201 @@ fn wait_exit(child: &mut Child, within: Duration) -> Option<i32> {
     None
 }
 
+/// `rekey_drain` of the status a running command reports, as `(max_secs, source, max_bytes,
+/// source)`, once the command has written its status.
+fn drain_status(state: &Path, command: &str, name: &str) -> (u64, String, u64, String) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let all: serde_json::Value = serde_json::from_str(&ok(state, &[command, "status", name, "--json"])).unwrap();
+        let d = &all[0]["running"]["rekey_drain"];
+        if d.is_object() {
+            let text = |k: &str| d[k].as_str().unwrap().to_string();
+            assert_eq!(d["warn_percent"], 80);
+            assert_eq!((d["forced_ends"].as_u64(), d["streams_reset"].as_u64()), (Some(0), Some(0)));
+            return (d["max_secs"].as_u64().unwrap(), text("max_secs_source"), d["max_bytes"].as_u64().unwrap(), text("max_bytes_source"));
+        }
+        assert!(Instant::now() < deadline, "{command} {name} never reported a status: {all}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// What the command writes to standard error up to the first line that contains `needle`.
+/// The rest is read and dropped for as long as the command runs, so that it never writes
+/// into a closed pipe.
+fn stderr_until(child: &mut Child, needle: &str) -> String {
+    use std::io::BufRead;
+    let reader = std::io::BufReader::new(child.stderr.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in reader.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let mut seen = String::new();
+    while let Ok(line) = rx.recv_timeout(Duration::from_secs(30)) {
+        seen.push_str(&line);
+        seen.push('\n');
+        if line.contains(needle) {
+            return seen;
+        }
+    }
+    panic!("the command did not say {needle:?}:\n{seen}");
+}
+
+/// Decision 28 with the real binary: the rekey drain limit has a default, a file, two
+/// environment variables and two options; the command line wins over the environment, the
+/// environment over the file, the file over the default; `status --json` and the start log
+/// show the values in effect and where each came from; and a value that is not accepted
+/// ends the command with exit code 64 before it binds or creates anything.
+#[test]
+fn the_rekey_drain_limit_of_expose_and_wrap_its_sources_and_exit_code_64() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (provider, member) = (tmp.path().join("provider"), tmp.path().join("member"));
+    let service = shouting_service();
+    let (quic, http) = (free_udp(), free_tcp());
+    let toml = |rekey: &str| {
+        format!(
+            "listen = \"127.0.0.1:{quic}\"\nadvertise = [\"127.0.0.1:{quic}\"]\nplane_listen = \"127.0.0.1:{http}\"\n\
+             plane_url = \"http://127.0.0.1:{http}\"\n{rekey}[[service]]\nname = \"shout\"\ntarget = \"127.0.0.1:{service}\"\nport = {}\n",
+            free_tcp()
+        )
+    };
+    let config = tmp.path().join("wrap.toml");
+
+    // --- the file: outside the range no channel is created ----------------------------
+    for (rekey, says) in [
+        ("[rekey]\ndrain_max_secs = 0\n", "wrap.toml [rekey] drain_max_secs = \"0\": a rekey drain is never unbounded"),
+        ("[rekey]\ndrain_max_secs = 29\n", "below the minimum of 30 seconds"),
+        ("[rekey]\ndrain_max_bytes = 2147483649\n", "above the maximum of 2147483648 bytes"),
+        ("[rekey]\ndrain_max_secs = \"unlimited\"\n", "wrap.toml"),
+    ] {
+        std::fs::write(&config, toml(rekey)).unwrap();
+        let refused = run(&provider, &["expose", "init", "bad", "--config", config.to_str().unwrap()]);
+        assert_eq!(refused.status.code(), Some(64), "{rekey:?}: {}", String::from_utf8_lossy(&refused.stderr));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(says), "{rekey:?}: {}", String::from_utf8_lossy(&refused.stderr));
+        assert!(!provider.join("wrap/expose/bad/operator.key").exists(), "a refused init leaves no keys");
+    }
+
+    // --- expose: default, then command line and environment ---------------------------
+    std::fs::write(&config, toml("")).unwrap();
+    ok(&provider, &["expose", "init", "lab", "--config", config.to_str().unwrap()]);
+    for (args, env, says) in [
+        (vec!["--rekey-drain-max-secs", "0"], vec![], "--rekey-drain-max-secs = \"0\": a rekey drain is never unbounded; allowed are 30 to 7200 seconds (default 600)"),
+        (vec!["--rekey-drain-max-bytes", "unlimited"], vec![], "--rekey-drain-max-bytes = \"unlimited\": a rekey drain is never unbounded"),
+        (vec!["--rekey-drain-max-secs", "7201"], vec![], "above the maximum of 7200 seconds"),
+        (vec!["--rekey-drain-max-bytes", "1048575"], vec![], "below the minimum of 1048576 bytes"),
+        (vec![], vec![("CT_REKEY_DRAIN_MAX_SECS", "0")], "CT_REKEY_DRAIN_MAX_SECS = \"0\": a rekey drain is never unbounded"),
+        (vec![], vec![("CT_REKEY_DRAIN_MAX_BYTES", "256MiB")], "CT_REKEY_DRAIN_MAX_BYTES = \"256MiB\": not a whole number of bytes"),
+        (vec!["--rekey-drain-max-secs", "60"], vec![("CT_REKEY_DRAIN_MAX_SECS", "0")], "CT_REKEY_DRAIN_MAX_SECS"),
+    ] {
+        let mut full = vec!["expose", "run", "lab"];
+        full.extend(args.iter());
+        let out = agent(&provider, &full).envs(env.iter().copied()).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(64), "{full:?} {env:?}: {stderr}");
+        assert!(stderr.contains(says), "{full:?} {env:?}: {stderr}");
+        assert!(TcpStream::connect(("127.0.0.1", http)).is_err(), "a refused start binds nothing");
+    }
+    {
+        let mut expose = Kill(agent(&provider, &["expose", "run", "lab"]).stderr(Stdio::piped()).spawn().unwrap());
+        let log = stderr_until(&mut expose.0, "rekey drain limit");
+        assert!(
+            log.contains("ct-agent expose: rekey drain limit: a session past its key bound finishes its streams for at most 600 s (default) or 268435456 bytes (default), whichever comes first; warning at 80 %"),
+            "{log}"
+        );
+        assert_eq!(drain_status(&provider, "expose", "lab"), (600, "default".into(), 268_435_456, "default".into()));
+        let text = ok(&provider, &["expose", "status", "lab"]);
+        assert!(text.contains("rekey drain limit 600 s (default) or 268435456 bytes (default); sessions ended at the limit 0, streams reset 0"), "{text}");
+    }
+    {
+        let _expose = Kill(
+            agent(&provider, &["expose", "run", "lab", "--rekey-drain-max-secs", "45"])
+                .env("CT_REKEY_DRAIN_MAX_SECS", "60")
+                .env("CT_REKEY_DRAIN_MAX_BYTES", "2097152")
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        assert_eq!(drain_status(&provider, "expose", "lab"), (45, "cli".into(), 2_097_152, "env".into()), "command line over environment, each value on its own");
+    }
+
+    // --- expose: the file, then the environment over it, then the command line over both
+    std::fs::write(&config, toml("[rekey]\ndrain_max_secs = 120\ndrain_max_bytes = 4194304\n")).unwrap();
+    ok(&provider, &["expose", "reconfigure", "lab", "--config", config.to_str().unwrap()]);
+    {
+        let _expose = Kill(agent(&provider, &["expose", "run", "lab"]).stderr(Stdio::null()).spawn().unwrap());
+        assert_eq!(drain_status(&provider, "expose", "lab"), (120, "file".into(), 4_194_304, "file".into()));
+    }
+    {
+        let _expose = Kill(agent(&provider, &["expose", "run", "lab"]).env("CT_REKEY_DRAIN_MAX_SECS", "60").stderr(Stdio::null()).spawn().unwrap());
+        assert_eq!(drain_status(&provider, "expose", "lab"), (60, "env".into(), 4_194_304, "file".into()), "environment over file");
+    }
+    let _expose = Kill(
+        agent(&provider, &["expose", "run", "lab", "--rekey-drain-max-secs", "30", "--rekey-drain-max-bytes", "2147483648"])
+            .env("CT_REKEY_DRAIN_MAX_SECS", "60")
+            .env("CT_REKEY_DRAIN_MAX_BYTES", "2097152")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(drain_status(&provider, "expose", "lab"), (30, "cli".into(), 2_147_483_648, "cli".into()), "command line over everything; the edges of the range");
+    wait_for_port(http, "the byte store");
+
+    // --- wrap: the same four layers; its file is wrap.toml in the member's state directory
+    let code = ok(&provider, &["expose", "invite", "lab"]).trim().to_string();
+    ok(&member, &["wrap", "join", &code, "--name", "lab"]);
+    let local = free_tcp();
+    let map = format!("shout={local}");
+    for (args, env, says) in [
+        (vec!["--rekey-drain-max-bytes", "0"], vec![], "--rekey-drain-max-bytes = \"0\": a rekey drain is never unbounded; allowed are 1048576 to 2147483648 bytes (default 268435456)"),
+        (vec!["--rekey-drain-max-secs", "never"], vec![], "--rekey-drain-max-secs = \"never\": a rekey drain is never unbounded"),
+        (vec![], vec![("CT_REKEY_DRAIN_MAX_SECS", "29")], "CT_REKEY_DRAIN_MAX_SECS = \"29\": below the minimum of 30 seconds"),
+    ] {
+        let mut full = vec!["wrap", "run", "lab", "--map", map.as_str()];
+        full.extend(args.iter());
+        let out = agent(&member, &full).envs(env.iter().copied()).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(64), "{full:?} {env:?}: {stderr}");
+        assert!(stderr.contains(says), "{full:?} {env:?}: {stderr}");
+        assert!(TcpStream::connect(("127.0.0.1", local)).is_err(), "a refused start opens no entrance");
+    }
+    let member_file = member.join("wrap/join/lab/wrap.toml");
+    std::fs::write(&member_file, "[rekey]\ndrain_max_bytes = 12\n").unwrap();
+    let out = run(&member, &["wrap", "run", "lab", "--map", &map]);
+    assert_eq!(out.status.code(), Some(64), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("wrap.toml [rekey] drain_max_bytes = \"12\": below the minimum of 1048576 bytes"));
+    std::fs::remove_file(&member_file).unwrap();
+    {
+        let mut wrap = Kill(agent(&member, &["wrap", "run", "lab", "--map", &map]).stderr(Stdio::piped()).spawn().unwrap());
+        let log = stderr_until(&mut wrap.0, "rekey drain limit");
+        assert!(log.contains("ct-agent wrap: rekey drain limit: a session past its key bound finishes its streams for at most 600 s (default) or 268435456 bytes (default)"), "{log}");
+        assert_eq!(drain_status(&member, "wrap", "lab"), (600, "default".into(), 268_435_456, "default".into()));
+    }
+    std::fs::write(&member_file, "[rekey]\ndrain_max_secs = 90\ndrain_max_bytes = 8388608\n").unwrap();
+    {
+        let _wrap = Kill(agent(&member, &["wrap", "run", "lab", "--map", &map]).stderr(Stdio::null()).spawn().unwrap());
+        assert_eq!(drain_status(&member, "wrap", "lab"), (90, "file".into(), 8_388_608, "file".into()));
+    }
+    {
+        let _wrap = Kill(agent(&member, &["wrap", "run", "lab", "--map", &map]).env("CT_REKEY_DRAIN_MAX_BYTES", "1048576").stderr(Stdio::null()).spawn().unwrap());
+        assert_eq!(drain_status(&member, "wrap", "lab"), (90, "file".into(), 1_048_576, "env".into()), "environment over file");
+    }
+    let _wrap = Kill(
+        agent(&member, &["wrap", "run", "lab", "--map", &map, "--rekey-drain-max-secs", "7200"])
+            .env("CT_REKEY_DRAIN_MAX_SECS", "60")
+            .env("CT_REKEY_DRAIN_MAX_BYTES", "1048576")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(drain_status(&member, "wrap", "lab"), (7200, "cli".into(), 1_048_576, "env".into()), "command line over environment over file");
+    // With the limit configured on both sides, the channel works as before.
+    wait_for_port(local, "the entrance of wrap");
+    assert_eq!(exchange(TcpStream::connect(("127.0.0.1", local)).unwrap(), b"through the channel"), b"THROUGH THE CHANNEL");
+    let text = ok(&member, &["wrap", "status", "lab"]);
+    assert!(text.contains("rekey drain limit 7200 s (cli) or 1048576 bytes (env); sessions ended at the limit 0, streams reset 0"), "{text}");
+}
+
 #[test]
 fn from_init_to_the_exit_code_of_a_revoked_member() {
     let tmp = tempfile::tempdir().unwrap();

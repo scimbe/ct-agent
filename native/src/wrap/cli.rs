@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use ct_common::channel::{Direction, Rights};
 use ct_common::ctwrap::channel_id::{short_fingerprint, ServiceProto, WrapManifest};
+use ct_common::ctwrap::drain::{self, DrainInputs, DrainSettings, CLI_DRAIN_MAX_BYTES, CLI_DRAIN_MAX_SECS, ENV_DRAIN_MAX_BYTES, ENV_DRAIN_MAX_SECS};
 use ct_common::ctwrap::grant::verify_grant_for_wrap_channel;
 use ct_common::ctwrap::invite::{create_invitation, InviteCode, RedeemRequest, RedemptionJournal, SignedWrapInvitation};
 use rand::rngs::OsRng;
@@ -19,7 +20,9 @@ use super::fwd_wire::Proto;
 use super::plane::{self, Counters, PlaneClient, PlaneError, Redeemed, RevocationList, Shared};
 use super::policy::{loopback_trust_hint, probe_loopback_trust};
 use super::session::{self, Client, Link, Tuning};
-use super::state::{self, ExposeConfig, ExposeState, JoinState, Journal, LimitsConfig, ServiceConfig, WebConfig, WEB_SERVICE};
+use super::state::{
+    self, ExposeConfig, ExposeState, JoinState, Journal, LimitsConfig, MemberConfig, RekeyConfig, ServiceConfig, WebConfig, WEB_SERVICE,
+};
 use super::{ingress, web, EXIT_REFUSED, EXIT_STATE, EXIT_UNAVAILABLE, EXIT_USAGE, EXIT_VERIFY};
 use crate::codec::{hex_encode, now_unix};
 use crate::secret_file::write_durable;
@@ -36,6 +39,7 @@ ct-agent expose -- offer local TCP/UDP services over an end-to-end encrypted cha
 
 USAGE:
     ct-agent expose <HOST:PORT | PORT> [--name NAME] [the options of init] [--label TEXT] [--observe]
+                                [the rekey drain options]
     ct-agent expose --web <HOST:PORT | PORT> --web-listen IP:PORT [--name NAME] [the web options] [--label TEXT]
     ct-agent expose init <name> --config wrap.toml
     ct-agent expose init <name> --listen IP:PORT --advertise HOST:PORT --service NAME=[udp:]HOST:PORT[@PORT]...
@@ -43,8 +47,9 @@ USAGE:
                                 [--control-plane URL] [--edge HOST:PORT]... [--edge-ca FILE]...
                                 [--allow-remote] [--accept-loopback-trust]
     ct-agent expose reconfigure <name> (--config wrap.toml | the options of init)
-    ct-agent expose run <name> [--observe]
+    ct-agent expose run <name> [--observe] [--rekey-drain-max-secs N] [--rekey-drain-max-bytes N]
     ct-agent expose show <name>
+    ct-agent expose status [<name>] [--json]
     ct-agent expose invite <name> [--label TEXT] [--valid 24h] [--grant-valid 90d]
     ct-agent expose members <name> [--json]
     ct-agent expose confirm <name> <id>
@@ -65,6 +70,21 @@ USAGE:
     run          Serve: the session listener (UDP) and the byte store (TCP) members fetch
                  the manifest, redeem invitations and read the revocation list from.
                  --observe records which services members ask for and opens none.
+    status       What a running `expose` reports: sessions, streams, bytes, and the rekey
+                 drain limit in effect with the source of each value.
+    --rekey-drain-max-secs N, --rekey-drain-max-bytes N
+                 The rekey drain limit. Keys are renewed by building a new session; a stream
+                 that is open at that moment stays on the old session and finishes there.
+                 It may do so for at most N seconds or N bytes, whichever comes first
+                 (default 600 seconds and 268435456 bytes = 256 MiB; allowed 30 to 7200
+                 seconds and 1048576 to 2147483648 bytes; never unlimited). At 80 %
+                 the log warns; at the limit the streams that are left are reset (code
+                 rekey-drain) and counted, and new connections use the fresh keys.
+                 Precedence: these options, then CT_REKEY_DRAIN_MAX_SECS and
+                 CT_REKEY_DRAIN_MAX_BYTES, then `[rekey] drain_max_secs` and
+                 `drain_max_bytes` in wrap.toml, then the default. A value outside the
+                 range ends the command with exit code 64. `status --json` shows the
+                 values in effect and where each came from.
 
     --control-plane URL   A control plane stores and serves the channel's public bytes; this
                  expose runs no byte store of its own, publishes there with the provider's
@@ -129,6 +149,7 @@ USAGE:
     ct-agent wrap <invite-code> [--name NAME] [--fingerprint XXXXX-XXXXX-XXXXX-XXXXX] [the options of run]
     ct-agent wrap join <invite-code> [--name NAME] [--fingerprint XXXXX-XXXXX-XXXXX-XXXXX]
     ct-agent wrap run <name> [--map SERVICE=PORT]... [--socks PORT] [--hostname [--alias HOST=SERVICE]...]
+                             [--rekey-drain-max-secs N] [--rekey-drain-max-bytes N]
     ct-agent wrap install <name> [the options of run] [--no-start]
     ct-agent wrap uninstall <name>
     ct-agent wrap status [<name>] [--json]
@@ -151,6 +172,17 @@ USAGE:
                  the hosts file for the time `run` is up.
                  --alias HOST=SERVICE adds the name a legacy client already uses (the
                  one its server's certificate is issued for) to the same block.
+                 --rekey-drain-max-secs N, --rekey-drain-max-bytes N: the rekey drain
+                 limit. Keys are renewed by building a new session; a connection that is
+                 open at that moment stays on the old session for at most N seconds or N
+                 bytes, whichever comes first (default 600 seconds and 268435456 bytes;
+                 allowed 30 to 7200 seconds and 1048576 to 2147483648 bytes; never
+                 unlimited). At 80 % the log warns; at the limit the connections that
+                 are left are reset and counted, and new ones use the fresh keys.
+                 Precedence: these options, then CT_REKEY_DRAIN_MAX_SECS and
+                 CT_REKEY_DRAIN_MAX_BYTES, then `[rekey] drain_max_secs` and
+                 `drain_max_bytes` in the file wrap.toml of the member's state directory,
+                 then the default. A value outside the range: exit code 64.
     install      Run `wrap run` as a systemd user service.
     doctor       Check state, grant, manifest pin, revocation list and a full handshake.
 
@@ -289,6 +321,75 @@ fn env_list(key: &str) -> Vec<String> {
     std::env::var(key).ok().map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default()
 }
 
+/// The two options of the rekey drain limit, for every command that runs sessions.
+const DRAIN_VALUES: [&str; 2] = [CLI_DRAIN_MAX_SECS, CLI_DRAIN_MAX_BYTES];
+
+/// What the command line says about the rekey drain limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DrainOptions {
+    secs: Option<String>,
+    bytes: Option<String>,
+}
+
+impl DrainOptions {
+    fn from(args: &Args) -> Result<Self, (i32, String)> {
+        Ok(Self { secs: args.one(CLI_DRAIN_MAX_SECS)?.map(str::to_string), bytes: args.one(CLI_DRAIN_MAX_BYTES)?.map(str::to_string) })
+    }
+}
+
+/// The rekey drain limit in effect: command line over environment (`env`) over the `[rekey]`
+/// table of the configuration file over the default. Anything that is set and not accepted
+/// is a configuration error (exit code 64) before anything is bound or dialled.
+fn drain_settings(options: &DrainOptions, file: &RekeyConfig, env: impl Fn(&str) -> Option<String>) -> Result<DrainSettings, (i32, String)> {
+    let (file_secs, file_bytes) = file.file_values().map_err(|e| usage(e.to_string()))?;
+    let (env_secs, env_bytes) = (env(ENV_DRAIN_MAX_SECS), env(ENV_DRAIN_MAX_BYTES));
+    drain::resolve(&DrainInputs {
+        cli_secs: options.secs.as_deref(),
+        cli_bytes: options.bytes.as_deref(),
+        env_secs: env_secs.as_deref(),
+        env_bytes: env_bytes.as_deref(),
+        file_secs,
+        file_bytes,
+    })
+    .map_err(|e| usage(e.to_string()))
+}
+
+/// The process environment, as [`drain_settings`] reads it. A value that is not UTF-8 is
+/// passed on as it can be shown, and is then not a number.
+fn process_env(key: &str) -> Option<String> {
+    std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+}
+
+/// `rekey_drain` in `status.json`: the limit in effect, where each value came from, and what
+/// it has ended so far.
+fn drain_json(settings: &DrainSettings, stats: &FwdStats, counters: &Counters) -> serde_json::Value {
+    serde_json::json!({
+        "max_secs": settings.policy.max_age().as_secs(),
+        "max_secs_source": settings.secs_source.label(),
+        "max_bytes": settings.policy.max_bytes(),
+        "max_bytes_source": settings.bytes_source.label(),
+        "warn_percent": drain::DRAIN_WARN_PERCENT,
+        "forced_ends": counters.drain_forced.load(Ordering::Relaxed),
+        "streams_reset": stats.streams_cut.load(Ordering::Relaxed),
+    })
+}
+
+/// The line of `status` (text form) about the rekey drain limit.
+fn drain_line(status: &serde_json::Value) -> Option<String> {
+    let d = status.get("rekey_drain")?;
+    let n = |k: &str| d.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let t = |k: &str| d.get(k).and_then(serde_json::Value::as_str).unwrap_or("?");
+    Some(format!(
+        "rekey drain limit {} s ({}) or {} bytes ({}); sessions ended at the limit {}, streams reset {}",
+        n("max_secs"),
+        t("max_secs_source"),
+        n("max_bytes"),
+        t("max_bytes_source"),
+        n("forced_ends"),
+        n("streams_reset")
+    ))
+}
+
 fn config_from(args: &Args) -> Result<ExposeConfig, (i32, String)> {
     let mut config = match args.one("config")? {
         Some(path) => {
@@ -313,6 +414,7 @@ fn config_from(args: &Args) -> Result<ExposeConfig, (i32, String)> {
             allow_remote: false,
             accept_loopback_trust: false,
             limits: LimitsConfig::default(),
+            rekey: RekeyConfig::default(),
             services: Vec::new(),
             web: None,
         },
@@ -514,6 +616,7 @@ pub async fn expose_command(args: &[String]) -> i32 {
         "reconfigure" => expose_init(rest, true),
         "run" => expose_run(rest).await,
         "show" => expose_show(rest),
+        "status" => expose_status(rest),
         "invite" => expose_invite(rest).await,
         target if quick_target(target).is_some() => expose_quick(args).await,
         // `expose --web HOST:PORT ...`: the one-command form for a web application.
@@ -661,16 +764,67 @@ fn expose_show(args: &[String]) -> Outcome {
 }
 
 async fn expose_run(args: &[String]) -> Outcome {
-    let args = Args::parse(args, &["observe"], &[])?;
+    let args = Args::parse(args, &["observe"], &DRAIN_VALUES)?;
     let name = args.name("expose run")?.to_string();
-    serve_expose(&name, args.flag("observe"), None).await
+    serve_expose(&name, args.flag("observe"), None, &DrainOptions::from(&args)?).await
+}
+
+/// `ct-agent expose status [<name>] [--json]`: what a running `expose` wrote to its status
+/// file, for one channel or all of them.
+fn expose_status(args: &[String]) -> Outcome {
+    let args = Args::parse(args, &["json"], &[])?;
+    let names = match args.positional.first() {
+        Some(n) => vec![n.clone()],
+        None => state::list("expose"),
+    };
+    if names.is_empty() {
+        println!("no channel; see `ct-agent expose init`");
+        return Ok(());
+    }
+    let mut all = Vec::new();
+    for name in names {
+        let dir = state::expose_dir(&name).map_err(state_err)?;
+        let state = ExposeState::load(&dir).map_err(state_err)?;
+        let status = read_status(&dir).filter(|s| s.get("pid").and_then(serde_json::Value::as_u64).is_some_and(|p| pid_alive(p as u32)));
+        if args.flag("json") {
+            all.push(serde_json::json!({ "name": name, "channel": hex_encode(&state.channel().0), "running": status }));
+            continue;
+        }
+        println!("{name}: channel {}", short_fingerprint(&state.channel()));
+        match status {
+            None => println!("  not running"),
+            Some(s) => {
+                let n = |k: &str| s.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+                println!(
+                    "  running (pid {}), session listener {}{}",
+                    n("pid"),
+                    s.get("listen").and_then(serde_json::Value::as_str).unwrap_or("?"),
+                    if s.get("observe").and_then(serde_json::Value::as_bool).unwrap_or(false) { ", observe mode" } else { "" }
+                );
+                println!(
+                    "  sessions now {}, established {}, refused {}, revoked {}, rebuilt for fresh keys {}; streams {}, bytes in {} out {}",
+                    n("sessions"), n("established"), n("refused"), n("revoked"), n("rekeys"), n("streams_total"), n("bytes_in"), n("bytes_out")
+                );
+                if let Some(line) = drain_line(&s) {
+                    println!("  {line}");
+                }
+            }
+        }
+    }
+    if args.flag("json") {
+        println!("{}", serde_json::Value::from(all));
+    }
+    Ok(())
 }
 
 /// What `expose run` does. `first_invite`: once the channel is being served, make sure a
 /// first invitation exists and print its code (the one-command form); the label is its label.
-async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>) -> Outcome {
+async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>, drain_options: &DrainOptions) -> Outcome {
     let dir = state::expose_dir(name).map_err(state_err)?;
     let state = ExposeState::load(&dir).map_err(state_err)?;
+    // Before anything is probed, bound or published: a rekey drain limit that is not accepted
+    // ends the command here, with exit code 64.
+    let drain = drain_settings(drain_options, &state.config.rekey, process_env)?;
     if let Some(pid) = running_pid(&dir) {
         return Err(usage(format!("{name} is already running (pid {pid})")));
     }
@@ -693,7 +847,8 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>) -> 
     };
     let shared = Shared::new(state, observe).map_err(state_err)?;
     let (stop, stop_rx) = watch::channel(false);
-    let running = session::start_expose(shared.clone(), Tuning::default(), stop_rx.clone())
+    let tuning = Tuning { drain_max: drain.policy, ..Tuning::default() };
+    let running = session::start_expose(shared.clone(), tuning, stop_rx.clone())
         .await
         .map_err(|e| (EXIT_UNAVAILABLE, e.to_string()))?;
     let entrance = match bundle {
@@ -725,6 +880,7 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>) -> 
         None => format!("published at {}", shared.state.config.plane_url()),
     };
     eprintln!("ct-agent expose: session listener {} (UDP), {store}{}", running.quic, if observe { ", OBSERVE MODE: no service is opened" } else { "" });
+    eprintln!("ct-agent expose: rekey drain limit: {}", drain.describe());
     let status_dir = dir.clone();
     let status_shared = shared.clone();
     let (quic, plane_addr) = (running.quic, running.plane);
@@ -756,6 +912,7 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>) -> 
                     map.insert("web_off".into(), web::killed(&status_dir).into());
                 }
                 map.insert("observe".into(), status_shared.observe.into());
+                map.insert("rekey_drain".into(), drain_json(&drain, &status_shared.stats, &status_shared.counters));
                 map.insert("updated".into(), now_unix().into());
             }
             write_status(&status_dir, &value);
@@ -812,9 +969,14 @@ fn quick_target(arg: &str) -> Option<(String, u16)> {
 async fn expose_quick(args: &[String]) -> Outcome {
     let mut values: Vec<&str> = CONFIG_VALUES.to_vec();
     values.extend(["name", "label"]);
+    values.extend(DRAIN_VALUES);
     let mut flags: Vec<&str> = CONFIG_FLAGS.to_vec();
     flags.push("observe");
     let parsed = Args::parse(args, &flags, &values)?;
+    let drain_options = DrainOptions::from(&parsed)?;
+    // Checked before a channel is created for it: with what the command line and the
+    // environment say alone here, with the stored configuration again when it is served.
+    drain_settings(&drain_options, &RekeyConfig::default(), process_env)?;
     // The service is the one positional, or, for a web application, the value of --web.
     let for_browsers = parsed.one("web")?.is_some();
     let named = match parsed.one("web")? {
@@ -874,7 +1036,7 @@ async fn expose_quick(args: &[String]) -> Outcome {
         // Standard output of this command carries one thing, the invite code.
         eprintln!("{}", init_channel(&init, false)?);
     }
-    serve_expose(&name, parsed.flag("observe"), Some(parsed.one("label")?.unwrap_or(""))).await
+    serve_expose(&name, parsed.flag("observe"), Some(parsed.one("label")?.unwrap_or("")), &drain_options).await
 }
 
 /// How often, and how far apart, the upload of a new invitation is tried again when the
@@ -1311,7 +1473,7 @@ fn entrances(manifest: &WrapManifest, maps: &[String]) -> Result<Vec<(String, Pr
 }
 
 const RUN_FLAGS: [&str; 2] = ["hostname", "no-start"];
-const RUN_VALUES: [&str; 3] = ["map", "socks", "alias"];
+const RUN_VALUES: [&str; 5] = ["map", "socks", "alias", CLI_DRAIN_MAX_SECS, CLI_DRAIN_MAX_BYTES];
 
 /// `--alias HOST=SERVICE`: the name a legacy client already uses for a service (the one in
 /// its configuration, the one the server's certificate is issued for). With `--hostname` it
@@ -1363,11 +1525,15 @@ async fn wrap_run(args: &[String]) -> Outcome {
     let name = args.name("wrap run")?.to_string();
     let dir = state::join_dir(&name).map_err(state_err)?;
     let mut join = JoinState::load(&dir).map_err(state_err)?;
+    // Before anything is redeemed, bound or dialled: a rekey drain limit that is not accepted
+    // ends the command here, with exit code 64.
+    let drain = drain_settings(&DrainOptions::from(&args)?, &MemberConfig::load(&dir).map_err(state_err)?.rekey, process_env)?;
     if let Some(pid) = running_pid(&dir) {
         return Err(usage(format!("{name} is already running (pid {pid})")));
     }
     let plane = PlaneClient::new(&join.cp_url, &join.channel).map_err(usage)?;
     eprintln!("{LICENCE_NOTICE}");
+    eprintln!("ct-agent wrap: rekey drain limit: {}", drain.describe());
     let (stop, stop_rx) = watch::channel(false);
     let signal_task = crate::task_guard::TaskGuard::spawn(async move {
         until_signal().await;
@@ -1458,7 +1624,7 @@ async fn wrap_run(args: &[String]) -> Outcome {
         limits,
         stats: stats.clone(),
         counters: counters.clone(),
-        tuning: Tuning::default(),
+        tuning: Tuning { drain_max: drain.policy, ..Tuning::default() },
         link: link.clone(),
     };
     let status_dir = dir.clone();
@@ -1473,6 +1639,7 @@ async fn wrap_run(args: &[String]) -> Outcome {
                 map.insert("channel".into(), hex_encode(&channel.0).into());
                 map.insert("link".into(), serde_json::to_value(link).unwrap_or_default());
                 map.insert("entrances".into(), bound.clone().into());
+                map.insert("rekey_drain".into(), drain_json(&drain, &stats, &counters));
                 map.insert("updated".into(), now_unix().into());
             }
             write_status(&status_dir, &value);
@@ -1546,6 +1713,9 @@ fn wrap_status(args: &[String]) -> Outcome {
                     "  sessions established {}, refused {}, rebuilt for fresh keys {}; streams {}, bytes in {} out {}",
                     n("established"), n("refused"), n("rekeys"), n("streams_total"), n("bytes_in"), n("bytes_out")
                 );
+                if let Some(line) = drain_line(&s) {
+                    println!("  {line}");
+                }
             }
         }
     }
@@ -1783,6 +1953,10 @@ fn wrap_install(args: &[String]) -> Outcome {
     if parsed.flag("hostname") {
         return Err(usage("--hostname needs root and a user service has none; use --socks or the plain ports"));
     }
+    // A unit that could not start is not written: the options that go into it are checked
+    // now, together with the member's wrap.toml. (The unit's own environment is checked when
+    // it starts.)
+    drain_settings(&DrainOptions::from(&parsed)?, &MemberConfig::load(&dir).map_err(state_err)?.rekey, |_| None)?;
     let options: Vec<String> = args.iter().filter(|a| **a != name && a.as_str() != "--no-start").cloned().collect();
     let exe = std::env::current_exe().map_err(state_err)?;
     let units = unit_dir()?;
@@ -1876,6 +2050,111 @@ mod tests {
         assert_eq!((s.target.as_str(), s.port), ("[::1]:80", Some(8080)));
         assert!(parse_service("nothing").is_err());
         assert!(parse_service("db=127.0.0.1:5432@x").is_err());
+    }
+
+    fn drain_args(v: &[&str]) -> DrainOptions {
+        let mut all = strings(&["lab"]);
+        all.extend(strings(v));
+        DrainOptions::from(&Args::parse(&all, &RUN_FLAGS, &RUN_VALUES).unwrap()).unwrap()
+    }
+
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string())
+    }
+
+    /// Decision 28: the rekey drain limit of a command. Command line over environment over
+    /// the `[rekey]` table over the default, each value on its own, and `status` says where
+    /// each came from.
+    #[test]
+    fn the_drain_limit_comes_from_the_command_line_then_the_environment_then_the_file_then_the_default() {
+        let file = RekeyConfig { drain_max_secs: Some(120), drain_max_bytes: Some(4 << 20) };
+        let none = RekeyConfig::default();
+        let env: &[(&str, &str)] = &[("CT_REKEY_DRAIN_MAX_SECS", "60"), ("CT_REKEY_DRAIN_MAX_BYTES", "2097152")];
+        let cli = drain_args(&["--rekey-drain-max-secs", "45", "--rekey-drain-max-bytes", "1048576"]);
+        let shown = |s: &DrainSettings| {
+            let j = drain_json(s, &FwdStats::default(), &Counters::default());
+            let t = |k: &str| j[k].as_str().unwrap().to_string();
+            (j["max_secs"].as_u64().unwrap(), t("max_secs_source"), j["max_bytes"].as_u64().unwrap(), t("max_bytes_source"))
+        };
+        let src = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let d = drain_settings(&DrainOptions::default(), &none, env_of(&[])).unwrap();
+        assert_eq!(shown(&d), (600, "default".into(), 268_435_456, "default".into()));
+        assert_eq!(d, DrainSettings::DEFAULT);
+        let d = drain_settings(&DrainOptions::default(), &file, env_of(&[])).unwrap();
+        assert_eq!(shown(&d), (120, "file".into(), 4 << 20, "file".into()));
+        let d = drain_settings(&DrainOptions::default(), &file, env_of(env)).unwrap();
+        assert_eq!(shown(&d), (60, "env".into(), 2 << 20, "env".into()));
+        let d = drain_settings(&cli, &file, env_of(env)).unwrap();
+        assert_eq!(shown(&d), (45, "cli".into(), 1 << 20, "cli".into()));
+        // Each value on its own.
+        let d = drain_settings(&drain_args(&["--rekey-drain-max-bytes", "1048576"]), &file, env_of(&[("CT_REKEY_DRAIN_MAX_SECS", "60")])).unwrap();
+        assert_eq!((shown(&d).0, shown(&d).2, src(&shown(&d).1, &shown(&d).3)), (60, 1 << 20, src("env", "cli")));
+        let d = drain_settings(&drain_args(&["--rekey-drain-max-secs", "7200"]), &RekeyConfig { drain_max_secs: None, drain_max_bytes: Some(2 << 30) }, env_of(&[])).unwrap();
+        assert_eq!(shown(&d), (7200, "cli".into(), 2 << 30, "file".into()));
+        // The session runs under exactly these values.
+        assert_eq!((d.policy.max_age(), d.policy.max_bytes()), (Duration::from_secs(7200), 2 << 30));
+    }
+
+    #[test]
+    fn a_drain_limit_that_is_not_accepted_is_a_configuration_error_with_exit_code_64() {
+        let none = RekeyConfig::default();
+        let cases: Vec<(DrainOptions, RekeyConfig, &'static [(&'static str, &'static str)], &str)> = vec![
+            (drain_args(&["--rekey-drain-max-secs", "0"]), none, &[], "--rekey-drain-max-secs = \"0\": a rekey drain is never unbounded"),
+            (drain_args(&["--rekey-drain-max-bytes", "unlimited"]), none, &[], "--rekey-drain-max-bytes = \"unlimited\": a rekey drain is never unbounded"),
+            (drain_args(&["--rekey-drain-max-secs", "29"]), none, &[], "below the minimum of 30 seconds"),
+            (drain_args(&["--rekey-drain-max-secs", "7201"]), none, &[], "above the maximum of 7200 seconds"),
+            (drain_args(&["--rekey-drain-max-bytes", "1048575"]), none, &[], "below the minimum of 1048576 bytes"),
+            (drain_args(&["--rekey-drain-max-bytes", "2147483649"]), none, &[], "above the maximum of 2147483648 bytes"),
+            (drain_args(&["--rekey-drain-max-secs", "10m"]), none, &[], "not a whole number of seconds"),
+            (DrainOptions::default(), none, &[("CT_REKEY_DRAIN_MAX_SECS", "0")], "CT_REKEY_DRAIN_MAX_SECS = \"0\": a rekey drain is never unbounded"),
+            (DrainOptions::default(), none, &[("CT_REKEY_DRAIN_MAX_BYTES", "-1")], "CT_REKEY_DRAIN_MAX_BYTES = \"-1\": a rekey drain is never unbounded"),
+            (DrainOptions::default(), none, &[("CT_REKEY_DRAIN_MAX_BYTES", "")], "CT_REKEY_DRAIN_MAX_BYTES = \"\": a rekey drain is never unbounded"),
+            (DrainOptions::default(), none, &[("CT_REKEY_DRAIN_MAX_SECS", "1h")], "not a whole number of seconds"),
+            (DrainOptions::default(), RekeyConfig { drain_max_secs: Some(0), drain_max_bytes: None }, &[], "wrap.toml [rekey] drain_max_secs = \"0\": a rekey drain is never unbounded"),
+            (DrainOptions::default(), RekeyConfig { drain_max_secs: None, drain_max_bytes: Some(-1) }, &[], "wrap.toml [rekey] drain_max_bytes = \"-1\": a rekey drain is never unbounded"),
+            // A higher layer does not hide a broken lower one.
+            (drain_args(&["--rekey-drain-max-secs", "60"]), none, &[("CT_REKEY_DRAIN_MAX_SECS", "0")], "CT_REKEY_DRAIN_MAX_SECS"),
+            (drain_args(&["--rekey-drain-max-secs", "60"]), RekeyConfig { drain_max_secs: Some(5), drain_max_bytes: None }, &[], "wrap.toml [rekey] drain_max_secs"),
+        ];
+        for (options, file, env, says) in cases {
+            let (code, message) = drain_settings(&options, &file, env_of(env)).unwrap_err();
+            assert_eq!(code, EXIT_USAGE, "{message}");
+            assert_eq!(code, 64);
+            assert!(message.contains(says), "{message}");
+            assert!(message.contains("allowed are") && message.contains("default"), "the message says what is allowed: {message}");
+        }
+        // An option given twice is refused like any other.
+        let twice = Args::parse(&strings(&["lab", "--rekey-drain-max-secs", "60", "--rekey-drain-max-secs", "90"]), &RUN_FLAGS, &RUN_VALUES).unwrap();
+        assert_eq!(DrainOptions::from(&twice).unwrap_err().0, EXIT_USAGE);
+        // `expose run` and the one-command forms take the two options; `init` does not (the
+        // file layer of an expose is its wrap.toml).
+        assert!(Args::parse(&strings(&["lab", "--rekey-drain-max-secs", "60"]), &["observe"], &DRAIN_VALUES).is_ok());
+        assert!(Args::parse(&strings(&["lab", "--rekey-drain-max-secs", "60"]), &CONFIG_FLAGS, &CONFIG_VALUES).is_err());
+    }
+
+    #[test]
+    fn status_shows_the_drain_limit_its_sources_and_what_it_ended() {
+        let (stats, counters) = (FwdStats::default(), Counters::default());
+        counters.drain_forced.store(2, Ordering::SeqCst);
+        stats.streams_cut.store(5, Ordering::SeqCst);
+        let d = drain_settings(&drain_args(&["--rekey-drain-max-secs", "90"]), &RekeyConfig::default(), env_of(&[])).unwrap();
+        let j = drain_json(&d, &stats, &counters);
+        assert_eq!(
+            j,
+            serde_json::json!({
+                "max_secs": 90, "max_secs_source": "cli", "max_bytes": 268_435_456u64, "max_bytes_source": "default",
+                "warn_percent": 80, "forced_ends": 2, "streams_reset": 5,
+            })
+        );
+        let line = drain_line(&serde_json::json!({ "rekey_drain": j })).unwrap();
+        assert_eq!(line, "rekey drain limit 90 s (cli) or 268435456 bytes (default); sessions ended at the limit 2, streams reset 5");
+        assert_eq!(drain_line(&serde_json::json!({})), None, "the status file of an older agent has no such entry");
+        for text in [EXPOSE_USAGE, WRAP_USAGE] {
+            for word in ["--rekey-drain-max-secs", "--rekey-drain-max-bytes", "CT_REKEY_DRAIN_MAX_SECS", "CT_REKEY_DRAIN_MAX_BYTES", "wrap.toml", "exit code 64"] {
+                assert!(text.contains(word), "the help names {word}");
+            }
+        }
+        assert!(EXPOSE_USAGE.contains("expose status [<name>] [--json]"));
     }
 
     fn init_args(extra: &[&str]) -> Args {

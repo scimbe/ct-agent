@@ -22,6 +22,10 @@ struct Rig {
     wrap: Arc<FwdStats>,
     expose: Arc<FwdStats>,
     stop: watch::Sender<bool>,
+    /// Ends every open stream of the initiating engine at once (the rekey drain limit).
+    cut_wrap: watch::Sender<bool>,
+    /// The same for the accepting engine.
+    cut_expose: watch::Sender<bool>,
     _guards: (TaskGuard<()>, TaskGuard<()>, TaskGuard<()>),
 }
 
@@ -30,13 +34,20 @@ fn rig(targets: Vec<ServiceTarget>, limits: Limits) -> Rig {
     let (stop, stop_rx) = watch::channel(false);
     let (wrap, expose) = (Arc::new(FwdStats::default()), Arc::new(FwdStats::default()));
     let map = Map(targets.into_iter().map(|t| (t.name.clone(), t)).collect(), TargetPolicy::default());
-    let (mut a, g1) =
-        spawn_initiator(Arc::new(tokio::sync::Mutex::new(rx)), limits.clone(), wrap.clone(), stop_rx.clone());
-    let (mut b, g2) = spawn_acceptor(Arc::new(map), "member-under-test", limits, expose.clone(), stop_rx);
+    let (cut_wrap, cut_wrap_rx) = watch::channel(false);
+    let (cut_expose, cut_expose_rx) = watch::channel(false);
+    let (mut a, g1, _closed_to_new) = spawn_initiator_handing_over(
+        Arc::new(tokio::sync::Mutex::new(rx)),
+        limits.clone(),
+        wrap.clone(),
+        stop_rx.clone(),
+        cut_wrap_rx,
+    );
+    let (mut b, g2) = spawn_acceptor(Arc::new(map), "member-under-test", limits, expose.clone(), stop_rx, cut_expose_rx);
     let g3 = TaskGuard::spawn(async move {
         let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
     });
-    Rig { tx, wrap, expose, stop, _guards: (g1, g2, g3) }
+    Rig { tx, wrap, expose, stop, cut_wrap, cut_expose, _guards: (g1, g2, g3) }
 }
 
 /// A connected local pair: what the entrance accepted, and the client's end.
@@ -261,6 +272,108 @@ async fn a_stop_drains_the_open_stream_and_takes_no_new_one() {
     let mut got = Vec::new();
     c.read_to_end(&mut got).await.unwrap();
     assert_eq!(got, b"fedcba");
+}
+
+/// A service that keeps every connection open, counts what it reads, and reports how each
+/// connection ended: `Ok(bytes)` for a clean end, the error kind otherwise.
+async fn holding_service() -> (ServiceTarget, mpsc::UnboundedReceiver<Result<usize, io::ErrorKind>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (ended_tx, ended) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            let ended_tx = ended_tx.clone();
+            tokio::spawn(async move {
+                let mut all = Vec::new();
+                let _ = ended_tx.send(s.read_to_end(&mut all).await.map_err(|e| e.kind()));
+            });
+        }
+    });
+    (service_target("hold", Proto::Tcp, &format!("127.0.0.1:{port}"), TargetPolicy::default()).unwrap(), ended)
+}
+
+/// How a local connection ended for the application that holds it: `Ok(bytes read)` for a
+/// clean end, the error kind for an abnormal one.
+async fn end_of(mut c: TcpStream) -> Result<usize, io::ErrorKind> {
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), c.read_to_end(&mut rest)).await.expect("the connection ended").map_err(|e| e.kind())
+}
+
+/// The rekey drain limit, at the engine: a cut ends every stream that is still open, and none
+/// of them silently. The peer gets one reset per stream with the code of its own, the
+/// application on either end sees its connection reset (not closed as if the transfer were
+/// complete), both sides count the streams, and the engine ends by itself.
+#[tokio::test]
+async fn a_cut_ends_every_open_stream_with_a_reset_of_its_own_code_on_both_sides() {
+    let (hold, mut ended) = holding_service().await;
+    let rig = rig(vec![hold], Limits::default());
+    let mut a = open(&rig, "hold").await;
+    let mut b = open(&rig, "hold").await;
+    a.write_all(b"first half of a transfer").await.unwrap();
+    b.write_all(b"another one").await.unwrap();
+    eventually("two streams open", || rig.expose.streams_open.load(Ordering::SeqCst) == 2 && rig.expose.bytes_in.load(Ordering::SeqCst) == 35).await;
+    assert_eq!(rig.wrap.streams_cut.load(Ordering::SeqCst) + rig.expose.streams_cut.load(Ordering::SeqCst), 0, "nothing is cut before the cut");
+    assert!(ended.try_recv().is_err(), "both connections to the service are open");
+
+    rig.cut_wrap.send(true).unwrap();
+
+    // The member's application: an abnormal end, on both connections.
+    assert_eq!(end_of(a).await, Err(io::ErrorKind::ConnectionReset));
+    assert_eq!(end_of(b).await, Err(io::ErrorKind::ConnectionReset));
+    // The service: the same, for both. The reset frames were written out before the engine went.
+    for _ in 0..2 {
+        let end = tokio::time::timeout(Duration::from_secs(10), ended.recv()).await.expect("the service saw the end").unwrap();
+        assert_eq!(end, Err(io::ErrorKind::ConnectionReset));
+    }
+    eventually("no stream is left on either side", || {
+        rig.wrap.streams_open.load(Ordering::SeqCst) == 0 && rig.expose.streams_open.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    assert_eq!(rig.wrap.streams_cut.load(Ordering::SeqCst), 2, "the side that cut counts what it cut");
+    assert_eq!(rig.expose.streams_cut.load(Ordering::SeqCst), 2, "the peer counts the resets with the code rekey-drain");
+    // A cut is a stop: the engine ended by itself, after its last frames.
+    eventually("the cut engine is gone", || rig._guards.0.is_finished()).await;
+    assert_eq!(rig.wrap.streams_total.load(Ordering::SeqCst), 2);
+}
+
+/// The accepting side enforces its own limit the same way (a member that did not move on).
+#[tokio::test]
+async fn a_cut_on_the_accepting_side_resets_the_stream_for_the_member_too() {
+    let (hold, mut ended) = holding_service().await;
+    let rig = rig(vec![hold], Limits::default());
+    let mut a = open(&rig, "hold").await;
+    a.write_all(b"abc").await.unwrap();
+    eventually("stream open", || rig.expose.bytes_in.load(Ordering::SeqCst) == 3).await;
+    rig.cut_expose.send(true).unwrap();
+    assert_eq!(end_of(a).await, Err(io::ErrorKind::ConnectionReset));
+    let end = tokio::time::timeout(Duration::from_secs(10), ended.recv()).await.expect("the service saw the end").unwrap();
+    assert_eq!(end, Err(io::ErrorKind::ConnectionReset));
+    eventually("counted on both sides", || {
+        rig.expose.streams_cut.load(Ordering::SeqCst) == 1 && rig.wrap.streams_cut.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(rig.wrap.streams_open.load(Ordering::SeqCst), 0);
+}
+
+/// A drain that ends by itself is not a cut: the stream finishes, nothing is counted, and a
+/// cut signal whose sender is gone changes nothing.
+#[tokio::test]
+async fn a_stream_that_finishes_within_the_drain_is_not_cut() {
+    let Rig { tx, wrap, expose, stop, cut_wrap, cut_expose, _guards } = rig(vec![reverse_after_eof().await], Limits::default());
+    drop((cut_wrap, cut_expose));
+    let (socket, mut c) = pair().await;
+    tx.send(OpenRequest::Tcp { service: "rev".to_string(), socket, on_accept: Vec::new(), on_refuse: Vec::new() }).await.ok().unwrap();
+    c.write_all(b"abc").await.unwrap();
+    eventually("stream open", || expose.streams_open.load(Ordering::SeqCst) == 1).await;
+    stop.send(true).unwrap();
+    c.write_all(b"def").await.unwrap();
+    c.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    c.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"fedcba", "a clean end, with every byte");
+    eventually("the drained engine is gone", || _guards.0.is_finished()).await;
+    assert_eq!(wrap.streams_cut.load(Ordering::SeqCst) + expose.streams_cut.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
