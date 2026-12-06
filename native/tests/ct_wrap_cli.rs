@@ -192,12 +192,12 @@ fn the_rekey_drain_limit_of_expose_and_wrap_its_sources_and_exit_code_64() {
         let mut expose = Kill(agent(&provider, &["expose", "run", "lab"]).stderr(Stdio::piped()).spawn().unwrap());
         let log = stderr_until(&mut expose.0, "rekey drain limit");
         assert!(
-            log.contains("ct-agent expose: rekey drain limit: a session past its key bound finishes its streams for at most 600 s (default) or 268435456 bytes (default), whichever comes first; warning at 80 %"),
+            log.contains("ct-agent expose: rekey drain limit: a session past its key bound finishes its streams for at most 7200 s (default) or 2147483648 bytes (default), whichever comes first; warning at 80 %"),
             "{log}"
         );
-        assert_eq!(drain_status(&provider, "expose", "lab"), (600, "default".into(), 268_435_456, "default".into()));
+        assert_eq!(drain_status(&provider, "expose", "lab"), (7200, "default".into(), 2_147_483_648, "default".into()));
         let text = ok(&provider, &["expose", "status", "lab"]);
-        assert!(text.contains("rekey drain limit 600 s (default) or 268435456 bytes (default); sessions ended at the limit 0, streams reset 0"), "{text}");
+        assert!(text.contains("rekey drain limit 7200 s (default) or 2147483648 bytes (default); sessions ended at the limit 0, streams reset 0"), "{text}");
     }
     {
         let _expose = Kill(
@@ -239,7 +239,7 @@ fn the_rekey_drain_limit_of_expose_and_wrap_its_sources_and_exit_code_64() {
     let local = free_tcp();
     let map = format!("shout={local}");
     for (args, env, says) in [
-        (vec!["--rekey-drain-max-bytes", "0"], vec![], "--rekey-drain-max-bytes = \"0\": a rekey drain is never unbounded; allowed are 1048576 to 2147483648 bytes (default 268435456)"),
+        (vec!["--rekey-drain-max-bytes", "0"], vec![], "--rekey-drain-max-bytes = \"0\": a rekey drain is never unbounded; allowed are 1048576 to 2147483648 bytes (default 2147483648)"),
         (vec!["--rekey-drain-max-secs", "never"], vec![], "--rekey-drain-max-secs = \"never\": a rekey drain is never unbounded"),
         (vec![], vec![("CT_REKEY_DRAIN_MAX_SECS", "29")], "CT_REKEY_DRAIN_MAX_SECS = \"29\": below the minimum of 30 seconds"),
     ] {
@@ -260,8 +260,8 @@ fn the_rekey_drain_limit_of_expose_and_wrap_its_sources_and_exit_code_64() {
     {
         let mut wrap = Kill(agent(&member, &["wrap", "run", "lab", "--map", &map]).stderr(Stdio::piped()).spawn().unwrap());
         let log = stderr_until(&mut wrap.0, "rekey drain limit");
-        assert!(log.contains("ct-agent wrap: rekey drain limit: a session past its key bound finishes its streams for at most 600 s (default) or 268435456 bytes (default)"), "{log}");
-        assert_eq!(drain_status(&member, "wrap", "lab"), (600, "default".into(), 268_435_456, "default".into()));
+        assert!(log.contains("ct-agent wrap: rekey drain limit: a session past its key bound finishes its streams for at most 7200 s (default) or 2147483648 bytes (default)"), "{log}");
+        assert_eq!(drain_status(&member, "wrap", "lab"), (7200, "default".into(), 2_147_483_648, "default".into()));
     }
     std::fs::write(&member_file, "[rekey]\ndrain_max_secs = 90\ndrain_max_bytes = 8388608\n").unwrap();
     {

@@ -514,7 +514,7 @@ async fn a_stream_open_at_the_key_bound_is_not_cut_and_new_streams_get_fresh_key
     assert_eq!(w.link.lock().unwrap().draining, 0);
     assert_eq!(w.counters.refused.load(Ordering::SeqCst), 0);
     assert_eq!(rig.hits.load(Ordering::SeqCst), 2, "two connections reached the service: the long one and the small one");
-    // A drain that ends within its limit (the default: 10 min or 256 MiB) is not a forced
+    // A drain that ends within its limit (the default: 2 h or 2 GiB) is not a forced
     // end: nothing was reset, nothing is counted as such, on either side.
     assert_eq!(w.counters.drain_forced.load(Ordering::SeqCst) + rig.shared.counters.drain_forced.load(Ordering::SeqCst), 0);
     assert_eq!(w.stats.streams_cut.load(Ordering::SeqCst) + rig.shared.stats.streams_cut.load(Ordering::SeqCst), 0);

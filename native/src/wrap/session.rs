@@ -34,7 +34,7 @@
 //! under the keys they started with, and every new stream goes to a session with fresh keys
 //! that is built at that moment (see [`Client::run`]). A session that only finishes its
 //! streams is *draining*, and a drain is never unbounded: [`Tuning::drain_max`] is a time and
-//! a number of bytes since the drain began (10 minutes or 256 MiB unless configured), and
+//! a number of bytes since the drain began (2 hours or 2 GiB unless configured), and
 //! whichever is used up first ends it. At 80 % of either the log says so. At the limit the
 //! streams that are still open are ended in order, none of them silently: each gets a reset
 //! with the code `rekey-drain` on the wire and at its local end, the path is closed with
@@ -1586,18 +1586,18 @@ mod tests {
     }
 
     #[test]
-    fn a_drain_always_has_a_limit_and_the_default_is_ten_minutes_or_256_mib() {
+    fn a_drain_always_has_a_limit_and_the_default_is_two_hours_or_2_gib() {
         let d = Tuning::default().drain_max;
-        assert_eq!((d.max_age(), d.max_bytes()), (Duration::from_secs(600), 256 << 20));
+        assert_eq!((d.max_age(), d.max_bytes()), (Duration::from_secs(7200), 2 << 30));
         assert_eq!(d, DrainPolicy::DEFAULT);
     }
 
-    /// The steps of a draining session against the product default, on a clock the test
+    /// The steps of a draining session against a limit of ten minutes and 256 MiB, on a clock the test
     /// moves: nothing below 80 %, one warning, the cut at the limit and not a tick before,
     /// then the grace.
     #[tokio::test(start_paused = true)]
     async fn a_draining_session_warns_once_at_80_percent_and_is_cut_at_the_time_limit_not_before() {
-        let policy = DrainPolicy::DEFAULT;
+        let policy = DrainPolicy::new(600, 256 << 20).unwrap();
         let mut d = Draining::begin(5000);
         assert_eq!(d.step(&policy, 5000), DrainStep::Nothing);
         tokio::time::advance(Duration::from_secs(479)).await;
@@ -1625,7 +1625,7 @@ mod tests {
     /// ends the drain when the time bound is far away.
     #[tokio::test(start_paused = true)]
     async fn a_draining_session_is_cut_at_the_byte_limit_whichever_comes_first() {
-        let policy = DrainPolicy::DEFAULT;
+        let policy = DrainPolicy::new(600, 256 << 20).unwrap();
         let before: u64 = 900 << 20;
         let mut d = Draining::begin(before);
         tokio::time::advance(Duration::from_secs(5)).await;

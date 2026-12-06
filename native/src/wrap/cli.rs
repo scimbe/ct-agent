@@ -76,7 +76,7 @@ USAGE:
                  The rekey drain limit. Keys are renewed by building a new session; a stream
                  that is open at that moment stays on the old session and finishes there.
                  It may do so for at most N seconds or N bytes, whichever comes first
-                 (default 600 seconds and 268435456 bytes = 256 MiB; allowed 30 to 7200
+                 (default 7200 seconds and 2147483648 bytes = 2 GiB; allowed 30 to 7200
                  seconds and 1048576 to 2147483648 bytes; never unlimited). At 80 %
                  the log warns; at the limit the streams that are left are reset (code
                  rekey-drain) and counted, and new connections use the fresh keys.
@@ -175,7 +175,7 @@ USAGE:
                  --rekey-drain-max-secs N, --rekey-drain-max-bytes N: the rekey drain
                  limit. Keys are renewed by building a new session; a connection that is
                  open at that moment stays on the old session for at most N seconds or N
-                 bytes, whichever comes first (default 600 seconds and 268435456 bytes;
+                 bytes, whichever comes first (default 7200 seconds and 2147483648 bytes;
                  allowed 30 to 7200 seconds and 1048576 to 2147483648 bytes; never
                  unlimited). At 80 % the log warns; at the limit the connections that
                  are left are reset and counted, and new ones use the fresh keys.
@@ -2078,7 +2078,7 @@ mod tests {
         };
         let src = |a: &str, b: &str| (a.to_string(), b.to_string());
         let d = drain_settings(&DrainOptions::default(), &none, env_of(&[])).unwrap();
-        assert_eq!(shown(&d), (600, "default".into(), 268_435_456, "default".into()));
+        assert_eq!(shown(&d), (7200, "default".into(), 2_147_483_648, "default".into()));
         assert_eq!(d, DrainSettings::DEFAULT);
         let d = drain_settings(&DrainOptions::default(), &file, env_of(&[])).unwrap();
         assert_eq!(shown(&d), (120, "file".into(), 4 << 20, "file".into()));
@@ -2144,12 +2144,12 @@ mod tests {
         assert_eq!(
             j,
             serde_json::json!({
-                "max_secs": 90, "max_secs_source": "cli", "max_bytes": 268_435_456u64, "max_bytes_source": "default",
+                "max_secs": 90, "max_secs_source": "cli", "max_bytes": 2_147_483_648u64, "max_bytes_source": "default",
                 "warn_percent": 80, "forced_ends": 2, "streams_reset": 5,
             })
         );
         let line = drain_line(&serde_json::json!({ "rekey_drain": j })).unwrap();
-        assert_eq!(line, "rekey drain limit 90 s (cli) or 268435456 bytes (default); sessions ended at the limit 2, streams reset 5");
+        assert_eq!(line, "rekey drain limit 90 s (cli) or 2147483648 bytes (default); sessions ended at the limit 2, streams reset 5");
         assert_eq!(drain_line(&serde_json::json!({})), None, "the status file of an older agent has no such entry");
         for text in [EXPOSE_USAGE, WRAP_USAGE] {
             for word in ["--rekey-drain-max-secs", "--rekey-drain-max-bytes", "CT_REKEY_DRAIN_MAX_SECS", "CT_REKEY_DRAIN_MAX_BYTES", "wrap.toml", "exit code 64"] {
