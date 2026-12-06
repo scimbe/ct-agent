@@ -2,14 +2,25 @@
 //! channel sessions and for the tunnels of `ct-client`, switched on per process by
 //! configuration (`ct_common::ctwrap::mesh` has the protocol).
 //!
-//! **Without configuration nothing changes.** With `CT_MESH_E2E` and `CT_TUNNEL_E2E` unset (or
-//! `classic`) every call site takes the branch it always took and calls the classic function
-//! directly; no first frame is inspected and no byte differs.
+//! **Without configuration nothing changes.** With none of the variables below set (or both
+//! modes `classic`) every call site takes the branch it always took and calls the classic
+//! function directly; no first frame is inspected and no byte differs.
+//!
+//! **`pq-required` is the default of a plane the profile is configured for.** Pinning the
+//! channel peers (`CT_MESH_PQ_PEERS`) without saying a mode means `pq-required` for channel
+//! sessions; pinning the tunnel clients (`CT_TUNNEL_PQ_CLIENTS`) means it for tunnels.
+//! `classic` on such a plane has to be asked for by name. `pq-accept` and `pq-prefer` are the
+//! two steps of a rollout and still answer classic handshakes, so they are accepted only
+//! with the day the transition ends; the agent warns at start while one is in force, shows
+//! it in `ct-agent mesh-pq status`, and from that day on runs `pq-required` whatever the
+//! configuration still says (`ct_common::ctwrap::mesh::ModePolicy`).
 //!
 //! | variable | meaning |
 //! |---|---|
-//! | `CT_MESH_E2E` | channel sessions: `classic` (default), `pq-accept`, `pq-prefer`, `pq-required` |
-//! | `CT_TUNNEL_E2E` | tunnels this agent serves as Origin: the same four values; an Origin only responds, so `pq-accept` and `pq-prefer` both mean "answer either suite" |
+//! | `CT_MESH_E2E` | channel sessions: `classic`, `pq-accept`, `pq-prefer`, `pq-required`. Unset: `pq-required` if `CT_MESH_PQ_PEERS` is set, `classic` otherwise |
+//! | `CT_MESH_E2E_UNTIL` | the day (`YYYY-MM-DD`, UTC, at most 90 days ahead) a `pq-accept`/`pq-prefer` on channel sessions ends; required with those two, an error with the others |
+//! | `CT_TUNNEL_E2E` | tunnels this agent serves as Origin: the same four values; an Origin only responds, so `pq-accept` and `pq-prefer` both mean "answer either suite". Unset: `pq-required` if `CT_TUNNEL_PQ_CLIENTS` is set, `classic` otherwise |
+//! | `CT_TUNNEL_E2E_UNTIL` | the same deadline for tunnels |
 //! | `CT_MESH_PQ_KEY` | file with this node's ML-KEM key (`ct-mesh-pq-key:v1:...`), from `ct-agent mesh-pq keygen`; required as soon as one of the two modes is not `classic` |
 //! | `CT_MESH_PQ_PEERS` | file with one `ct-mesh-pq-peer:v1:...` line per channel peer; required when `CT_MESH_E2E` is not `classic` |
 //! | `CT_TUNNEL_PQ_CLIENTS` | optional file of client descriptors: the Origin then answers only these clients under `ct-e2e/1`; without it every client that holds the capability, as in the classic tunnel |
@@ -36,7 +47,8 @@ use std::time::Duration;
 
 use ct_common::ctwrap::e2e::{GateKey, RekeyPolicy, WindowKemGate, DEFAULT_HANDSHAKE_READ_TIMEOUT};
 use ct_common::ctwrap::mesh::{
-    self, FirstFrame, MeshE2eMode, MeshPq, MeshPqPeer, MeshPqPeers, MeshSuite, TunnelAdmission, TunnelClients,
+    self, FirstFrame, MeshE2eMode, MeshPq, MeshPqPeer, MeshPqPeers, MeshSuite, ModePolicy, TunnelAdmission,
+    TunnelClients,
 };
 use ct_common::ctwrap::mlkem::MlKemKeypair;
 use ct_common::delivery::SessionCaps;
@@ -52,10 +64,12 @@ pub const MESH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What this process was configured with. Built once, from the environment.
 pub struct MeshPqSettings {
-    /// Channel sessions.
-    pub mesh_mode: MeshE2eMode,
-    /// Tunnels served as Origin.
-    pub tunnel_mode: MeshE2eMode,
+    /// Channel sessions: the configured mode and, for a transition, its end.
+    pub mesh: ModePolicy,
+    /// Tunnels served as Origin: likewise.
+    pub tunnel: ModePolicy,
+    /// Unix time, for the end of a transition. The system clock outside tests.
+    clock: fn() -> u64,
     key: MlKemKeypair,
     peers: MeshPqPeers,
     tunnel_clients: Option<MeshPqPeers>,
@@ -68,8 +82,8 @@ impl std::fmt::Debug for MeshPqSettings {
         write!(
             f,
             "MeshPqSettings {{ mesh: {}, tunnel: {}, peers: {}, .. }}",
-            self.mesh_mode,
-            self.tunnel_mode,
+            self.mesh.configured(),
+            self.tunnel.configured(),
             self.peers.len()
         )
     }
@@ -107,14 +121,28 @@ impl MeshPqSettings {
     /// Build the settings from `get` (the environment). `Ok(None)`: both planes are classic.
     /// Every malformed or missing value is an error; nothing is guessed.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
-        let mode = |name: &str| -> Result<MeshE2eMode, String> {
-            match get(name) {
-                None => Ok(MeshE2eMode::Classic),
-                Some(v) => MeshE2eMode::parse(&v).map_err(|e| format!("{name}: {e}")),
-            }
+        Self::from_lookup_at(get, system_now)
+    }
+
+    /// [`MeshPqSettings::from_lookup`] with the clock that decides when a transition ends.
+    pub fn from_lookup_at(get: impl Fn(&str) -> Option<String>, clock: fn() -> u64) -> Result<Option<Self>, String> {
+        let now = clock();
+        // A plane the profile is configured for (its peers or clients are pinned) runs
+        // pq-required unless a mode says otherwise; a transition needs its end.
+        let policy = |mode_var: &str, until_var: &str, pinned_var: &str| -> Result<ModePolicy, String> {
+            ModePolicy::resolve(
+                mode_var,
+                get(mode_var).as_deref(),
+                until_var,
+                get(until_var).as_deref(),
+                get(pinned_var).is_some(),
+                now,
+            )
+            .map_err(|e| e.to_string())
         };
-        let mesh_mode = mode("CT_MESH_E2E")?;
-        let tunnel_mode = mode("CT_TUNNEL_E2E")?;
+        let mesh = policy("CT_MESH_E2E", "CT_MESH_E2E_UNTIL", "CT_MESH_PQ_PEERS")?;
+        let tunnel = policy("CT_TUNNEL_E2E", "CT_TUNNEL_E2E_UNTIL", "CT_TUNNEL_PQ_CLIENTS")?;
+        let (mesh_mode, tunnel_mode) = (mesh.configured(), tunnel.configured());
         if mesh_mode == MeshE2eMode::Classic && tunnel_mode == MeshE2eMode::Classic {
             return Ok(None);
         }
@@ -152,8 +180,9 @@ impl MeshPqSettings {
                 .ok_or("CT_TUNNEL_PQ_HANDSHAKES_PER_10S must not be 0")?;
         let per_window = u32::try_from(per_window).map_err(|_| "CT_TUNNEL_PQ_HANDSHAKES_PER_10S is too large")?;
         Ok(Some(Self {
-            mesh_mode,
-            tunnel_mode,
+            mesh,
+            tunnel,
+            clock,
             key,
             peers,
             tunnel_clients,
@@ -167,24 +196,63 @@ impl MeshPqSettings {
     /// What a channel session with the member `peer_noise` runs under. `Ok(None)`: classic,
     /// the classic call. See the module doc for a peer that is not pinned.
     pub fn channel_pq(&self, peer_noise: &[u8; 32]) -> io::Result<Option<MeshPq<'_>>> {
-        if self.mesh_mode == MeshE2eMode::Classic {
+        // The mode in force now: a transition past its end is pq-required.
+        let mode = self.mesh_mode();
+        if mode == MeshE2eMode::Classic {
             return Ok(None);
         }
         match self.peers.get(peer_noise) {
-            Some(peer_mlkem) => {
-                Ok(Some(MeshPq { mode: self.mesh_mode, own_mlkem: &self.key, peer_mlkem, binding: [0u8; 32] }))
-            }
-            None if self.mesh_mode == MeshE2eMode::PqAccept => Ok(None),
+            Some(peer_mlkem) => Ok(Some(MeshPq { mode, own_mlkem: &self.key, peer_mlkem, binding: [0u8; 32] })),
+            None if mode == MeshE2eMode::PqAccept => Ok(None),
             None => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "CT_MESH_E2E={} but CT_MESH_PQ_PEERS has no descriptor for the channel peer with Noise key \
                      {}..; no session, and no classic one instead",
-                    self.mesh_mode,
+                    self.mesh.describe((self.clock)()),
                     ct_common::hex::encode(&peer_noise[..8])
                 ),
             )),
         }
+    }
+
+    /// The mode of channel sessions in force now.
+    pub fn mesh_mode(&self) -> MeshE2eMode {
+        self.mesh.effective((self.clock)())
+    }
+
+    /// The mode of tunnels in force now.
+    pub fn tunnel_mode(&self) -> MeshE2eMode {
+        self.tunnel.effective((self.clock)())
+    }
+
+    /// What `ct-agent mesh-pq status --json` prints: per plane the configured mode, the mode
+    /// in force, where it comes from and, for a transition, its end and what is left of it.
+    pub fn status(&self) -> serde_json::Value {
+        let now = (self.clock)();
+        let plane = |policy: &ModePolicy, pinned: Option<usize>| {
+            serde_json::json!({
+                "configured": policy.configured().as_str(),
+                "effective": policy.effective(now).as_str(),
+                "default": policy.is_default(),
+                "transition": policy.until().is_some(),
+                "until": policy.until(),
+                "remaining_secs": policy.remaining(now),
+                "answers_classic": policy.effective(now).accepts_classic(),
+                "pinned": pinned,
+                "text": policy.describe(now),
+            })
+        };
+        serde_json::json!({
+            "channel_sessions": plane(&self.mesh, Some(self.peers.len())),
+            "tunnels": plane(&self.tunnel, self.tunnel_clients.as_ref().map(MeshPqPeers::len)),
+        })
+    }
+
+    /// The warnings of this configuration: one line per plane that runs a transition.
+    pub fn warnings(&self) -> Vec<String> {
+        let now = (self.clock)();
+        [self.mesh.warning("channel sessions", now), self.tunnel.warning("tunnels", now)].into_iter().flatten().collect()
     }
 
     /// The rekey limits of a `ct-e2e/1` channel session.
@@ -196,6 +264,10 @@ impl MeshPqSettings {
     pub fn descriptor(&self, noise_public: [u8; 32]) -> MeshPqPeer {
         MeshPqPeer { noise: noise_public, mlkem: self.key.public().clone() }
     }
+}
+
+fn system_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 static SETTINGS: OnceLock<Result<Option<MeshPqSettings>, String>> = OnceLock::new();
@@ -244,16 +316,41 @@ pub fn rekey_for(pq: Option<&MeshPq<'_>>) -> Option<RekeyLimits> {
 /// The startup line that says what this process runs, or `None` when both planes are classic.
 pub fn startup_line() -> io::Result<Option<String>> {
     Ok(current()?.map(|s| {
-        format!(
+        let now = (s.clock)();
+        let mut line = format!(
             "ct-agent mesh-pq: channel sessions {} ({} pinned peers), tunnels {}{}",
-            s.mesh_mode,
+            s.mesh.describe(now),
             s.peers.len(),
-            s.tunnel_mode,
+            s.tunnel.describe(now),
             match &s.tunnel_clients {
                 Some(c) => format!(" ({} pinned clients)", c.len()),
                 None => String::new(),
             }
-        )
+        );
+        for warning in s.warnings() {
+            line.push_str(&format!("\nct-agent mesh-pq: {warning}"));
+        }
+        line
+    }))
+}
+
+/// `ct-agent mesh-pq status`: what the configuration of this environment means right now.
+/// `Ok(None)`: both planes are classic.
+pub fn status(json: bool) -> io::Result<Option<String>> {
+    Ok(current()?.map(|s| {
+        let status = s.status();
+        if json {
+            return status.to_string();
+        }
+        let mut text = format!(
+            "channel sessions  {}\ntunnels           {}",
+            status["channel_sessions"]["text"].as_str().unwrap_or_default(),
+            status["tunnels"]["text"].as_str().unwrap_or_default()
+        );
+        for warning in s.warnings() {
+            text.push_str(&format!("\n{warning}"));
+        }
+        text
     }))
 }
 
@@ -584,16 +681,20 @@ where
     R: AsyncRead + Unpin,
     C: FnOnce(&[u8]) -> bool,
 {
-    let Some(settings) = settings.filter(|s| s.tunnel_mode != MeshE2eMode::Classic) else {
+    let Some(settings) = settings.filter(|s| s.tunnel.configured() != MeshE2eMode::Classic) else {
         return Ok(TunnelOpening::Classic(read_frame(recv).await?));
     };
+    // The mode in force for this handshake: a transition past its end is pq-required.
+    let tunnel_mode = settings.tunnel_mode();
     match mesh::read_first_frame(recv).await? {
-        FirstFrame::Classic(message1) if settings.tunnel_mode.accepts_classic() => {
-            Ok(TunnelOpening::Classic(message1))
-        }
+        FirstFrame::Classic(message1) if tunnel_mode.accepts_classic() => Ok(TunnelOpening::Classic(message1)),
         FirstFrame::Classic(_) => {
             let refused = mesh::tunnel_refuse_classic(send).await;
-            Err(format!("CT_TUNNEL_E2E={}: classic tunnel handshake refused ({refused})", settings.tunnel_mode).into())
+            Err(format!(
+                "CT_TUNNEL_E2E={}: classic tunnel handshake refused ({refused})",
+                settings.tunnel.describe((settings.clock)())
+            )
+            .into())
         }
         FirstFrame::PqPreamble => {
             let clients = match &settings.tunnel_clients {
@@ -609,7 +710,7 @@ where
                 mesh::tunnel_respond(send, recv, origin_keys, &settings.key, clients, admission, check_classic_payload)
                     .await
                     .map_err(|e| format!("ct-e2e/1 tunnel handshake failed: {e}"))?;
-            log_suite("tunnel", MeshSuite::CtE2e1, settings.tunnel_mode);
+            log_suite("tunnel", MeshSuite::CtE2e1, tunnel_mode);
             Ok(TunnelOpening::Pq(session.transport))
         }
     }

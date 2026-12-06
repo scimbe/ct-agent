@@ -82,6 +82,11 @@ USAGE:
     ct-agent relay-node         Run a Circuit-Relay v2 / DCUtR relay node
     ct-agent mesh-pq keygen               Create this node's ML-KEM key file (CT_MESH_PQ_KEY) for the
                                            hybrid suite ct-e2e/1 (CT_MESH_E2E / CT_TUNNEL_E2E)
+    ct-agent mesh-pq status [--json]      Show the end-to-end mode of channel sessions and tunnels as
+                                          this environment configures it: pq-required by default
+                                          once peers or clients are pinned; pq-accept / pq-prefer
+                                          are transitions with an end (CT_MESH_E2E_UNTIL,
+                                          CT_TUNNEL_E2E_UNTIL).
     ct-agent mesh-pq descriptor [<noise-public-hex> | <capability file>]
                                           Print this node's ct-mesh-pq-peer:v1 line for a peer's
                                            CT_MESH_PQ_PEERS or a client's CT_CLIENT_PQ_ORIGIN: for the
@@ -416,6 +421,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     // `mesh-pq` subcommand (profile mesh-pq, mesh_pq.rs): key file and descriptor for the hybrid
     // suite ct-e2e/1. Pure local compute; the key file is the only secret and is never printed.
+    if std::env::args().nth(1).as_deref() == Some("mesh-pq") && std::env::args().nth(2).as_deref() == Some("status") {
+        // What CT_MESH_E2E / CT_TUNNEL_E2E (and their deadlines) of this environment mean now.
+        let json = match std::env::args().nth(3).as_deref() {
+            None => false,
+            Some("--json") if std::env::args().nth(4).is_none() => true,
+            Some(other) => return Err(format!("unrecognized `ct-agent mesh-pq status` option {other:?} -- expected `--json`").into()),
+        };
+        match ct_agent::mesh_pq::status(json)? {
+            Some(text) => println!("{text}"),
+            None if json => println!("{}", serde_json::json!({ "channel_sessions": { "configured": "classic", "effective": "classic", "answers_classic": true }, "tunnels": { "configured": "classic", "effective": "classic", "answers_classic": true } })),
+            None => println!("channel sessions  classic\ntunnels           classic"),
+        }
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("mesh-pq") {
         let key_path = std::env::var("CT_MESH_PQ_KEY").map_err(|_| "mesh-pq requires CT_MESH_PQ_KEY (the key file)")?;
         match std::env::args().nth(2).as_deref() {
@@ -455,8 +474,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             other => {
                 return Err(format!(
-                    "unrecognized `ct-agent mesh-pq` invocation ({other:?}) -- expected `keygen` or \
-                     `descriptor [<noise-public-hex> | <capability file>]`"
+                    "unrecognized `ct-agent mesh-pq` invocation ({other:?}) -- expected `keygen`, \
+                     `status [--json]` or `descriptor [<noise-public-hex> | <capability file>]`"
                 )
                 .into())
             }
