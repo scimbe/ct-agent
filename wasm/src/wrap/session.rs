@@ -20,6 +20,8 @@
 //! There is no classical path and no negotiation: a peer that does not speak `ct-e2e/1`
 //! cannot produce message 2, and a refusal frame is reported as such.
 
+#![forbid(unsafe_code)]
+
 use ct_common::channel::{ChannelId, Direction, UnixSeconds};
 use ct_common::ctwrap::channel_id::{ManifestError, WrapChannelDescriptor};
 use ct_common::ctwrap::e2e::{parse_refusal, E2eError, Established, Initiator, PqRefusal, RekeyPolicy, PREAMBLE};
@@ -198,12 +200,22 @@ impl std::error::Error for SessionError {}
 /// key it borrows.
 ///
 /// `Initiator<'a>` borrows the member's static ML-KEM key until `finish`. A session object
-/// that JavaScript holds cannot carry a lifetime, so the key copy lives on the heap behind a
-/// raw pointer owned by this struct, and the borrow is tied to that allocation.
-struct PendingHandshake {
-    initiator: Option<Initiator<'static>>,
-    key: *mut MlKemKeypair,
-}
+/// that JavaScript holds cannot carry a lifetime, so the key copy and the initiator that
+/// borrows it live together in one [`self_cell`]: the cell owns the key in a heap allocation
+/// that never moves, ties the borrow to that allocation, and drops the initiator before the
+/// key. No `unsafe` in this crate.
+struct PendingHandshake(PendingCell);
+
+/// `None` once `finish` has taken the initiator out.
+type PendingInitiator<'a> = Option<Initiator<'a>>;
+
+self_cell::self_cell!(
+    struct PendingCell {
+        owner: MlKemKeypair,
+        #[covariant]
+        dependent: PendingInitiator,
+    }
+);
 
 impl PendingHandshake {
     fn start<R: RngCore + CryptoRng>(
@@ -213,38 +225,26 @@ impl PendingHandshake {
         payload: &[u8],
         rng: &mut R,
     ) -> Result<(Self, Vec<u8>), E2eError> {
-        let key = Box::into_raw(Box::new(identity.mlkem_copy()));
-        // SAFETY: `key` points to a live heap allocation that this struct owns exclusively. It
-        // is freed in `Drop`, and `Drop` (like `finish`) drops the `Initiator` holding this
-        // reference first. The allocation never moves and nothing else accesses it.
-        let key_ref: &'static MlKemKeypair = unsafe { &*key };
-        let mut pending = Self { initiator: None, key };
-        let (initiator, message1) = Initiator::start(
-            channel,
-            identity.noise_private(),
-            key_ref,
-            &descriptor.noise,
-            &descriptor.mlkem,
-            payload,
-            rng,
-        )?;
-        pending.initiator = Some(initiator);
-        Ok((pending, message1))
+        let mut message1 = Vec::new();
+        let cell = PendingCell::try_new(identity.mlkem_copy(), |key| {
+            let (initiator, first) = Initiator::start(
+                channel,
+                identity.noise_private(),
+                key,
+                &descriptor.noise,
+                &descriptor.mlkem,
+                payload,
+                rng,
+            )?;
+            message1 = first;
+            Ok::<_, E2eError>(Some(initiator))
+        })?;
+        Ok((Self(cell), message1))
     }
 
     fn finish(mut self, message2: &[u8]) -> Result<(Established, Vec<u8>), E2eError> {
-        let initiator = self.initiator.take().expect("finish is called once");
         // `initiator` is consumed here; `self` (and with it the key) is dropped afterwards.
-        initiator.finish(message2)
-    }
-}
-
-impl Drop for PendingHandshake {
-    fn drop(&mut self) {
-        self.initiator = None;
-        // SAFETY: allocated by `Box::into_raw` in `start`, freed exactly once, after the only
-        // reference into it is gone.
-        unsafe { drop(Box::from_raw(self.key)) };
+        self.0.with_dependent_mut(|_key, initiator| initiator.take().expect("finish is called once").finish(message2))
     }
 }
 

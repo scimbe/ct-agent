@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 # cookie handling for the service worker. Off by default: without it this crate compiles the
 # dependency set and exports the interface it had before -- the classical channel member's
 # bundle does not change. wasm/web/build.sh switches it on for the ct-wrap bundle.
-ct-wrap = ["ct-common/ct-wrap", "dep:x25519-dalek", "dep:sha2", "dep:zeroize", "dep:rand_chacha"]
+ct-wrap = ["ct-common/ct-wrap", "dep:x25519-dalek", "dep:sha2", "dep:zeroize", "dep:rand_chacha", "dep:self_cell"]
 
 [dependencies]
 ct-common.workspace = true
@@ -35,6 +35,9 @@ x25519-dalek = { version = "2", features = ["static_secrets"], optional = true }
 sha2 = { version = "0.10", optional = true }
 zeroize = { version = "1", optional = true }
 rand_chacha = { version = "0.3", optional = true }
+# src/wrap/session.rs: the pending initiator borrows the ML-KEM key copy it lives next to,
+# without `unsafe` in this crate (a self-referential cell; no proc macro, no dependencies).
+self_cell = { version = "1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
