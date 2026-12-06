@@ -324,3 +324,73 @@ fn help_is_help_on_every_subcommand_and_a_bare_service_needs_a_place_to_be_found
     assert!(text.contains("--control-plane") && text.contains("--advertise"), "{text}");
     assert!(!tmp.path().join("wrap").exists());
 }
+
+/// A control plane that fails its first answers with a server error and accepts everything
+/// after that. Returns its URL and the request lines it saw.
+fn failing_then_accepting_control_plane(failures: usize) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { return };
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            let n = {
+                let mut log = log.lock().unwrap();
+                log.push(first.trim().to_string());
+                log.len()
+            };
+            let answer = if n <= failures {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 18\r\nConnection: close\r\n\r\ndatabase is locked".to_string()
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+            };
+            let _ = s.write_all(answer.as_bytes());
+        }
+    });
+    (url, seen)
+}
+
+/// Found on the host test: the control plane answered the upload of the first invitation
+/// with "500 database is locked" for a moment, and `expose` printed a code that did not work
+/// yet. A server error is tried again before the code is printed; a control plane that stays
+/// down still gets the plain warning.
+#[test]
+fn an_invitation_is_uploaded_again_after_a_server_error_before_its_code_is_printed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cp_url, seen) = failing_then_accepting_control_plane(3);
+    let service = shouting_service();
+    let listen = format!("127.0.0.1:{}", free_tcp());
+    ok(tmp.path(), &["expose", "init", "late", "--listen", &listen, "--advertise", &listen, "--control-plane", &cp_url, "--service", &format!("late=127.0.0.1:{service}")]);
+    let out = run(tmp.path(), &["expose", "invite", "late"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "{stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("ctw1-"));
+    assert!(!stderr.contains("is not at"), "the upload went through after the server errors, no warning:\n{stderr}");
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.len() > 3, "the upload was tried again: {seen:?}");
+    assert!(seen.last().unwrap().contains("/invitations"), "and ended with the invitation: {seen:?}");
+
+    // A control plane that is not there: the code is still printed, with the warning.
+    let dead = format!("http://127.0.0.1:{}", free_tcp());
+    let tmp2 = tempfile::tempdir().unwrap();
+    ok(tmp2.path(), &["expose", "init", "dead", "--listen", &listen, "--advertise", &listen, "--control-plane", &dead, "--service", &format!("dead=127.0.0.1:{service}")]);
+    let out = run(tmp2.path(), &["expose", "invite", "dead"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is not at"), "{}", String::from_utf8_lossy(&out.stderr));
+}

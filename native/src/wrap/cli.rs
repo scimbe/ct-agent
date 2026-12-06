@@ -114,6 +114,10 @@ USAGE:
                  channel id in the code before anything is fetched.
     run          Offer every service of the channel on 127.0.0.1 at the port the provider
                  suggests; --map changes a port (0 switches a service off).
+                 The session goes to the address the channel's manifest names; where
+                 that cannot be dialled (or the provider has none) it runs through the
+                 edge relay of the manifest. Either way it is end-to-end encrypted, and
+                 `wrap status` shows which path is in use.
                  --socks adds a SOCKS5 port that takes `<service>.<name>.wrap.internal`
                  (a PAC file is written next to the state). --hostname adds these names to
                  the hosts file for the time `run` is up.
@@ -669,6 +673,11 @@ async fn expose_quick(args: &[String]) -> Outcome {
     serve_expose(&name, parsed.flag("observe"), Some(parsed.one("label")?.unwrap_or(""))).await
 }
 
+/// How often, and how far apart, the upload of a new invitation is tried again when the
+/// control plane does not answer or answers with a server error.
+const UPLOAD_RETRIES: u32 = 8;
+const UPLOAD_RETRY_PAUSE: Duration = Duration::from_millis(500);
+
 /// Create an invitation, record it in the journal, store it for the byte store, and (when a
 /// control plane serves the channel) upload it there before the code is handed to anyone.
 async fn new_invitation(state: &ExposeState, label: &str, valid: u64, grant_valid: u64) -> Result<String, (i32, String)> {
@@ -705,11 +714,26 @@ async fn new_invitation(state: &ExposeState, label: &str, valid: u64, grant_vali
         // The control plane must have the channel and the invitation before the code is of
         // any use. Both requests are idempotent; a running `expose` sends the same ones.
         let owner = plane::OwnerClient::new(cp, &state.channel()).map_err(usage)?;
-        let upload = async {
-            owner.register(&state.manifest_bytes().map_err(|e| PlaneError::Unreachable(e.to_string()))?).await?;
-            owner.put_invitation(&invitation.signed.encode(), Some(label)).await
+        let manifest = state.manifest_bytes().map_err(state_err)?;
+        let signed = invitation.signed.encode();
+        // A control plane that is restarting or momentarily busy answers within seconds: the
+        // code is printed after the upload, so the upload gets those seconds. A refusal is
+        // final at once.
+        let mut attempt = 0;
+        let uploaded = loop {
+            let upload = async {
+                owner.register(&manifest).await?;
+                owner.put_invitation(&signed, Some(label)).await
+            };
+            match upload.await {
+                Err(PlaneError::Unreachable(_)) if attempt < UPLOAD_RETRIES => {
+                    attempt += 1;
+                    tokio::time::sleep(UPLOAD_RETRY_PAUSE).await;
+                }
+                other => break other,
+            }
         };
-        if let Err(e) = upload.await {
+        if let Err(e) = uploaded {
             eprintln!(
                 "ct-agent expose: the invitation is not at {cp} yet ({e}); a running `expose` uploads it, the code works from then on"
             );

@@ -481,9 +481,18 @@ async fn finish(response: Result<reqwest::Response, reqwest::Error>) -> Result<(
     }
     match status {
         200 | 202 => Ok((status, body)),
-        500..=599 => Err(PlaneError::Unreachable(format!("status {status}"))),
-        _ => Err(PlaneError::Refused(status, String::from_utf8_lossy(&body).chars().take(120).collect())),
+        // What the server says about its own failure is the one thing an operator can act on.
+        500..=599 => Err(PlaneError::Unreachable(match server_text(&body) {
+            text if text.is_empty() => format!("status {status}"),
+            text => format!("status {status}: {text}"),
+        })),
+        _ => Err(PlaneError::Refused(status, server_text(&body))),
     }
+}
+
+/// The first 120 printable characters of an error answer.
+fn server_text(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).chars().filter(|c| !c.is_control()).take(120).collect()
 }
 
 fn answer(body: &[u8]) -> Result<Value, PlaneError> {

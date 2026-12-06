@@ -8,12 +8,13 @@
 //   CT_WRAP_BUNDLE=... CT_WRAP_PROVIDER=... node --test browser.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { cpSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
-import { pattern, startStack } from './lib.mjs';
+import { pattern, startStack, websocketPayloads } from './lib.mjs';
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const GRANT_SECS = 24;
@@ -329,3 +330,143 @@ for (const [file, change, code] of cases) {
     assert.equal(page.url().replace(/#.*/, ''), stack.origin + '/', 'the application was not loaded');
   });
 }
+
+// The provider pins the key the bundle's manifest is signed with (Trust::Signed, what a
+// released ct-agent does with the release key). A bundle whose signature does not verify is
+// delivered to nobody: the provider says why, exits, and has not bound its port.
+test('a wrong manifest signature starts nothing: the provider refuses the bundle and listens nowhere', async (t) => {
+  const work = mkdtempSync(path.join(tmpdir(), 'ct-wrap-signed-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const sign = (dir, key) => execFileSync(process.env.CT_WRAP_PROVIDER, ['--sign-bundle', dir, '--key-out', key]);
+  const copy = (name, from) => {
+    const dir = path.join(work, name);
+    cpSync(from, dir, { recursive: true });
+    return dir;
+  };
+  const signed = copy('signed', process.env.CT_WRAP_BUNDLE);
+  const key = path.join(work, 'release.pub');
+  sign(signed, key);
+
+  await t.test('control: with the signature of the pinned key the shell is delivered and a browser enrols', async () => {
+    const stack = await startStack({ bundle: signed, signedBy: key });
+    const browser = await chromium.launch();
+    try {
+      const page = await (await browser.newContext()).newPage();
+      await page.goto(stack.origin + '/#' + (await stack.invite()));
+      await page.waitForURL(stack.origin + '/login');
+      assert.equal((await stack.sessions()).length, 1);
+    } finally {
+      await browser.close();
+      stack.stop();
+    }
+  });
+
+  const cases = [
+    ['one bit of the signature is inverted', (dir) => {
+      const sig = readFileSync(path.join(dir, 'manifest.sig'));
+      sig[sig.length >> 1] ^= 1;
+      writeFileSync(path.join(dir, 'manifest.sig'), sig);
+    }, /manifest signature rejected: does not verify with the pinned key/],
+    ['the signature is another key\'s', (dir) => sign(dir, path.join(work, 'other.pub')),
+      /manifest signature rejected: does not verify with the pinned key/],
+    ['a file and its hash in the manifest were changed after signing', (dir) => {
+      const bytes = Buffer.concat([readFileSync(path.join(dir, 'shell.js')), Buffer.from('\n// changed\n')]);
+      writeFileSync(path.join(dir, 'shell.js'), bytes);
+      const manifest = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+      manifest.files['shell.js'].sha256 = sha256(bytes);
+      writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
+    }, /manifest signature rejected: does not verify with the pinned key/],
+    ['the signature is not a signature', (dir) => writeFileSync(path.join(dir, 'manifest.sig'), 'signed, honestly'),
+      /manifest signature rejected: not a hybrid signature/],
+    ['the signature file is missing', (dir) => unlinkSync(path.join(dir, 'manifest.sig')), /manifest\.sig/],
+  ];
+  for (const [what, change, why] of cases) {
+    await t.test('wrong signature: ' + what, async () => {
+      const dir = copy('case-' + cases.findIndex((c) => c[0] === what), signed);
+      change(dir);
+      let failure;
+      try {
+        (await startStack({ bundle: dir, signedBy: key })).stop();
+      } catch (e) {
+        failure = e;
+      }
+      assert.ok(failure, 'the provider started with a bundle whose signature is wrong');
+      assert.equal(failure.code, 65, failure.message);
+      assert.match(failure.message, why);
+      // Nothing was bound: no shell, no worker script, no tunnel socket for any browser.
+      await assert.rejects(fetch('http://127.0.0.1:' + failure.port + '/'), 'the port of the refused provider answers');
+      const browser = await chromium.launch();
+      try {
+        const page = await (await browser.newContext()).newPage();
+        await assert.rejects(page.goto('http://127.0.0.1:' + failure.port + '/#' + 'ctw1-any'), /ERR_CONNECTION_REFUSED/);
+      } finally {
+        await browser.close();
+      }
+    });
+  }
+});
+
+// Gate G3 on the browser path. A recorder sits on each leg: between the browser and the
+// provider (what a network observer, a proxy or the hoster of the shell sees) and between
+// the provider and the application (the plaintext, as the control). The key-schedule oracle
+// of G3 works on a native recording with both sides' ephemeral secrets; a browser exports
+// none, so here the recording is searched for what the user typed and what the application
+// answered.
+test('a recording in the middle of the tunnel socket holds ciphertext only: the canary of a login is on the application\'s leg and nowhere in the recording', async (t) => {
+  const stack = await startStack({ record: true });
+  const browser = await chromium.launch();
+  t.after(async () => {
+    await browser.close();
+    stack.stop();
+  });
+  const page = await (await browser.newContext()).newPage();
+  const canary = 'canary' + randomBytes(12).toString('hex');
+  await page.goto(stack.origin + '/#' + (await stack.invite()));
+  await page.waitForURL(stack.origin + '/login');
+  await page.fill('input[name=user]', canary);
+  await page.fill('input[name=password]', 'correct horse');
+  await page.click('#go');
+  await page.waitForURL(stack.origin + '/');
+  assert.equal(await page.textContent('#user'), canary, 'the application answered with the canary, through the tunnel');
+  const who = await page.evaluate(inPage.json, '/api/whoami');
+  const sid = /sid=([0-9a-f]{32})/.exec(who.cookie)[1];
+  await new Promise((r) => setTimeout(r, 500)); // both recorders have what was sent
+
+  // Control: on the application's leg all of it is readable, in both directions.
+  const appLeg = stack.back.recorded();
+  const appUp = Buffer.concat(appLeg.map((c) => c.up));
+  const appDown = Buffer.concat(appLeg.map((c) => c.down));
+  assert.ok(appUp.includes('user=' + canary) && appUp.includes('password=correct+horse'), 'the login form is readable on the way to the application');
+  assert.ok(appDown.includes('sid=' + sid), 'the session cookie is readable on the way back');
+  assert.ok(appDown.includes(canary), 'the page with the user name is readable on the way back');
+
+  // The recording between browser and provider: every connection raw, and the payloads of
+  // the tunnel socket's frames with the client's masking removed.
+  const legs = stack.front.recorded();
+  const sockets = legs.filter((c) => /^GET \/\.ct-wrap\/\S* HTTP\/1\.1\r\n/.test(c.up.subarray(0, 200).toString('latin1'))
+    && /\r\nupgrade: websocket\r\n/i.test(c.up.subarray(0, 4096).toString('latin1')));
+  assert.ok(sockets.length >= 1, 'the tunnel socket is in the recording');
+  const seen = legs.flatMap((c) => [c.up, c.down]);
+  let frames = 0;
+  let carried = 0;
+  for (const c of sockets) {
+    for (const raw of [c.up, c.down]) {
+      const payloads = websocketPayloads(raw.subarray(raw.indexOf('\r\n\r\n') + 4));
+      frames += payloads.length;
+      carried += payloads.reduce((n, p) => n + p.length, 0);
+      seen.push(Buffer.concat(payloads));
+    }
+  }
+  assert.ok(frames >= 8, 'frames of the tunnel socket were recorded: ' + frames);
+  assert.ok(carried >= appUp.length + appDown.length,
+    'the recorded socket carried at least what reached the application (' + carried + ' >= ' + (appUp.length + appDown.length) + ')');
+  for (const secret of [canary, 'correct horse', 'correct+horse', 'correct%20horse', sid]) {
+    for (const bytes of seen) assert.ok(!bytes.includes(secret), JSON.stringify(secret) + ' occurs in the recording');
+  }
+  // The search itself: a masked frame carrying the canary is found once it is unmasked.
+  const key = randomBytes(4);
+  const plain = Buffer.from(canary);
+  const frame = Buffer.concat([Buffer.from([0x82, 0x80 | plain.length]), key, plain.map((b, i) => b ^ key[i & 3])]);
+  assert.ok(!frame.includes(canary) && Buffer.concat(websocketPayloads(frame)).includes(canary));
+  t.diagnostic(frames + ' frames, ' + carried + ' bytes on the tunnel socket; ' + (appUp.length + appDown.length) + ' bytes on the application leg');
+});

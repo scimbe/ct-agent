@@ -8,7 +8,14 @@
 //! application on a TCP port. Test code: keys live in memory and die with the process.
 //!
 //!   reference_provider --listen 127.0.0.1:P --admin 127.0.0.1:Q --app 127.0.0.1:R \
-//!       --bundle DIR [--grant-secs N] [--script-cookies]
+//!       --bundle DIR [--grant-secs N] [--script-cookies] [--signed-by KEY] [--public-url URL]
+//!   reference_provider --sign-bundle DIR --key-out KEY
+//!
+//! `--signed-by KEY` pins a hybrid public key: the bundle is delivered only if its
+//! `manifest.sig` verifies with it ([`Trust::Signed`]); otherwise the provider says why and
+//! exits with 65 before it listens anywhere. `--sign-bundle` is the test's release process:
+//! a fresh key signs `DIR/manifest.json` into `DIR/manifest.sig`, the public half goes to KEY.
+//! `--public-url` is the address browsers use when something sits in front of `--listen`.
 //!
 //! The admin port is the test's handle: `POST /invite` (a new invite code), `POST /kill`,
 //! `POST /unkill`, `POST /drop` (close every tunnel socket), `POST /revoke` (end all
@@ -553,11 +560,34 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let need = |name: &str| value(name).unwrap_or_else(|| panic!("{name} is required"));
+    if let Some(dir) = value("--sign-bundle") {
+        let key = HybridSigningKey::generate(&mut OsRng);
+        let manifest = std::fs::read(PathBuf::from(&dir).join("manifest.json")).expect("manifest.json");
+        let signature = ct_wrap_shell::sign_manifest(&manifest, &key, &mut OsRng).expect("sign");
+        std::fs::write(PathBuf::from(&dir).join("manifest.sig"), signature).expect("write manifest.sig");
+        std::fs::write(need("--key-out"), key.public().encode()).expect("write --key-out");
+        return;
+    }
     let listen: SocketAddr = need("--listen").parse().expect("--listen");
     let admin_addr: SocketAddr = need("--admin").parse().expect("--admin");
     let app: SocketAddr = need("--app").parse().expect("--app");
     let grant_secs: u64 = value("--grant-secs").map(|v| v.parse().expect("--grant-secs")).unwrap_or(900);
-    let bundle = Bundle::load(&PathBuf::from(need("--bundle")), Trust::Manifest).unwrap_or_else(|e| panic!("bundle: {e}"));
+    let pinned = value("--signed-by").map(|path| {
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("--signed-by {path}: {e}"));
+        ct_common::ctwrap::hybrid_sig::HybridPublicKey::decode(&bytes).unwrap_or_else(|_| panic!("--signed-by {path}: not a hybrid public key"))
+    });
+    let trust = match &pinned {
+        Some(key) => Trust::Signed(key),
+        None => Trust::Manifest,
+    };
+    let bundle = match Bundle::load(&PathBuf::from(need("--bundle")), trust) {
+        Ok(bundle) => bundle,
+        Err(e) => {
+            // Nothing is bound yet: a bundle that does not verify is delivered to nobody.
+            eprintln!("bundle refused: {e}");
+            std::process::exit(65);
+        }
+    };
     let settings = Settings { script_cookies: args.iter().any(|a| a == "--script-cookies"), ..Settings::default() };
 
     let operator = HybridSigningKey::generate(&mut OsRng);
@@ -602,7 +632,7 @@ async fn main() {
         accept_grant,
         app,
         grant_secs,
-        public_url: format!("http://{listen}"),
+        public_url: value("--public-url").unwrap_or_else(|| format!("http://{listen}")),
         state: Mutex::new(State {
             delivery: Delivery::new(bundle, settings),
             journal: MemoryJournal::new(),
