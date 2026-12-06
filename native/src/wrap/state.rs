@@ -58,9 +58,44 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
 
 /// `<state dir>/wrap`.
 pub fn root() -> io::Result<PathBuf> {
-    crate::events::state_dir()
-        .map(|d| d.join("wrap"))
+    root_from(|k| std::env::var(k).ok(), cfg!(windows))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no state directory: set CT_AGENT_STATE_DIR or HOME"))
+}
+
+/// [`root`] with its environment made explicit. The state directory is `CT_AGENT_STATE_DIR`,
+/// else `$HOME/.ct-agent` -- and on Windows, where a plain shell sets no `HOME`, the
+/// directory `.ct-agent` in `%USERPROFILE%`: `expose` and `wrap` are one command each on a
+/// machine nobody prepared, and that must not start with setting a variable by hand.
+fn root_from(f: impl Fn(&str) -> Option<String>, windows: bool) -> Option<PathBuf> {
+    crate::events::state_dir_from(&f)
+        .or_else(|| {
+            let profile = f("USERPROFILE").filter(|p| windows && !p.trim().is_empty())?;
+            Some(PathBuf::from(profile.trim()).join(".ct-agent"))
+        })
+        .map(|d| d.join("wrap"))
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::root_from;
+    use std::path::PathBuf;
+
+    fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn the_state_directory_needs_no_variable_set_by_hand() {
+        assert_eq!(root_from(env(&[("CT_AGENT_STATE_DIR", "/s"), ("HOME", "/h")]), false), Some(PathBuf::from("/s/wrap")));
+        assert_eq!(root_from(env(&[("HOME", "/h")]), false), Some(PathBuf::from("/h/.ct-agent/wrap")));
+        // A plain Windows shell: no HOME, the profile directory is what there is.
+        let profile = PathBuf::from("profile-of-u");
+        assert_eq!(root_from(env(&[("USERPROFILE", "profile-of-u")]), true), Some(profile.join(".ct-agent").join("wrap")));
+        assert_eq!(root_from(env(&[("USERPROFILE", "profile-of-u"), ("HOME", "/h")]), true), Some(PathBuf::from("/h/.ct-agent/wrap")), "HOME wins where it is set");
+        // Elsewhere USERPROFILE means nothing, and nothing set is still an error.
+        assert_eq!(root_from(env(&[("USERPROFILE", "/x")]), false), None);
+        assert_eq!(root_from(env(&[]), true), None);
+    }
 }
 
 /// The directory of the `expose` named `name`.

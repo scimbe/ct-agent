@@ -14,6 +14,12 @@
   ./scripts/setup.ps1 -Yes              # skip the sandbox-warning confirmation
   ./scripts/setup.ps1 -Template         # also fetch the starter site template
   ./scripts/setup.ps1 -Green            # push straight through to Grün (own cert)
+  ./scripts/setup.ps1 -ClientOnly       # just install ct-agent.exe (no .env, no serving agent)
+  ./scripts/setup.ps1 -Version V        # install exactly release V instead of the latest one
+                                        # (also a candidate, e.g. 0.9.0-ctwrap.rc.1 for ct-wrap)
+
+  Without -Version the latest release is installed. A candidate is never the latest release:
+  it is installed only when it is named here or by `ct-agent update --version V`.
 
 .NOTES
   Env override: $env:CT_RELEASE_BASE (default: this repo's GitHub releases).
@@ -23,13 +29,27 @@ param(
   [switch]$Docker,
   [switch]$Yes,
   [switch]$Template,
-  [switch]$Green
+  [switch]$Green,
+  [switch]$ClientOnly,
+  [string]$Version
 )
 
 $ErrorActionPreference = 'Stop'
 
 $ReleaseBase = if ($env:CT_RELEASE_BASE) { $env:CT_RELEASE_BASE } else { 'https://github.com/scimbe/ct-agent/releases/latest/download' }
 $Mode = if ($Docker) { 'docker' } else { 'direct' }
+
+# The directory of release `version` under `root`. The value becomes a URL path segment: only
+# the shape of a release version is accepted (MAJOR.MINOR.PATCH, optionally -PRE of letters,
+# digits and dots). Throws on anything else.
+function Resolve-ReleaseBase([string]$version, [string]$root) {
+  $v = $version.Trim()
+  if ($v.StartsWith('v')) { $v = $v.Substring(1) }
+  if ($v -cnotmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z]{1,32}(\.[0-9A-Za-z]{1,32})*)?$') {
+    throw "-Version '$version' is not a release version (expected MAJOR.MINOR.PATCH, optionally with a pre-release part such as 0.9.0-ctwrap.rc.1)"
+  }
+  return @{ Version = $v; Base = "$($root.TrimEnd('/'))/v$v" }
+}
 $StateDir = if ($env:CT_AGENT_STATE_DIR) { $env:CT_AGENT_STATE_DIR } else { Join-Path (Get-Location) '.ct-agent-state' }
 $PidFile = Join-Path (Get-Location) 'ct-agent.pid'
 
@@ -38,15 +58,36 @@ function Ok($msg)   { Write-Host "  [ok] $msg" -ForegroundColor Green }
 function Warn($msg) { Write-Host "  [!] $msg" -ForegroundColor Yellow }
 function Die($msg)  { Write-Host "error: $msg" -ForegroundColor Red; exit 1 }
 
+# Which release asset this machine runs: ct-agent-windows-<arch>.exe.
+function Get-AssetArch([string]$processorArchitecture) {
+  switch ($processorArchitecture) {
+    'AMD64'   { return 'x86_64' }
+    'ARM64'   { return 'aarch64' }
+    'x86'     { return 'i686' }
+    default   { return $null }
+  }
+}
+
+function Initialize-Release {
+  if ($script:VersionGiven) {
+    if ($Mode -eq 'docker') { Die '-Version selects a release binary; the Docker image is built from the latest release (-Docker cannot be combined with it)' }
+    if ($env:CT_RELEASE_BASE) { Die '-Version and CT_RELEASE_BASE both name where to download from; give one (CT_AGENT_RELEASE_ROOT moves the root that -Version resolves under)' }
+    $root = if ($env:CT_AGENT_RELEASE_ROOT) { $env:CT_AGENT_RELEASE_ROOT } else { 'https://github.com/scimbe/ct-agent/releases/download' }
+    try { $resolved = Resolve-ReleaseBase $Version $root } catch { Die $_.Exception.Message }
+    $script:ReleaseBase = $resolved.Base
+    $script:Version = $resolved.Version
+  }
+  if ($ClientOnly -and ($Docker -or $Template -or $Green)) {
+    Die '-ClientOnly installs just the CLI binary; it cannot be combined with -Docker/-Template/-Green'
+  }
+}
+$script:VersionGiven = $PSBoundParameters.ContainsKey('Version')
+
 # --- 1. environment check ------------------------------------------------------
 function Test-Environment {
   Log "checking your environment"
-  $script:Arch = switch ($env:PROCESSOR_ARCHITECTURE) {
-    'AMD64'   { 'x86_64' }
-    'ARM64'   { 'aarch64' }
-    'x86'     { 'i686' }
-    default   { Die "unsupported architecture '$($env:PROCESSOR_ARCHITECTURE)'" }
-  }
+  $script:Arch = Get-AssetArch $env:PROCESSOR_ARCHITECTURE
+  if (-not $script:Arch) { Die "unsupported architecture '$($env:PROCESSOR_ARCHITECTURE)'" }
   Ok "arch: $($script:Arch)"
 
   if ($Mode -eq 'docker') {
@@ -233,6 +274,100 @@ function Install-Template {
 }
 
 # --- 5. install + onboard --------------------------------------------------------
+# The text of a small release file, or $null if the release does not publish it.
+function Get-ReleaseText([string]$url) {
+  try {
+    $content = (Invoke-WebRequest -Uri $url -UseBasicParsing).Content
+    if ($content -is [byte[]]) { $content = [System.Text.Encoding]::ASCII.GetString($content) }
+    return [string]$content
+  } catch {
+    return $null
+  }
+}
+
+# Download the release asset of this machine, check it, and put it in place as .\ct-agent.exe.
+#  1. It must hash to its published <asset>.sha256 (always).
+#  2. A release with a hybrid manifest (release-manifest.hybrid: every asset's size and digest
+#     under an Ed25519 AND an ML-DSA-65 signature) must list this download with exactly its
+#     size and digest, and the two signatures must verify. They are checked by the downloaded
+#     binary against the release key it pins (`release-manifest verify --pinned`): Windows
+#     PowerShell has neither Ed25519 nor ML-DSA-65. That adds that the hybrid statement is
+#     present, consistent and about this very file; the check that needs no trust in the
+#     download is the one `ct-agent update` makes from then on.
+function Install-Binary {
+  $asset = "ct-agent-windows-$($script:Arch).exe"
+  $url = "$ReleaseBase/$asset"
+  $named = if ($script:Version) { " of release v$($script:Version)" } else { '' }
+  # Ends in .exe so the hybrid check below can start it.
+  $download = Join-Path (Get-Location) 'ct-agent.download.exe'
+  Log "downloading $asset$named"
+  try {
+    Invoke-WebRequest -Uri $url -OutFile $download -UseBasicParsing
+  } catch {
+    Remove-Item $download -ErrorAction SilentlyContinue
+    Die "download failed: $url"
+  }
+  $sumText = Get-ReleaseText "$url.sha256"
+  if (-not $sumText) {
+    Remove-Item $download -ErrorAction SilentlyContinue
+    Die "no $asset.sha256 at $ReleaseBase -- refusing to install an unverified binary"
+  }
+  $expected = (($sumText -split '\s+') | Where-Object { $_ } | Select-Object -First 1)
+  $actual = (Get-FileHash $download -Algorithm SHA256).Hash
+  if (-not $expected -or $expected -notmatch '^[0-9a-fA-F]{64}$' -or $actual -ne $expected.ToUpperInvariant()) {
+    Remove-Item $download -ErrorAction SilentlyContinue
+    Die "$asset does not match its .sha256 -- refusing to install it"
+  }
+  Ok "checksum verified"
+
+  $hybrid = Get-ReleaseText "$ReleaseBase/release-manifest.hybrid"
+  if ($hybrid) {
+    $refuse = $null
+    $sig = Get-ReleaseText "$ReleaseBase/release-manifest.hybrid.sig"
+    $size = (Get-Item $download).Length
+    $line = "artifact $($expected.ToLowerInvariant()) $size $asset"
+    $lines = $hybrid -split "`n"
+    if (-not $sig) {
+      $refuse = 'the release publishes release-manifest.hybrid without its signature'
+    } elseif ($lines -cnotcontains $line) {
+      $refuse = "release-manifest.hybrid does not list $asset with this size and digest"
+    } elseif ($script:Version -and ($lines -cnotcontains "version $($script:Version)")) {
+      $refuse = "release-manifest.hybrid is not the one of release v$($script:Version)"
+    } else {
+      $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ct-agent-setup-" + [System.Guid]::NewGuid().ToString('N'))
+      New-Item -ItemType Directory -Path $tmp | Out-Null
+      try {
+        # Written byte for byte: the signatures are over exactly what the release serves.
+        [System.IO.File]::WriteAllText((Join-Path $tmp 'release-manifest.hybrid'), $hybrid, (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText((Join-Path $tmp 'release-manifest.hybrid.sig'), $sig, (New-Object System.Text.UTF8Encoding($false)))
+        & $download release-manifest verify --pinned (Join-Path $tmp 'release-manifest.hybrid') 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { $refuse = 'the hybrid release signature does not verify' }
+      } finally {
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+      }
+    }
+    if ($refuse) {
+      Remove-Item $download -ErrorAction SilentlyContinue
+      Die "$refuse -- refusing to install $asset"
+    }
+    Ok "hybrid release signature verified (Ed25519 and ML-DSA-65, by the release key the binary pins)"
+  } else {
+    Warn "release signature not verified on Windows (checksum only)"
+  }
+  Move-Item -Force $download .\ct-agent.exe
+  Ok "ct-agent binary ready$(if ($script:Version) { " (release v$($script:Version))" })"
+}
+
+# The CLI subcommands (expose, wrap, ssh, login, channel ...) take everything via flags and
+# need no .env, tunnel config or running agent.
+function Install-ClientOnly {
+  Test-Environment
+  Install-Binary
+  Write-Host ''
+  Log "done -- ct-agent CLI installed at $(Join-Path (Get-Location) 'ct-agent.exe') (no serving agent was started)"
+  Write-Host '  then see:  .\ct-agent.exe --help'
+}
+
 function Install-Direct {
   # ct-agent#341: a re-run that doesn't stop an already-running agent tries to
   # Move-Item over its still-open ct-agent.exe later in this function, which
@@ -253,30 +388,7 @@ function Install-Direct {
     Remove-Item $PidFile -ErrorAction SilentlyContinue
   }
 
-  $asset = "ct-agent-windows-$($script:Arch).exe"
-  $url = "$ReleaseBase/$asset"
-  Log "downloading $asset"
-  Invoke-WebRequest -Uri $url -OutFile .\ct-agent.exe.download -UseBasicParsing
-  # The binary must hash to its published .sha256 before it replaces anything. (The signed
-  # release manifest is verified by scripts/setup.sh and `ct-agent update`; Windows PowerShell
-  # has no built-in ed25519, so this path checks the checksum only.)
-  try {
-    $sumText = (Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing).Content
-    if ($sumText -is [byte[]]) { $sumText = [System.Text.Encoding]::ASCII.GetString($sumText) }
-  } catch {
-    Remove-Item .\ct-agent.exe.download -ErrorAction SilentlyContinue
-    Die "no $asset.sha256 at $ReleaseBase -- refusing to install an unverified binary"
-  }
-  $expected = (($sumText -split '\s+') | Where-Object { $_ } | Select-Object -First 1)
-  $actual = (Get-FileHash .\ct-agent.exe.download -Algorithm SHA256).Hash
-  if (-not $expected -or $expected -notmatch '^[0-9a-fA-F]{64}$' -or $actual -ne $expected.ToUpperInvariant()) {
-    Remove-Item .\ct-agent.exe.download -ErrorAction SilentlyContinue
-    Die "$asset does not match its .sha256 -- refusing to install it"
-  }
-  Move-Item -Force .\ct-agent.exe.download .\ct-agent.exe
-  Ok "checksum verified"
-  Warn "release signature not verified on Windows (checksum only)"
-  Ok "ct-agent binary ready"
+  Install-Binary
 
   $fresh = -not ((Test-Path $StateDir) -and (Get-ChildItem $StateDir -ErrorAction SilentlyContinue))
   if (-not $fresh) { Ok "existing state in $StateDir -- restoring bound identity" }
@@ -451,6 +563,8 @@ function Show-FinalReport {
 }
 
 function Invoke-Main {
+  Initialize-Release
+  if ($ClientOnly) { Install-ClientOnly; return }
   Test-Environment
   Confirm-Mode
   Import-DotEnv

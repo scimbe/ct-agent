@@ -3,6 +3,11 @@ name: release
 # Build the ct-agent binary per OS/arch and publish to a GitHub Release, which is where
 # CADS-Tunnel's portal /install.sh and /install.ps1 renderers point (CT_RELEASE_BASE).
 # Asset names MUST match those scripts: ct-agent-<os>-<arch>[.exe].
+# A tag with a pre-release part (v0.9.0-ctwrap.rc.1) is a CANDIDATE: it is published as a
+# GitHub pre-release and never becomes "latest" -- see the publish job. Everything that asks
+# for the latest release (`ct-agent update`, scripts/setup.sh, the portal's installers) keeps
+# getting the last release proper; a candidate is installed only where it is named
+# (`ct-agent update --version`, `setup.sh --version`).
 # Triggered by a version tag (e.g. v0.3.0), or dispatched manually with an existing
 # tag to (re)build/backfill assets — added when the retired macos-13 runner left
 # every release since v0.4.x without its darwin-x86_64 asset (the job queued forever).
@@ -27,9 +32,17 @@ env:
 #                        an artifact and never touches the release
 #   sign                 environment `release` (required reviewer, v* tags only); the
 #                        only job that can read CT_RELEASE_SIGNING_KEY; no write token
+#   sign-hybrid          environment `release`; the only job that can read
+#                        CT_RELEASE_HYBRID_KEY; no write token. Signs the hybrid manifest
+#                        (Ed25519 and ML-DSA-65) and fails the run if the build pins a
+#                        hybrid key and the manifest cannot be made or does not verify
 #   publish              the only job with `contents: write`; runs no project code,
-#                        checks every byte against the signed manifest, then attaches
-#                        everything to a draft release and publishes it in one step
+#                        checks every byte against the signed manifests, then attaches
+#                        everything to a draft release and publishes it in one step --
+#                        a candidate as a pre-release that is not "latest"
+#   install-test         read-only; on fresh runners (Linux x86_64/aarch64, macOS, Windows)
+#                        installs the published release with the documented command and
+#                        runs one command per side until the first byte (gate G13)
 #
 # Before this split each build leg held `contents: write` and uploaded straight to the
 # release, the manifest job then signed whatever .sha256 files it found THERE, and the
@@ -59,6 +72,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.tag.outputs.sha }}
+      candidate: ${{ steps.tag.outputs.candidate }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,9 +87,21 @@ jobs:
             v[0-9]*) ;;
             *) echo "::error::'$RELEASE_TAG' is not a v* release tag"; exit 1 ;;
           esac
+          # The whole shape, not just the first two characters: the tag becomes a URL path
+          # segment in every installer. vMAJOR.MINOR.PATCH, optionally -PRE (letters, digits,
+          # dots) -- the same shape `ct-agent update --version` and setup.sh accept.
+          if ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+            echo "::error::'$RELEASE_TAG' is not vMAJOR.MINOR.PATCH[-PRE]"; exit 1
+          fi
           sha="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
           echo "tag $RELEASE_TAG -> $sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          # A pre-release part makes the tag a candidate (published as a pre-release, never
+          # "latest").
+          case "$RELEASE_TAG" in
+            *-*) echo "candidate=true" >> "$GITHUB_OUTPUT"; echo "candidate: yes" ;;
+            *)   echo "candidate=false" >> "$GITHUB_OUTPUT"; echo "candidate: no" ;;
+          esac
       - name: crate version == tag
         run: |
           crate="$(sed -n 's/^version = "\(.*\)"/\1/p' native/Cargo.toml | head -1)"
@@ -299,14 +325,95 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  sign-hybrid:
+    # The hybrid release manifest: one statement of every binary's size and SHA-256 under an
+    # Ed25519 AND an ML-DSA-65 signature (`release-manifest.hybrid` + `.sig`, the text format
+    # of native/src/wrap/release.rs). A build that pins a hybrid release key
+    # (native/release-keys/hybrid.pub) installs an update only if both signatures verify and
+    # the asset has the listed size and digest, so a break of either algorithm alone forges
+    # no release. The Ed25519 manifest of the sign job stays as it is, for the agents that
+    # know only that one.
+    #
+    # The signer is the release's own ct-agent-linux-x86_64 (`release-manifest sign`): no tool
+    # on the runner image signs ML-DSA-65. That is project code running next to a signing
+    # key, which the sign job above avoids -- so this is a job of its own, and the only
+    # secret it can read is CT_RELEASE_HYBRID_KEY; CT_RELEASE_SIGNING_KEY is never in its
+    # environment. It holds no write token. The binary it runs was built from the tagged
+    # commit by a leg without secrets; what it signs is hashed by publish again without it.
+    #
+    # Fail closed, before anything is published (publish needs this job):
+    #   * the build pins a hybrid key and CT_RELEASE_HYBRID_KEY is not set   -> error
+    #   * the manifest it signed does not verify against the PINNED key
+    #     (the secret and native/release-keys/hybrid.pub do not belong together) -> error
+    # A build that pins no hybrid key (a tag from before this job) gets no hybrid manifest.
+    #
+    # Key setup (done 2026-12-06):  ct-agent release-manifest keygen <file>  prints the public
+    # key for hybrid.pub; the file's 64 bytes as 128 hex characters are the secret
+    # CT_RELEASE_HYBRID_KEY; the file is then destroyed.
+    needs: [version-matches-tag, build]
+    runs-on: ubuntu-22.04
+    environment: release
+    permissions: {}
+    steps:
+      - name: Collect the build legs' binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ct-agent-*
+          path: dist
+          merge-multiple: true
+
+      - name: Does this build pin a hybrid release key?
+        id: pinned
+        run: |
+          install -m 0755 dist/ct-agent-linux-x86_64 "$RUNNER_TEMP/ct-agent"
+          # Builds from before the hybrid manifest do not know the subcommand: no key pinned.
+          n="$("$RUNNER_TEMP/ct-agent" release-manifest pinned 2>/dev/null | grep -Ec '^[0-9a-f]{64}$' || true)"
+          echo "pinned hybrid release keys: $n"
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+
+      - name: Sign release-manifest.hybrid and verify it against the pinned key
+        if: steps.pinned.outputs.count != '0'
+        env:
+          CT_RELEASE_HYBRID_KEY: ${{ secrets.CT_RELEASE_HYBRID_KEY }}
+        run: |
+          if [ -z "$CT_RELEASE_HYBRID_KEY" ]; then
+            echo "::error::this build pins a hybrid release key (native/release-keys/hybrid.pub) but the secret CT_RELEASE_HYBRID_KEY is not set -- no agent of this build could install the release; nothing is published"
+            exit 1
+          fi
+          mkdir -p meta
+          "$RUNNER_TEMP/ct-agent" release-manifest sign --key-env CT_RELEASE_HYBRID_KEY \
+            --version "${RELEASE_TAG#v}" --out meta/release-manifest.hybrid dist/*
+          unset CT_RELEASE_HYBRID_KEY
+          # Both signatures, every listed digest and size, against the key the binaries pin.
+          if ! "$RUNNER_TEMP/ct-agent" release-manifest verify --pinned meta/release-manifest.hybrid dist/*; then
+            echo "::error::the manifest signed with CT_RELEASE_HYBRID_KEY does not verify against the key pinned in native/release-keys/hybrid.pub -- nothing is published"
+            exit 1
+          fi
+          cat meta/release-manifest.hybrid
+
+      - name: Hand the hybrid manifest and its signature to publish
+        if: steps.pinned.outputs.count != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-meta-hybrid
+          path: meta/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     # The only job that can write the release, and it runs no project code (no checkout,
     # no build): it re-checks that the binaries it is about to upload are byte-for-byte
     # the ones the manifest lists, attaches everything to a DRAFT release, and only then
     # makes it public -- so no installer ever sees a release that is missing assets,
     # checksums or the manifest.
-    needs: sign
+    #
+    # A candidate (a tag with a pre-release part) is created and published as a GitHub
+    # pre-release with --latest=false. "latest" is read before and after: if publishing a
+    # candidate moved it, the candidate is taken back to a draft and the run fails.
+    needs: [version-matches-tag, sign, sign-hybrid]
     runs-on: ubuntu-latest
+    env:
+      CANDIDATE: ${{ needs.version-matches-tag.outputs.candidate }}
     permissions:
       contents: write   # create/fill/publish the release
     steps:
@@ -317,11 +424,12 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Collect checksums, manifest and signature
+      - name: Collect checksums, manifests and signatures
         uses: actions/download-artifact@v4
         with:
-          name: release-meta
+          pattern: release-meta*
           path: dist
+          merge-multiple: true
 
       - name: Binaries match the (signed) manifest
         working-directory: dist
@@ -331,7 +439,7 @@ jobs:
           m = json.load(open("release-manifest.json", encoding="utf-8"))
           if m.get("tag") != os.environ["RELEASE_TAG"]:
               sys.exit(f"manifest is for {m.get('tag')!r}, not {os.environ['RELEASE_TAG']!r}")
-          meta = {"release-manifest.json", "release-manifest.sig"}
+          meta = {"release-manifest.json", "release-manifest.sig", "release-manifest.hybrid", "release-manifest.hybrid.sig"}
           bins = {n for n in os.listdir(".") if n not in meta and not n.endswith(".sha256")}
           if bins != set(m["assets"]):
               sys.exit(f"binaries {sorted(bins)} != manifest {sorted(m['assets'])}")
@@ -341,6 +449,27 @@ jobs:
               if d != m["assets"][n]:
                   sys.exit(f"{n}: {d} != manifest {m['assets'][n]}")
           print(f"{len(bins)} binaries match the manifest")
+          # The hybrid manifest, if this release has one: the same binaries, each with its
+          # size and digest, for this version. (Its signatures were verified by sign-hybrid
+          # against the pinned key; this job runs no code that could.)
+          if os.path.exists("release-manifest.hybrid") != os.path.exists("release-manifest.hybrid.sig"):
+              sys.exit("release-manifest.hybrid and its .sig must come together")
+          if os.path.exists("release-manifest.hybrid"):
+              lines = open("release-manifest.hybrid", encoding="utf-8").read().split("\n")
+              if lines[0] != "ct-agent-release v1" or lines[1] != "version " + os.environ["RELEASE_TAG"][1:] or lines[-1] != "":
+                  sys.exit("release-manifest.hybrid: not the manifest of this release")
+              listed = {}
+              for line in lines[3:-1]:
+                  word, digest, size, name = line.split(" ", 3)
+                  if word != "artifact":
+                      sys.exit(f"release-manifest.hybrid: unexpected line {line!r}")
+                  listed[name] = (digest, int(size))
+              if set(listed) != bins:
+                  sys.exit(f"hybrid manifest lists {sorted(listed)}, the release has {sorted(bins)}")
+              for n in sorted(bins):
+                  if listed[n] != (m["assets"][n], os.path.getsize(n)):
+                      sys.exit(f"{n}: hybrid manifest says {listed[n]}, the file is {(m['assets'][n], os.path.getsize(n))}")
+              print(f"{len(bins)} binaries match the hybrid manifest")
           PY
           sha256sum -c ./*.sha256
           [ -f release-manifest.sig ] || echo "::warning::CT_RELEASE_SIGNING_KEY is not set -- release-manifest.json published UNSIGNED (#184)"
@@ -352,14 +481,123 @@ jobs:
         run: |
           # No checkout here, so gh is told the repo explicitly (v0.7.28 release run).
           R=(-R "$GITHUB_REPOSITORY")
+          latest() { gh api "repos/$GITHUB_REPOSITORY/releases/latest" -q .tag_name 2>/dev/null || echo "(none)"; }
+          before="$(latest)"
+          echo "latest release before: $before"
+          # A candidate is a pre-release and is told not to become "latest", at creation and
+          # again when the draft is published.
+          CREATE=(); EDIT=()
+          if [ "$CANDIDATE" = "true" ]; then
+            CREATE=(--prerelease --latest=false --title "$RELEASE_TAG (candidate, installed only when named)")
+            EDIT=(--prerelease --latest=false)
+          elif [ "$CANDIDATE" != "false" ]; then
+            echo "::error::cannot tell whether $RELEASE_TAG is a candidate ('$CANDIDATE')"; exit 1
+          fi
           # First run for a tag: a draft. Re-run / workflow_dispatch backfill of an
           # existing release: replace its assets in place (--clobber).
           if ! gh release view "$RELEASE_TAG" "${R[@]}" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" "${R[@]}" --draft --verify-tag --generate-notes
+            gh release create "$RELEASE_TAG" "${R[@]}" --draft --verify-tag --generate-notes "${CREATE[@]}"
           fi
           gh release upload "$RELEASE_TAG" "${R[@]}" ./* --clobber
           # Only a draft is flipped public; an already published (possibly older)
           # release is left as it is, so a backfill never re-marks it "latest".
           if [ "$(gh release view "$RELEASE_TAG" "${R[@]}" --json isDraft -q .isDraft)" = "true" ]; then
-            gh release edit "$RELEASE_TAG" "${R[@]}" --draft=false
+            gh release edit "$RELEASE_TAG" "${R[@]}" --draft=false "${EDIT[@]}"
           fi
+          after="$(latest)"
+          echo "latest release after: $after"
+          gh release view "$RELEASE_TAG" "${R[@]}" --json tagName,isDraft,isPrerelease
+          if [ "$CANDIDATE" = "true" ]; then
+            if [ "$after" != "$before" ] || [ "$(gh release view "$RELEASE_TAG" "${R[@]}" --json isPrerelease -q .isPrerelease)" != "true" ]; then
+              gh release edit "$RELEASE_TAG" "${R[@]}" --draft=true || true
+              echo "::error::publishing the candidate $RELEASE_TAG changed the latest release ($before -> $after) or it is not a pre-release -- taken back to a draft"
+              exit 1
+            fi
+          fi
+
+  install-test:
+    # Gate G13 on machines nobody prepared: install the release just published with the
+    # documented command, then one command per side (`expose`, `wrap`) until the first byte
+    # through the channel. Also: the installed binary finds nothing to do for its own
+    # version, sees the channel, and refuses a rollback when there is nothing to roll back to.
+    # Read-only token, no secrets; the scripts come from the tagged commit.
+    needs: [version-matches-tag, publish]
+    name: install ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04,     name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, name: linux-aarch64 }
+          - { os: macos-15,         name: darwin-aarch64 }
+          # No Intel macOS runner exists any more: the x86_64 build is installed and run on
+          # the ARM runner under Rosetta (`arch -x86_64` makes setup.sh see an x86_64 machine).
+          - { os: macos-15,         name: darwin-x86_64, as: "arch -x86_64" }
+          - { os: windows-latest,   name: windows-x86_64 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version-matches-tag.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Install with the documented command (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir "$RUNNER_TEMP/install" && cd "$RUNNER_TEMP/install"
+          start=$(date +%s)
+          ${{ matrix.as }} bash "$GITHUB_WORKSPACE/scripts/setup.sh" --client-only --version "$RELEASE_TAG"
+          echo "installation: $(( $(date +%s) - start )) s"
+          file ./ct-agent
+          case "$(file ./ct-agent)" in *"${{ matrix.name }}"*|*x86-64*|*x86_64*|*aarch64*|*arm64*) ;; *) echo "unexpected binary"; exit 1 ;; esac
+          ./ct-agent --version
+          [ "$(./ct-agent --version)" = "ct-agent ${RELEASE_TAG#v}" ]
+
+      - name: Install with the documented command (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pwsh -File scripts/tests/test-setup-ps1-version.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          New-Item -ItemType Directory "$env:RUNNER_TEMP/install" | Out-Null
+          Set-Location "$env:RUNNER_TEMP/install"
+          $start = Get-Date
+          & "$env:GITHUB_WORKSPACE/scripts/setup.ps1" -ClientOnly -Version $env:RELEASE_TAG
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Write-Host "installation: $([int]((Get-Date) - $start).TotalSeconds) s"
+          $v = (& ./ct-agent.exe --version)
+          Write-Host $v
+          if ($v -ne "ct-agent $($env:RELEASE_TAG.Substring(1))") { Write-Host "unexpected version"; exit 1 }
+
+      - name: One command per side until the first byte (G13)
+        shell: bash
+        run: |
+          agent="$RUNNER_TEMP/install/ct-agent"; [ -f "$agent.exe" ] && agent="$agent.exe"
+          if [ "$RUNNER_OS" = Windows ]; then PY=python; else PY=python3; fi
+          "$PY" scripts/tests/g13-two-commands.py "$agent"
+
+      - name: The installed binary and `update`
+        shell: bash
+        run: |
+          agent="$RUNNER_TEMP/install/ct-agent"; [ -f "$agent.exe" ] && agent="$agent.exe"
+          "$agent" release-manifest pinned
+          # Its own version, named: nothing to install. A bare update stays on the latest
+          # release: no candidate is offered, and the running candidate is not replaced by an
+          # older release.
+          "$agent" update --version "$RELEASE_TAG" --check
+          "$agent" update --check
+          # No update has happened here, so there is nothing to roll back to.
+          if "$agent" update --rollback; then echo "a rollback without a previous binary must fail"; exit 1; fi
+          # The whole path on this platform, against the published release: fetch, verify the
+          # checksum, the Ed25519 manifest and the hybrid manifest (both signatures, size,
+          # digest), swap, keep the replaced binary -- then the way back and forth.
+          "$agent" update --version "$RELEASE_TAG" --reinstall 2>&1 | tee "$RUNNER_TEMP/update.log"
+          grep -q "Ed25519 and ML-DSA-65" "$RUNNER_TEMP/update.log"
+          ls -la "$RUNNER_TEMP/install"
+          "$agent" --version
+          "$agent" update --rollback
+          "$agent" --version
+          "$agent" update --rollback
+          [ "$("$agent" --version)" = "ct-agent ${RELEASE_TAG#v}" ]
+          ls -la "$RUNNER_TEMP/install"
