@@ -27,8 +27,19 @@
 //! `expose` and on every dial of `wrap`. [`HOP_KEY_EXCHANGE`] is what `status` shows; it is
 //! the only group a handshake on these configurations can complete with.
 //!
-//! Keys are renewed by building a new session ([`RekeyPolicy`]: 1 GiB or 1 h), and **no
-//! stream is cut for it**. The initiating side decides. Past three quarters of either bound
+//! Keys are renewed after 1 GiB or 1 h ([`RekeyPolicy`]), and **no stream is cut for it**.
+//!
+//! Between two sides that both announced it, keys are renewed **in-band** (CTO decision 29,
+//! ADR-0027 section 7.1): the initiating side starts a fresh `ct-e2e/1` handshake inside
+//! the session at three quarters of a bound, the accepting side checks the member's grant
+//! again and answers, and the session moves to the new keys while every stream it carries
+//! keeps running (`ct_common::ctwrap::rekey`, [`super::renew`]). There is no second
+//! session and nothing drains. Key use counts from the last renewal on both sides.
+//!
+//! With a peer that does not announce the capability (an older `ct-agent`, or
+//! [`Tuning::inband`] off), and on a session whose renewal failed three times in a row, keys
+//! are renewed by building a new session, as they were before in-band renewal existed. The
+//! initiating side decides. Past three quarters of either bound
 //! it moves on at the first moment no stream is open; at a bound it moves on regardless: the
 //! old session takes no new stream from then on, the streams it carries run to their own end
 //! under the keys they started with, and every new stream goes to a session with fresh keys
@@ -56,7 +67,10 @@ use ct_common::channel_wire::{ChannelJoinOutcome, PHASE_MARKER_RELAY};
 use ct_common::ctwrap::channel_id::{EdgeEntry, WrapChannelDescriptor};
 use ct_common::ctwrap::drain::{DrainBound, DrainPolicy, DrainState};
 use ct_common::ctwrap::join::{present_wrap_join_quic, WrapJoinRequest};
-use ct_common::ctwrap::e2e::{e2e_initiate, e2e_respond, Admission, Authorized, E2eError, Established, GateKey, RekeyPolicy, SUITE_NAME};
+use ct_common::ctwrap::e2e::{
+    e2e_initiate, e2e_respond, Admission, Authorized, E2eError, Established, GateKey, Initiator, RekeyPolicy, Responder, SUITE_NAME,
+};
+use ct_common::ctwrap::rekey::e2e_pump;
 use ct_common::ctwrap::grant::{authorize_handshake_peer, verify_grant_for_wrap_channel, SignedChannelGrantV2};
 use quinn::VarInt;
 use rand::rngs::OsRng;
@@ -65,8 +79,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use super::fwd::{self, FwdStats, Limits, OpenQueue, Resolver};
-use super::fwd_wire::{Proto, ResetCode};
+use super::fwd::{self, FwdStats, Limits, OpenQueue, RenewalIn, Resolver};
+use super::fwd_wire::{Frame, Proto, RenewalKind, RenewalRefusal, ResetCode};
+use super::renew::{self, KeyUse, MemberKeys, RENEWAL_ATTEMPTS, RENEWAL_CHECK, RENEWAL_TIMEOUT};
 use super::plane::{self, Counters, PlaneClient, PlaneError, RevocationList, Shared};
 use super::policy::{ServiceTarget, TargetPolicy};
 use super::state::JoinState;
@@ -129,6 +144,14 @@ pub struct Tuning {
     /// How long, and for how many bytes, a session past its key bound may go on finishing
     /// the streams it carries. There is no value that means "until they end by themselves".
     pub drain_max: DrainPolicy,
+    /// Whether this side renews a session's keys in-band, so that the streams it carries
+    /// keep running over a key change. It takes both sides: with a peer that does not, a
+    /// session past its key bound is replaced by a new one and drains within `drain_max`.
+    pub inband: bool,
+    /// The shortest time between two key renewals of one session: what the accepting side
+    /// grants a member, and how long the initiating side waits after a renewal or a failed
+    /// attempt before the next.
+    pub renew_min_interval: Duration,
 }
 
 impl Default for Tuning {
@@ -138,6 +161,8 @@ impl Default for Tuning {
             recheck: plane::REVOCATION_RECHECK,
             revocation_max_age: plane::REVOCATION_MAX_AGE,
             drain_max: DrainPolicy::DEFAULT,
+            inband: true,
+            renew_min_interval: Duration::from_secs(1),
         }
     }
 }
@@ -776,9 +801,10 @@ pub(crate) async fn serve_session(
             return;
         }
     };
-    let digest = member.digest();
-    let expires_at = member.grant.base.expires_at;
-    let holder = hex_encode(&member.grant.base.holder[..8]);
+    let mut digest = member.digest();
+    let mut expires_at = member.grant.base.expires_at;
+    let holder_key = member.grant.base.holder;
+    let holder = hex_encode(&holder_key[..8]);
     shared.counters.established.fetch_add(1, Ordering::Relaxed);
     shared.counters.sessions.fetch_add(1, Ordering::Relaxed);
     events::emit(
@@ -793,10 +819,25 @@ pub(crate) async fn serve_session(
     let (stop, stop_rx) = watch::channel(false);
     let (cut, cut_rx) = watch::channel(false);
     let stats = Arc::new(FwdStats::default());
-    let (plain, engine) = fwd::spawn_acceptor(resolver, &holder, limits, stats.clone(), stop_rx, cut_rx);
-    let pump = ct_common::noise::noise_pump(established.transport, tokio::io::join(recv, send), plain);
+    let (link, mut port) = match tuning.inband {
+        true => Some(fwd::renewal_link()).unzip(),
+        false => (None, None),
+    };
+    let (plain, engine) = fwd::spawn_acceptor(resolver, &holder, limits, stats.clone(), stop_rx, cut_rx, link);
+    // The keys in use are named by their handshake hash; a renewal is bound to it.
+    let mut chain = established.handshake_hash;
+    let (renewal, pump) = e2e_pump(established.transport, tokio::io::join(recv, send), plain);
     tokio::pin!(pump);
-    let started = Instant::now();
+    let mut completed = renewal.completed();
+    let mut generation = *completed.borrow_and_update();
+    // A renewal this side answered and the member has not completed yet: what the session
+    // is once it has.
+    let mut answered: Option<Renewed> = None;
+    let mut last_offer: Option<Instant> = None;
+    // Whether the member announced that it renews keys in-band.
+    let mut peer_renews = false;
+    let mut renewals = 0u64;
+    let mut key_use = KeyUse::begin(0);
     let mut draining: Option<Draining> = None;
     let mut revocations = shared.revocations.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -834,10 +875,15 @@ pub(crate) async fn serve_session(
                 if now_unix() >= expires_at {
                     break (CLOSE_REVOKED, "expired");
                 }
-                if draining.is_none() && backstop_due(&tuning.rekey, session_bytes(&stats), started.elapsed()) {
-                    // The member did not move on at the bound. This session takes no new
-                    // stream; the ones it carries may finish within the drain limit, which
-                    // starts here, then it ends.
+                let total = session_bytes(&stats);
+                // A member that renews in-band may do so once per `renew_min_interval`, and
+                // no bound can ask for more: keys younger than a few of those intervals
+                // are not past anything, however much they carried.
+                let renewing = peer_renews && key_use.age() < tuning.renew_min_interval * 4;
+                if draining.is_none() && !renewing && backstop_due(&tuning.rekey, key_use.bytes(total), key_use.age()) {
+                    // The member neither renewed the keys nor moved on at the bound. This
+                    // session takes no new stream; the ones it carries may finish within
+                    // the drain limit, which starts here, then it ends.
                     draining = Some(Draining::begin(session_bytes(&stats)));
                     let _ = stop.send(true);
                     eprintln!("ct-agent expose: session of member {holder} is past twice its key bound; it takes no new stream");
@@ -864,6 +910,103 @@ pub(crate) async fn serve_session(
                     }
                     DrainStep::GraceOver => break (CLOSE_DRAIN_LIMIT, "rekey: drain limit"),
                 }
+            }
+            changed = completed.changed(), if generation != u64::MAX => {
+                if changed.is_err() {
+                    // The pump is gone; its end is reported above.
+                    generation = u64::MAX;
+                    continue;
+                }
+                let now = *completed.borrow_and_update();
+                if now != generation {
+                    generation = now;
+                    if let Some(next) = answered.take() {
+                        // The member confirmed the new keys and both directions run under
+                        // them. The session is the one the renewal's handshake made.
+                        chain = next.hash;
+                        digest = next.digest;
+                        expires_at = next.expires_at;
+                        key_use = KeyUse::begin(session_bytes(&stats));
+                        renewals += 1;
+                        shared.counters.rekeys.fetch_add(1, Ordering::Relaxed);
+                        shared.counters.renewed_inband.fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "ct-agent expose: session of member {holder} renewed its keys in-band (renewal {renewals}); {} open stream(s) keep running",
+                            stats.streams_open.load(Ordering::Relaxed)
+                        );
+                    }
+                }
+            }
+            message = renew::next(&mut port) => {
+                let (seq, body) = match message {
+                    RenewalIn::PeerCapable => {
+                        peer_renews = true;
+                        continue;
+                    }
+                    RenewalIn::Message { kind: RenewalKind::Offer, seq, body } => (seq, body),
+                    // An answer or a refusal answers nothing this side asked.
+                    RenewalIn::Message { .. } => continue,
+                };
+                let Some(to_peer) = port.as_ref().map(|p| p.to_peer.clone()) else { continue };
+                let refuse = |why: RenewalRefusal| {
+                    let _ = to_peer.send(Frame::Renewal { kind: RenewalKind::Refuse, seq, body: vec![why.as_byte()] });
+                };
+                // One renewal per interval and member session: an offer costs this side two
+                // ML-KEM operations and a signature check, whatever comes of it.
+                if draining.is_some() || last_offer.is_some_and(|t| t.elapsed() < tuning.renew_min_interval) {
+                    refuse(RenewalRefusal::TooSoon);
+                    continue;
+                }
+                last_offer = Some(Instant::now());
+                if answered.is_some() && *completed.borrow() != generation {
+                    // The renewal answered before is complete; the loop has not come to it
+                    // yet. The offer was made against the new keys: let that be seen first.
+                    refuse(RenewalRefusal::TooSoon);
+                    continue;
+                }
+                let read = Responder::read_message1_renewal(&shared.channel, &shared.state.noise_private, &shared.state.mlkem, &body, &chain, &mut OsRng);
+                let (responder, payload) = match read {
+                    Ok(parts) => parts,
+                    Err(e) => {
+                        eprintln!("ct-agent expose: session of member {holder}: key renewal refused ({e})");
+                        refuse(RenewalRefusal::Invalid);
+                        continue;
+                    }
+                };
+                // The grant is checked like the one that opened the session, and it must be
+                // the same member's: a renewal changes keys, not who the session belongs to.
+                let signed = match authorize_handshake_peer(&shared.descriptor, &payload, responder.peer_static(), now_unix()) {
+                    Ok(signed) if signed.grant.base.holder != holder_key => {
+                        eprintln!("ct-agent expose: session of member {holder}: key renewal refused (the grant is another member's)");
+                        refuse(RenewalRefusal::Grant);
+                        continue;
+                    }
+                    Ok(signed) if shared.is_revoked(&signed.digest()) => break (CLOSE_REVOKED, "revoked"),
+                    Ok(signed) => signed,
+                    Err(e) => {
+                        eprintln!("ct-agent expose: session of member {holder}: key renewal refused (grant: {e})");
+                        refuse(RenewalRefusal::Grant);
+                        continue;
+                    }
+                };
+                let (message2, pending) = match responder.write_message2(&signed.grant.holder_mlkem, &shared.own_grant(), &mut OsRng) {
+                    Ok(parts) => parts,
+                    Err(e) => {
+                        eprintln!("ct-agent expose: session of member {holder}: key renewal refused ({e})");
+                        refuse(RenewalRefusal::Invalid);
+                        continue;
+                    }
+                };
+                let next = Renewed { hash: *pending.handshake_hash(), digest: signed.digest(), expires_at: signed.grant.base.expires_at };
+                // The new keys are in place before the answer leaves: the member's move can
+                // not arrive ahead of them. They are used for nothing until the member has
+                // confirmed them.
+                if renewal.install_responder(pending).is_err() {
+                    refuse(RenewalRefusal::Other);
+                    continue;
+                }
+                answered = Some(next);
+                let _ = to_peer.send(Frame::Renewal { kind: RenewalKind::Answer, seq, body: message2 });
             }
             _ = stopped(&mut shutdown) => {
                 let _ = stop.send(true);
@@ -965,9 +1108,19 @@ struct Session {
     peer_expiry: u64,
 }
 
+/// What a session is after a key renewal that is not complete yet.
+struct Renewed {
+    /// The handshake hash of the new keys.
+    hash: [u8; 32],
+    /// The peer's grant as the renewal's handshake carried it.
+    digest: [u8; 32],
+    expires_at: u64,
+}
+
 /// What the loop of one session needs from the client it belongs to.
 #[derive(Clone)]
 struct Shared2 {
+    keys: Arc<MemberKeys>,
     plane: PlaneClient,
     queue: OpenQueue,
     limits: Limits,
@@ -1120,15 +1273,16 @@ impl Client {
         }
     }
 
-    fn for_sessions(&self) -> Shared2 {
-        Shared2 {
+    fn for_sessions(&self) -> Result<Shared2, String> {
+        Ok(Shared2 {
+            keys: Arc::new(MemberKeys::of(&self.join, &self.grant)?),
             plane: self.plane.clone(),
             queue: self.queue.clone(),
             limits: self.limits.clone(),
             stats: self.stats.clone(),
             counters: self.counters.clone(),
             tuning: self.tuning,
-        }
+        })
     }
 
     /// Build one session: the manifest, the grants, the revocation list, the path, the
@@ -1256,7 +1410,10 @@ impl Client {
     /// of them.
     pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) -> (i32, String) {
         let channel = hex_encode(&self.join.channel.0[..8]);
-        let for_sessions = self.for_sessions();
+        let for_sessions = match self.for_sessions() {
+            Ok(shared) => shared,
+            Err(e) => return (EXIT_VERIFY, e),
+        };
         let mut sessions: JoinSet<(u64, End)> = JoinSet::new();
         let (moved_on_tx, mut moved_on) = mpsc::unbounded_channel::<u64>();
         let mut next_id = 0u64;
@@ -1415,20 +1572,43 @@ async fn run_session(
     retired: oneshot::Sender<()>,
     mut shutdown: watch::Receiver<bool>,
 ) -> (u64, End) {
-    let Session { carrier, established, descriptor, own_digest, own_expiry, peer_digest, peer_expiry } = session;
+    let Session { carrier, established, descriptor, own_digest, own_expiry, mut peer_digest, mut peer_expiry } = session;
     let Carrier { send, recv, conn, .. } = carrier;
     let (stop, stop_rx) = watch::channel(false);
     let (cut, cut_rx) = watch::channel(false);
     let stats = Arc::new(FwdStats::default());
+    let (link, mut port) = match shared.tuning.inband {
+        true => Some(fwd::renewal_link()).unzip(),
+        false => (None, None),
+    };
     let (plain, engine, closed_to_new) =
-        fwd::spawn_initiator_handing_over(shared.queue.clone(), shared.limits.clone(), stats.clone(), stop_rx, cut_rx);
-    let pump = ct_common::noise::noise_pump(established.transport, tokio::io::join(recv, send), plain);
+        fwd::spawn_initiator_handing_over(shared.queue.clone(), shared.limits.clone(), stats.clone(), stop_rx, cut_rx, link);
+    // The keys in use are named by their handshake hash; a renewal is bound to it.
+    let mut chain = established.handshake_hash;
+    let (renewal, pump) = e2e_pump(established.transport, tokio::io::join(recv, send), plain);
     tokio::pin!(pump);
+    let keys = shared.keys.clone();
+    let mut completed = renewal.completed();
+    let mut generation = *completed.borrow_and_update();
+    // Whether the provider announced that it renews keys in-band.
+    let mut peer_renews = false;
+    // A renewal that was offered and not answered yet: its number, the handshake, and until
+    // when the answer is waited for.
+    let mut offered: Option<(u32, Initiator<'_>, Instant)> = None;
+    // A renewal whose answer verified: this side sends under the new keys already and waits
+    // for the provider to do the same.
+    let mut moving: Option<(Renewed, Instant)> = None;
+    let mut seq = 0u32;
+    let mut failures = 0u32;
+    let mut renew_at = Instant::now();
+    let mut renewals = 0u64;
+    let mut key_use = KeyUse::begin(0);
+    let mut renew_check = tokio::time::interval(RENEWAL_CHECK);
+    renew_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The engine's word that it is closed to new requests is passed on as it is: `retired`
     // is dropped (which is the message) when `closed_to_new` completes or this session ends.
     let mut retired = Some(retired);
     tokio::pin!(closed_to_new);
-    let started = Instant::now();
     let mut asked = false;
     let mut draining: Option<Draining> = None;
     let mut last_list = Instant::now();
@@ -1481,9 +1661,134 @@ async fn run_session(
                 if now >= peer_expiry {
                     break End::Retry("the provider's grant has expired".to_string());
                 }
-                if !asked && rekey_due(&shared.tuning.rekey, session_bytes(&stats), started.elapsed(), stats.streams_open.load(Ordering::Relaxed)) {
+            }
+            _ = renew_check.tick(), if !asked => {
+                let now = Instant::now();
+                if offered.as_ref().is_some_and(|(_, _, deadline)| now >= *deadline) {
+                    offered = None;
+                    failures += 1;
+                    renew_at = now + shared.tuning.renew_min_interval;
+                    eprintln!("ct-agent wrap: session {id}: the provider did not answer a key renewal within {RENEWAL_TIMEOUT:?} (attempt {failures} of {RENEWAL_ATTEMPTS})");
+                }
+                if moving.as_ref().is_some_and(|(_, deadline)| now >= *deadline) {
+                    // This side sends under the new keys already; there is no way back to
+                    // the old ones, and a provider that does not follow is not one to wait
+                    // for. The session is rebuilt.
+                    break End::Retry("the provider did not complete a key renewal".to_string());
+                }
+                let (used, age) = (key_use.bytes(session_bytes(&stats)), key_use.age());
+                let inband = peer_renews && port.is_some() && failures < RENEWAL_ATTEMPTS;
+                if inband {
+                    if offered.is_none() && moving.is_none() && now >= renew_at && renew::renew_due(&shared.tuning.rekey, used, age) {
+                        seq = seq.wrapping_add(1);
+                        let start = Initiator::start_renewal(
+                            &keys.channel,
+                            &keys.noise_private,
+                            &keys.mlkem,
+                            &descriptor.noise,
+                            &descriptor.mlkem,
+                            &keys.grant,
+                            &chain,
+                            &mut OsRng,
+                        );
+                        match (start, port.as_ref()) {
+                            (Ok((initiator, message1)), Some(p)) => {
+                                let _ = p.to_peer.send(Frame::Renewal { kind: RenewalKind::Offer, seq, body: message1 });
+                                offered = Some((seq, initiator, now + RENEWAL_TIMEOUT));
+                            }
+                            (Err(e), _) => {
+                                failures += 1;
+                                renew_at = now + shared.tuning.renew_min_interval;
+                                eprintln!("ct-agent wrap: session {id}: no key renewal ({e}; attempt {failures} of {RENEWAL_ATTEMPTS})");
+                            }
+                            (Ok(_), None) => {}
+                        }
+                    }
+                } else if rekey_due(&shared.tuning.rekey, used, age, stats.streams_open.load(Ordering::Relaxed)) {
+                    // No in-band renewal with this provider (it does not know it, it is
+                    // switched off, or it failed too often): the keys are renewed the way
+                    // they always were, by a successor session. This one drains.
+                    if failures >= RENEWAL_ATTEMPTS {
+                        eprintln!("ct-agent wrap: session {id}: in-band key renewal failed {failures} times; a new session takes over and this one drains");
+                    }
                     asked = true;
                     let _ = moved_on.send(id);
+                }
+            }
+            changed = completed.changed(), if generation != u64::MAX => {
+                if changed.is_err() {
+                    // The pump is gone; its end is reported above.
+                    generation = u64::MAX;
+                    continue;
+                }
+                let now = *completed.borrow_and_update();
+                if now != generation {
+                    generation = now;
+                    if let Some((next, _)) = moving.take() {
+                        // Both directions run under the new keys. The session is the one
+                        // the renewal's handshake made.
+                        chain = next.hash;
+                        peer_digest = next.digest;
+                        peer_expiry = next.expires_at;
+                        key_use = KeyUse::begin(session_bytes(&stats));
+                        failures = 0;
+                        renewals += 1;
+                        renew_at = Instant::now() + shared.tuning.renew_min_interval;
+                        shared.counters.rekeys.fetch_add(1, Ordering::Relaxed);
+                        shared.counters.renewed_inband.fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "ct-agent wrap: session {id} renewed its keys in-band (renewal {renewals}); {} open stream(s) keep running",
+                            stats.streams_open.load(Ordering::Relaxed)
+                        );
+                    }
+                }
+            }
+            message = renew::next(&mut port) => {
+                match message {
+                    RenewalIn::PeerCapable => peer_renews = true,
+                    RenewalIn::Message { kind: RenewalKind::Answer, seq: answered, body } => {
+                        // An answer to anything but the offer that is waiting is late: the
+                        // offer it belongs to was given up.
+                        let Some((_, initiator, _)) = offered.take_if(|(n, _, _)| *n == answered) else { continue };
+                        let installed = initiator.finish(&body).map_err(|e| e.to_string()).and_then(|(established, confirmation)| {
+                            // The provider answers with its grant, as in the handshake that
+                            // opened the session, and it is checked the same way.
+                            let peer = verify_grant_for_wrap_channel(
+                                &descriptor,
+                                &established.payload,
+                                &descriptor.holder,
+                                &descriptor.noise,
+                                &descriptor.mlkem,
+                                now_unix(),
+                            )
+                            .map_err(|e| format!("the provider's grant: {e}"))?;
+                            let next = Renewed { hash: established.handshake_hash, digest: peer.digest(), expires_at: peer.grant.base.expires_at };
+                            renewal.install_initiator(established, &confirmation).map_err(|e| e.to_string())?;
+                            Ok(next)
+                        });
+                        match installed {
+                            Ok(next) => moving = Some((next, Instant::now() + RENEWAL_TIMEOUT)),
+                            Err(reason) => {
+                                failures += 1;
+                                renew_at = Instant::now() + shared.tuning.renew_min_interval;
+                                eprintln!("ct-agent wrap: session {id}: key renewal failed ({reason}; attempt {failures} of {RENEWAL_ATTEMPTS})");
+                            }
+                        }
+                    }
+                    RenewalIn::Message { kind: RenewalKind::Refuse, seq: refused, body } => {
+                        if offered.take_if(|(n, _, _)| *n == refused).is_some() {
+                            failures += 1;
+                            renew_at = Instant::now() + shared.tuning.renew_min_interval;
+                            let why = body.first().map_or("?", |b| RenewalRefusal::from_byte(*b).label());
+                            eprintln!("ct-agent wrap: session {id}: the provider refused a key renewal ({why}; attempt {failures} of {RENEWAL_ATTEMPTS})");
+                        }
+                    }
+                    // Only this side offers.
+                    RenewalIn::Message { kind: RenewalKind::Offer, seq: theirs, .. } => {
+                        if let Some(p) = port.as_ref() {
+                            let _ = p.to_peer.send(Frame::Renewal { kind: RenewalKind::Refuse, seq: theirs, body: vec![RenewalRefusal::Other.as_byte()] });
+                        }
+                    }
                 }
             }
             _ = drain_tick.tick(), if draining.is_some() => {

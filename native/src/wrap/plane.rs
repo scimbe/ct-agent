@@ -86,8 +86,10 @@ pub struct Counters {
     pub sessions: AtomicU64,
     /// Sessions ended because the member's grant was revoked or expired.
     pub revoked: AtomicU64,
-    /// Sessions ended to be rebuilt with fresh keys.
+    /// Key changes: sessions ended to be rebuilt with fresh keys, and in-band renewals.
     pub rekeys: AtomicU64,
+    /// Of those: key changes inside a running session (in-band renewals). No stream noticed.
+    pub renewed_inband: AtomicU64,
     /// Of those: sessions that used up their rekey drain limit, so that the streams they
     /// still carried were reset (enforced on this side, or by the peer and seen here).
     pub drain_forced: AtomicU64,

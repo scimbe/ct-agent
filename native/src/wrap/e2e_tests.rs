@@ -237,6 +237,28 @@ async fn end_of(conn: &mut TcpStream, within: u64) -> Result<usize, std::io::Err
     tokio::time::timeout(Duration::from_secs(within), conn.read(&mut buf)).await.expect("the connection ended").map_err(|e| e.kind())
 }
 
+/// `tuning` for a side that does not renew keys in-band: on the wire, every `ct-agent` from
+/// before in-band renewal (it announces nothing and is sent no renewal frame).
+fn without_inband(tuning: Tuning) -> Tuning {
+    Tuning { inband: false, ..tuning }
+}
+
+/// Echo over `conn` until `until` says stop, one `chunk`-sized piece of a running pattern
+/// after the other; every byte that comes back is compared. Returns the bytes echoed. A
+/// byte lost, repeated or out of order anywhere, at a key change in particular, fails here.
+async fn echo_while(conn: &mut TcpStream, chunk: usize, pace: Duration, until: impl Fn(u64) -> bool) -> u64 {
+    let mut total = 0u64;
+    let mut got = vec![0u8; chunk];
+    while !until(total) {
+        let piece: Vec<u8> = (0..chunk as u64).map(|i| ((total + i) % 251) as u8 ^ ((total + i) >> 16) as u8).collect();
+        echo_on(conn, &piece, &mut got).await;
+        assert!(got == piece, "the echo differs somewhere in the {chunk} bytes after byte {total}");
+        total += chunk as u64;
+        tokio::time::sleep(pace).await;
+    }
+    total
+}
+
 fn pattern(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i % 251) as u8).collect()
 }
@@ -454,9 +476,11 @@ async fn a_listener_with_another_certificate_is_not_dialled_into() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_is_rebuilt_with_fresh_keys_and_the_next_stream_just_works() {
     let tuning = Tuning { rekey: RekeyPolicy { max_bytes: 200 * 1024, max_age: Duration::from_secs(3600) }, ..Tuning::default() };
+    // The provider renews in-band, this member does not (an older `wrap`): sessions are
+    // rebuilt as they always were.
     let rig = rig_with(tuning, false).await;
     let join = rig.member("alice", 3600).await;
-    let w = wrap_with(join, &rig.plane_url, tuning).await;
+    let w = wrap_with(join, &rig.plane_url, without_inband(tuning)).await;
     let payload = pattern(120 * 1024);
     for round in 1..=3u64 {
         // 240 KiB in both directions together: over the bound, with no stream open afterwards.
@@ -474,7 +498,9 @@ async fn a_session_is_rebuilt_with_fresh_keys_and_the_next_stream_just_works() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_open_at_the_key_bound_is_not_cut_and_new_streams_get_fresh_keys() {
     let tuning = Tuning { rekey: RekeyPolicy { max_bytes: 200 * 1024, max_age: Duration::from_secs(3600) }, ..Tuning::default() };
-    let rig = rig_with(tuning, false).await;
+    // The member renews in-band, the provider does not (an older `expose`): the session
+    // past its bound drains, as it did before in-band renewal existed.
+    let rig = rig_with(without_inband(tuning), false).await;
     let join = rig.member("alice", 3600).await;
     let w = wrap_with(join, &rig.plane_url, tuning).await;
     let chunk = pattern(160 * 1024);
@@ -531,6 +557,7 @@ async fn at_the_drain_time_limit_the_old_stream_is_reset_in_order_and_not_a_mome
     let tuning = Tuning {
         rekey: RekeyPolicy { max_bytes: 200 * 1024, max_age: Duration::from_secs(3600) },
         drain_max: DrainPolicy::for_tests(Duration::from_secs(3), u64::MAX),
+        inband: false,
         ..Tuning::default()
     };
     let rig = rig_with(tuning, false).await;
@@ -588,6 +615,7 @@ async fn at_the_drain_byte_limit_the_old_stream_is_reset_and_below_it_it_is_not(
     let tuning = Tuning {
         rekey: RekeyPolicy { max_bytes: 200 * 1024, max_age: Duration::from_secs(3600) },
         drain_max: DrainPolicy::for_tests(Duration::from_secs(3600), 600 * 1024),
+        inband: false,
         ..Tuning::default()
     };
     let rig = rig_with(tuning, false).await;
@@ -677,6 +705,232 @@ async fn the_accepting_side_enforces_the_drain_limit_on_a_member_that_does_not_m
     assert_eq!(w.counters.refused.load(Ordering::SeqCst), 0);
     let fresh = pattern(4096);
     assert!(echo_once(w.echo, &fresh).await.unwrap() == fresh, "the session with fresh keys serves");
+}
+
+/// Decision 29: a running stream is never cut by a key change. With both sides renewing
+/// in-band, one stream lives through many generations of keys on one session: no successor
+/// session, no drain, no reset, and every byte arrives once and in order. The drain limit
+/// is set far below the test's duration on purpose: it applies to nothing here, because no
+/// session drains.
+///
+/// Its counterpart is the next test: the same stream, the same bounds, a provider that does
+/// not renew in-band. There the stream is reset at the drain limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_stream_moves_to_fresh_keys_in_band_and_is_never_cut() {
+    let tuning = Tuning {
+        rekey: RekeyPolicy { max_bytes: u64::MAX, max_age: Duration::from_secs(2) },
+        drain_max: DrainPolicy::for_tests(Duration::from_secs(2), u64::MAX),
+        ..Tuning::default()
+    };
+    let rig = rig_with(tuning, false).await;
+    let join = rig.member("alice", 3600).await;
+    let w = wrap_with(join, &rig.plane_url, tuning).await;
+    let mut long = TcpStream::connect(w.echo).await.unwrap();
+    let renewed = |n: u64| w.counters.renewed_inband.load(Ordering::SeqCst) >= n && rig.shared.counters.renewed_inband.load(Ordering::SeqCst) >= n;
+    let started = Instant::now();
+    let total = echo_while(&mut long, 32 * 1024, Duration::from_millis(2), |_| renewed(4) || started.elapsed() > Duration::from_secs(40)).await;
+    assert!(renewed(4), "four key renewals within 40 s, got {} / {}", w.counters.renewed_inband.load(Ordering::SeqCst), rig.shared.counters.renewed_inband.load(Ordering::SeqCst));
+    assert!(started.elapsed() > Duration::from_secs(5), "the stream outlived the key bound (2 s) and the drain limit (2 s) several times");
+    assert!(total > 0);
+    // One session did all of it, on both sides.
+    assert_eq!(w.counters.established.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.shared.counters.established.load(Ordering::SeqCst), 1);
+    assert_eq!(w.counters.sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.shared.counters.sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(w.link.lock().unwrap().draining, 0);
+    // A new stream and a datagram flow use the same session, under the newest keys.
+    let small = pattern(4096);
+    assert!(echo_once(w.echo, &small).await.unwrap() == small);
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp.send_to(b"after four renewals", w.uecho).await.unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf[..n], b"after four renewals");
+    // The long stream ends when its user ends it, cleanly.
+    long.shutdown().await.unwrap();
+    let mut rest = Vec::new();
+    long.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(w.counters.established.load(Ordering::SeqCst), 1);
+    assert_eq!(w.counters.drain_forced.load(Ordering::SeqCst) + rig.shared.counters.drain_forced.load(Ordering::SeqCst), 0);
+    assert_eq!(w.stats.streams_cut.load(Ordering::SeqCst) + rig.shared.stats.streams_cut.load(Ordering::SeqCst), 0);
+    assert_eq!(w.counters.refused.load(Ordering::SeqCst) + rig.shared.counters.refused.load(Ordering::SeqCst), 0);
+    eventually("the service saw both connections end", 5, || rig.hits.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(rig.aborted.load(Ordering::SeqCst), 0, "the service saw no reset");
+    // Every in-band renewal is a key change, counted as one.
+    assert!(w.counters.rekeys.load(Ordering::SeqCst) >= 4);
+    assert_eq!(w.counters.rekeys.load(Ordering::SeqCst), w.counters.renewed_inband.load(Ordering::SeqCst));
+}
+
+/// The counterpart: a peer without the capability. The stream of the test above, the same
+/// key bound and drain limit, against a side that does not renew in-band (first an older
+/// provider, then an older member). The keys are renewed the old way, the stream stays on
+/// the session past its bound and is reset there at the drain limit, in order: a reset for
+/// the application and the service, counted on both sides, and new connections work. This is
+/// what in-band renewal removes, and it is what remains for peers that cannot do it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_a_peer_that_cannot_renew_in_band_the_stream_is_reset_at_the_drain_limit_in_order() {
+    let tuning = Tuning {
+        rekey: RekeyPolicy { max_bytes: u64::MAX, max_age: Duration::from_secs(2) },
+        drain_max: DrainPolicy::for_tests(Duration::from_secs(2), u64::MAX),
+        ..Tuning::default()
+    };
+    for (provider, member) in [(without_inband(tuning), tuning), (tuning, without_inband(tuning))] {
+        let rig = rig_with(provider, false).await;
+        let join = rig.member("alice", 3600).await;
+        let w = wrap_with(join, &rig.plane_url, member).await;
+        let mut long = TcpStream::connect(w.echo).await.unwrap();
+        let small = pattern(2048);
+        let mut back = vec![0u8; small.len()];
+        echo_on(&mut long, &small, &mut back).await;
+        assert!(back == small);
+        assert_eq!(end_of(&mut long, 20).await, Err(std::io::ErrorKind::ConnectionReset), "reset at the drain limit (provider renews: {})", provider.inband);
+        eventually("both sides count the forced end and the stream", 10, || {
+            w.counters.drain_forced.load(Ordering::SeqCst) == 1
+                && rig.shared.counters.drain_forced.load(Ordering::SeqCst) == 1
+                && w.stats.streams_cut.load(Ordering::SeqCst) == 1
+                && rig.shared.stats.streams_cut.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        eventually("the service saw its connection reset", 5, || rig.aborted.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(w.counters.renewed_inband.load(Ordering::SeqCst) + rig.shared.counters.renewed_inband.load(Ordering::SeqCst), 0);
+        assert!(w.counters.established.load(Ordering::SeqCst) >= 2, "the keys were renewed by a new session");
+        assert_eq!(w.counters.refused.load(Ordering::SeqCst), 0);
+        let fresh = pattern(4096);
+        assert!(echo_once(w.echo, &fresh).await.unwrap() == fresh, "the session with fresh keys serves");
+        let _ = w.stop.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(10), w.run).await;
+    }
+}
+
+/// The byte bound: keys are renewed in-band by what they carried, not only by their age,
+/// and the bound holds per key: use is counted from the last renewal on both sides, so
+/// neither the member's bound nor the provider's backstop at twice the bound is reached by
+/// a session that has carried many times the bound in total.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_are_renewed_in_band_at_the_byte_bound_and_use_counts_per_key() {
+    let bound = 2u64 << 20;
+    let tuning = Tuning {
+        rekey: RekeyPolicy { max_bytes: bound, max_age: Duration::from_secs(3600) },
+        renew_min_interval: Duration::from_millis(50),
+        ..Tuning::default()
+    };
+    let rig = rig_with(tuning, false).await;
+    let join = rig.member("alice", 3600).await;
+    let w = wrap_with(join, &rig.plane_url, tuning).await;
+    let mut long = TcpStream::connect(w.echo).await.unwrap();
+    // 12 MiB there and 12 MiB back: twelve times the bound, six times the backstop.
+    let total = echo_while(&mut long, 64 * 1024, Duration::from_millis(8), |sent| sent >= 12 << 20).await;
+    assert_eq!(total, 12 << 20);
+    let (member, provider) = (w.counters.renewed_inband.load(Ordering::SeqCst), rig.shared.counters.renewed_inband.load(Ordering::SeqCst));
+    assert!(member >= 6, "24 MiB at a bound of 2 MiB: at least six renewals, got {member}");
+    assert!(provider + 1 >= member && provider <= member, "both sides count the same renewals: {member} / {provider}");
+    assert_eq!(w.counters.established.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.shared.counters.established.load(Ordering::SeqCst), 1);
+    assert_eq!(w.link.lock().unwrap().draining, 0);
+    // The provider's backstop did not take the session out of service: a new stream opens.
+    let small = pattern(4096);
+    assert!(echo_once(w.echo, &small).await.unwrap() == small);
+    assert_eq!(w.stats.streams_cut.load(Ordering::SeqCst) + rig.shared.stats.streams_cut.load(Ordering::SeqCst), 0);
+    assert_eq!(w.stats.streams_refused.load(Ordering::SeqCst) + rig.shared.stats.streams_refused.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.aborted.load(Ordering::SeqCst), 0);
+}
+
+/// An idle session renews its keys by age as well, and what is opened afterwards runs
+/// under the newest keys of the same session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_session_renews_in_band_and_serves_afterwards() {
+    let tuning = Tuning { rekey: RekeyPolicy { max_bytes: u64::MAX, max_age: Duration::from_secs(1) }, renew_min_interval: Duration::from_millis(100), ..Tuning::default() };
+    let rig = rig_with(tuning, false).await;
+    let join = rig.member("alice", 3600).await;
+    let w = wrap_with(join, &rig.plane_url, tuning).await;
+    eventually("three renewals without a stream", 20, || {
+        w.counters.renewed_inband.load(Ordering::SeqCst) >= 3 && rig.shared.counters.renewed_inband.load(Ordering::SeqCst) >= 3
+    })
+    .await;
+    let small = pattern(4096);
+    assert!(echo_once(w.echo, &small).await.unwrap() == small);
+    assert_eq!(w.counters.established.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.shared.counters.established.load(Ordering::SeqCst), 1);
+}
+
+/// A provider that refuses renewals (here: it grants one per hour) does not leave a member
+/// on old keys, and does not cost it a stream either: after three refusals in a row the
+/// member renews the old way, with a new session, and the session past its bound drains
+/// within the drain limit, the stream on it untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_three_refused_renewals_the_member_falls_back_to_a_new_session_and_cuts_nothing() {
+    let member = Tuning {
+        rekey: RekeyPolicy { max_bytes: u64::MAX, max_age: Duration::from_secs(1) },
+        renew_min_interval: Duration::from_millis(100),
+        ..Tuning::default()
+    };
+    let provider = Tuning { renew_min_interval: Duration::from_secs(3600), ..member };
+    let rig = rig_with(provider, false).await;
+    let join = rig.member("alice", 3600).await;
+    let w = wrap_with(join, &rig.plane_url, member).await;
+    let mut long = TcpStream::connect(w.echo).await.unwrap();
+    let small = pattern(2048);
+    let mut back = vec![0u8; small.len()];
+    echo_on(&mut long, &small, &mut back).await;
+    // The first renewal is granted; the following ones are refused (too soon).
+    eventually("one renewal in-band, then a second session", 30, || {
+        w.counters.renewed_inband.load(Ordering::SeqCst) == 1 && w.counters.established.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    eventually("the first session drains", 5, || w.link.lock().unwrap().draining == 1).await;
+    // The stream that was open all along still works, on the session that drains.
+    for round in 0..3 {
+        echo_on(&mut long, &small, &mut back).await;
+        assert!(back == small, "round {round}");
+    }
+    assert!(echo_once(w.echo, &small).await.unwrap() == small, "a new stream runs on the new session");
+    assert_eq!(w.stats.streams_cut.load(Ordering::SeqCst) + rig.shared.stats.streams_cut.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.aborted.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.shared.counters.renewed_inband.load(Ordering::SeqCst), 1);
+}
+
+/// Found by gate G22 with an older member: a session the provider has put past its
+/// backstop (the member did not renew or move on) takes no new stream and ends when its last
+/// stream does. The end of that stream is the end of the provider's engine, and what the
+/// engine had written last must still reach the member: the stream's tail arrived cut short,
+/// as a transfer that looked complete, when the member was still sending (credit for what it
+/// received) at that moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_stream_of_a_session_past_the_backstop_arrives_to_its_last_byte() {
+    let provider = Tuning { rekey: RekeyPolicy { max_bytes: 100 * 1024, max_age: Duration::from_secs(3600) }, ..Tuning::default() };
+    let rig = rig_with(provider, false).await;
+    let join = rig.member("alice", 3600).await;
+    // An older member with the default key bound: it neither renews in-band nor moves on.
+    let w = wrap_with(join, &rig.plane_url, without_inband(Tuning::default())).await;
+    for round in 0..3 {
+        let mut conn = TcpStream::connect(w.echo).await.unwrap();
+        // Past twice the provider's bound, and long enough for the provider to notice.
+        let sent = echo_while(&mut conn, 64 * 1024, Duration::from_millis(40), |n| n >= 3 << 20).await;
+        assert_eq!(sent, 3 << 20);
+        // The tail: 4 MiB out, the member's end closed, and all of it expected back while
+        // the provider's engine ends behind its last frame.
+        let tail: Vec<u8> = (0..4usize << 20).map(|i| (i % 249) as u8 ^ (i >> 12) as u8).collect();
+        let (mut r, mut wr) = conn.split();
+        let mut back = Vec::with_capacity(tail.len());
+        let (written, read) = tokio::join!(
+            async {
+                wr.write_all(&tail).await?;
+                wr.shutdown().await
+            },
+            tokio::time::timeout(Duration::from_secs(60), r.read_to_end(&mut back))
+        );
+        written.unwrap();
+        read.expect("the stream ended").unwrap();
+        assert_eq!(back.len(), tail.len(), "round {round}: the tail came back completely");
+        assert!(back == tail, "round {round}");
+        // That was the session's last stream: the provider ended it for fresh keys, and
+        // the member builds the next one.
+        eventually("the provider ended the session past its backstop", 15, || rig.shared.counters.rekeys.load(Ordering::SeqCst) == round + 1).await;
+        eventually("the member has a new session", 15, || w.counters.established.load(Ordering::SeqCst) == round + 2).await;
+    }
+    assert_eq!(w.stats.streams_cut.load(Ordering::SeqCst) + rig.shared.stats.streams_cut.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.aborted.load(Ordering::SeqCst), 0);
 }
 
 /// G5: the hop is hybrid because the profile says so, not because the process was started

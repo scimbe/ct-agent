@@ -172,13 +172,17 @@ fn the_rekey_drain_limit_of_expose_and_wrap_its_sources_and_exit_code_64() {
     std::fs::write(&config, toml("")).unwrap();
     ok(&provider, &["expose", "init", "lab", "--config", config.to_str().unwrap()]);
     for (args, env, says) in [
-        (vec!["--rekey-drain-max-secs", "0"], vec![], "--rekey-drain-max-secs = \"0\": a rekey drain is never unbounded; allowed are 30 to 7200 seconds (default 600)"),
+        (vec!["--rekey-drain-max-secs", "0"], vec![], "--rekey-drain-max-secs = \"0\": a rekey drain is never unbounded; allowed are 30 to 7200 seconds (default 7200)"),
         (vec!["--rekey-drain-max-bytes", "unlimited"], vec![], "--rekey-drain-max-bytes = \"unlimited\": a rekey drain is never unbounded"),
         (vec!["--rekey-drain-max-secs", "7201"], vec![], "above the maximum of 7200 seconds"),
         (vec!["--rekey-drain-max-bytes", "1048575"], vec![], "below the minimum of 1048576 bytes"),
         (vec![], vec![("CT_REKEY_DRAIN_MAX_SECS", "0")], "CT_REKEY_DRAIN_MAX_SECS = \"0\": a rekey drain is never unbounded"),
         (vec![], vec![("CT_REKEY_DRAIN_MAX_BYTES", "256MiB")], "CT_REKEY_DRAIN_MAX_BYTES = \"256MiB\": not a whole number of bytes"),
         (vec!["--rekey-drain-max-secs", "60"], vec![("CT_REKEY_DRAIN_MAX_SECS", "0")], "CT_REKEY_DRAIN_MAX_SECS"),
+        // The key bound can be lowered, not raised or switched off; in-band renewal is on or off.
+        (vec![], vec![("CT_REKEY_MAX_SECS", "0")], "CT_REKEY_MAX_SECS = \"0\": a key bound is 10 to 3600 seconds"),
+        (vec![], vec![("CT_REKEY_MAX_BYTES", "2147483648")], "CT_REKEY_MAX_BYTES = \"2147483648\": a key bound is 1048576 to 1073741824 bytes"),
+        (vec![], vec![("CT_REKEY_INBAND", "maybe")], "CT_REKEY_INBAND = \"maybe\": `on` (default) or `off`"),
     ] {
         let mut full = vec!["expose", "run", "lab"];
         full.extend(args.iter());

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use ct_common::channel::{Direction, Rights};
 use ct_common::ctwrap::channel_id::{short_fingerprint, ServiceProto, WrapManifest};
+use ct_common::ctwrap::e2e::RekeyPolicy;
 use ct_common::ctwrap::drain::{self, DrainInputs, DrainSettings, CLI_DRAIN_MAX_BYTES, CLI_DRAIN_MAX_SECS, ENV_DRAIN_MAX_BYTES, ENV_DRAIN_MAX_SECS};
 use ct_common::ctwrap::grant::verify_grant_for_wrap_channel;
 use ct_common::ctwrap::invite::{create_invitation, InviteCode, RedeemRequest, RedemptionJournal, SignedWrapInvitation};
@@ -73,8 +74,11 @@ USAGE:
     status       What a running `expose` reports: sessions, streams, bytes, and the rekey
                  drain limit in effect with the source of each value.
     --rekey-drain-max-secs N, --rekey-drain-max-bytes N
-                 The rekey drain limit. Keys are renewed by building a new session; a stream
-                 that is open at that moment stays on the old session and finishes there.
+                 The rekey drain limit. Keys are renewed inside the running session (after
+                 1 GiB or 1 h per key); every stream keeps running and this limit applies
+                 to nothing. Only with a member that cannot do that (an older ct-agent, or
+                 CT_REKEY_INBAND=off on either side) are keys renewed by building a new
+                 session; a stream that is open at that moment stays on the old session.
                  It may do so for at most N seconds or N bytes, whichever comes first
                  (default 7200 seconds and 2147483648 bytes = 2 GiB; allowed 30 to 7200
                  seconds and 1048576 to 2147483648 bytes; never unlimited). At 80 %
@@ -173,9 +177,12 @@ USAGE:
                  --alias HOST=SERVICE adds the name a legacy client already uses (the
                  one its server's certificate is issued for) to the same block.
                  --rekey-drain-max-secs N, --rekey-drain-max-bytes N: the rekey drain
-                 limit. Keys are renewed by building a new session; a connection that is
-                 open at that moment stays on the old session for at most N seconds or N
-                 bytes, whichever comes first (default 7200 seconds and 2147483648 bytes;
+                 limit. Keys are renewed inside the running session (after 1 GiB or 1 h per
+                 key); every connection keeps running and this limit applies to nothing.
+                 Only with a provider that cannot do that (an older ct-agent, or
+                 CT_REKEY_INBAND=off on either side) are keys renewed by building a new
+                 session; a connection that is open at that moment stays on the old
+                 session for at most N seconds or N bytes, whichever comes first (default 7200 seconds and 2147483648 bytes;
                  allowed 30 to 7200 seconds and 1048576 to 2147483648 bytes; never
                  unlimited). At 80 % the log warns; at the limit the connections that
                  are left are reset and counted, and new ones use the fresh keys.
@@ -354,6 +361,78 @@ fn drain_settings(options: &DrainOptions, file: &RekeyConfig, env: impl Fn(&str)
     .map_err(|e| usage(e.to_string()))
 }
 
+/// Environment: `off` switches in-band key renewal off on this side (default `on`). The
+/// keys of a session are then renewed the way they were before in-band renewal existed.
+const ENV_REKEY_INBAND: &str = "CT_REKEY_INBAND";
+/// Environment: a key bound in seconds below the built-in one.
+const ENV_REKEY_MAX_SECS: &str = "CT_REKEY_MAX_SECS";
+/// Environment: a key bound in bytes below the built-in one.
+const ENV_REKEY_MAX_BYTES: &str = "CT_REKEY_MAX_BYTES";
+/// The shortest key bound that can be set, in seconds.
+const REKEY_MIN_SECS: u64 = 10;
+/// The smallest key bound that can be set, in bytes.
+const REKEY_MIN_BYTES: u64 = 1 << 20;
+
+/// When and how a session's keys are renewed: the bound, and whether in-band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RekeySettings {
+    policy: RekeyPolicy,
+    inband: bool,
+}
+
+impl RekeySettings {
+    fn describe(&self) -> String {
+        format!(
+            "{} s or {} bytes per key; {}",
+            self.policy.max_age.as_secs(),
+            self.policy.max_bytes,
+            if self.inband {
+                "renewed in-band with a peer that can (running streams continue), by a new session otherwise"
+            } else {
+                "in-band renewal off: renewed by a new session"
+            }
+        )
+    }
+
+    fn json(&self, counters: &Counters) -> serde_json::Value {
+        serde_json::json!({
+            "max_secs": self.policy.max_age.as_secs(),
+            "max_bytes": self.policy.max_bytes,
+            "inband": self.inband,
+            "renewed_inband": counters.renewed_inband.load(Ordering::Relaxed),
+        })
+    }
+
+    fn tuning(&self, drain: &DrainSettings) -> Tuning {
+        Tuning { rekey: self.policy, inband: self.inband, drain_max: drain.policy, ..Tuning::default() }
+    }
+}
+
+/// The key bound and the way keys are renewed, from the environment (`env`) over the
+/// built-in values. The bound can be lowered, never raised: the built-in one (1 GiB or 1 h)
+/// is the most one set of keys is used for. Anything that is set and not accepted is a
+/// configuration error (exit code 64) before anything is bound or dialled.
+fn rekey_settings(env: impl Fn(&str) -> Option<String>) -> Result<RekeySettings, (i32, String)> {
+    let default = RekeyPolicy::DEFAULT;
+    let bound = |key: &str, least: u64, most: u64, unit: &str| -> Result<u64, (i32, String)> {
+        match env(key) {
+            None => Ok(most),
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(n) if (least..=most).contains(&n) => Ok(n),
+                _ => Err(usage(format!("{key} = {raw:?}: a key bound is {least} to {most} {unit} (default {most}); it can be lowered, not raised or switched off"))),
+            },
+        }
+    };
+    let max_age = Duration::from_secs(bound(ENV_REKEY_MAX_SECS, REKEY_MIN_SECS, default.max_age.as_secs(), "seconds")?);
+    let max_bytes = bound(ENV_REKEY_MAX_BYTES, REKEY_MIN_BYTES, default.max_bytes, "bytes")?;
+    let inband = match env(ENV_REKEY_INBAND).as_deref().map(str::trim) {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(other) => return Err(usage(format!("{ENV_REKEY_INBAND} = {other:?}: `on` (default) or `off`"))),
+    };
+    Ok(RekeySettings { policy: RekeyPolicy { max_bytes, max_age }, inband })
+}
+
 /// The process environment, as [`drain_settings`] reads it. A value that is not UTF-8 is
 /// passed on as it can be shown, and is then not a number.
 fn process_env(key: &str) -> Option<String> {
@@ -372,6 +451,19 @@ fn drain_json(settings: &DrainSettings, stats: &FwdStats, counters: &Counters) -
         "forced_ends": counters.drain_forced.load(Ordering::Relaxed),
         "streams_reset": stats.streams_cut.load(Ordering::Relaxed),
     })
+}
+
+/// The line of `status` (text form) about key renewal.
+fn rekey_line(status: &serde_json::Value) -> Option<String> {
+    let r = status.get("rekey")?;
+    let n = |k: &str| r.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    Some(format!(
+        "key bound {} s or {} bytes; keys renewed in-band {} (in-band renewal {})",
+        n("max_secs"),
+        n("max_bytes"),
+        n("renewed_inband"),
+        if r.get("inband").and_then(serde_json::Value::as_bool).unwrap_or(false) { "on" } else { "off" }
+    ))
 }
 
 /// The line of `status` (text form) about the rekey drain limit.
@@ -583,6 +675,7 @@ fn stats_json(stats: &FwdStats, counters: &Counters) -> serde_json::Value {
         "refused": counters.refused.load(Ordering::Relaxed),
         "revoked": counters.revoked.load(Ordering::Relaxed),
         "rekeys": counters.rekeys.load(Ordering::Relaxed),
+        "rekeys_inband": counters.renewed_inband.load(Ordering::Relaxed),
         "redemptions": counters.redemptions.load(Ordering::Relaxed),
         "streams_total": stats.streams_total.load(Ordering::Relaxed),
         "streams_refused": stats.streams_refused.load(Ordering::Relaxed),
@@ -802,9 +895,12 @@ fn expose_status(args: &[String]) -> Outcome {
                     if s.get("observe").and_then(serde_json::Value::as_bool).unwrap_or(false) { ", observe mode" } else { "" }
                 );
                 println!(
-                    "  sessions now {}, established {}, refused {}, revoked {}, rebuilt for fresh keys {}; streams {}, bytes in {} out {}",
+                    "  sessions now {}, established {}, refused {}, revoked {}, key renewals {}; streams {}, bytes in {} out {}",
                     n("sessions"), n("established"), n("refused"), n("revoked"), n("rekeys"), n("streams_total"), n("bytes_in"), n("bytes_out")
                 );
+                if let Some(line) = rekey_line(&s) {
+                    println!("  {line}");
+                }
                 if let Some(line) = drain_line(&s) {
                     println!("  {line}");
                 }
@@ -825,6 +921,7 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>, dra
     // Before anything is probed, bound or published: a rekey drain limit that is not accepted
     // ends the command here, with exit code 64.
     let drain = drain_settings(drain_options, &state.config.rekey, process_env)?;
+    let rekey = rekey_settings(process_env)?;
     if let Some(pid) = running_pid(&dir) {
         return Err(usage(format!("{name} is already running (pid {pid})")));
     }
@@ -847,7 +944,7 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>, dra
     };
     let shared = Shared::new(state, observe).map_err(state_err)?;
     let (stop, stop_rx) = watch::channel(false);
-    let tuning = Tuning { drain_max: drain.policy, ..Tuning::default() };
+    let tuning = rekey.tuning(&drain);
     let running = session::start_expose(shared.clone(), tuning, stop_rx.clone())
         .await
         .map_err(|e| (EXIT_UNAVAILABLE, e.to_string()))?;
@@ -880,6 +977,7 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>, dra
         None => format!("published at {}", shared.state.config.plane_url()),
     };
     eprintln!("ct-agent expose: session listener {} (UDP), {store}{}", running.quic, if observe { ", OBSERVE MODE: no service is opened" } else { "" });
+    eprintln!("ct-agent expose: key renewal: {}", rekey.describe());
     eprintln!("ct-agent expose: rekey drain limit: {}", drain.describe());
     let status_dir = dir.clone();
     let status_shared = shared.clone();
@@ -912,6 +1010,7 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>, dra
                     map.insert("web_off".into(), web::killed(&status_dir).into());
                 }
                 map.insert("observe".into(), status_shared.observe.into());
+                map.insert("rekey".into(), rekey.json(&status_shared.counters));
                 map.insert("rekey_drain".into(), drain_json(&drain, &status_shared.stats, &status_shared.counters));
                 map.insert("updated".into(), now_unix().into());
             }
@@ -977,6 +1076,7 @@ async fn expose_quick(args: &[String]) -> Outcome {
     // Checked before a channel is created for it: with what the command line and the
     // environment say alone here, with the stored configuration again when it is served.
     drain_settings(&drain_options, &RekeyConfig::default(), process_env)?;
+    rekey_settings(process_env)?;
     // The service is the one positional, or, for a web application, the value of --web.
     let for_browsers = parsed.one("web")?.is_some();
     let named = match parsed.one("web")? {
@@ -1528,11 +1628,13 @@ async fn wrap_run(args: &[String]) -> Outcome {
     // Before anything is redeemed, bound or dialled: a rekey drain limit that is not accepted
     // ends the command here, with exit code 64.
     let drain = drain_settings(&DrainOptions::from(&args)?, &MemberConfig::load(&dir).map_err(state_err)?.rekey, process_env)?;
+    let rekey = rekey_settings(process_env)?;
     if let Some(pid) = running_pid(&dir) {
         return Err(usage(format!("{name} is already running (pid {pid})")));
     }
     let plane = PlaneClient::new(&join.cp_url, &join.channel).map_err(usage)?;
     eprintln!("{LICENCE_NOTICE}");
+    eprintln!("ct-agent wrap: key renewal: {}", rekey.describe());
     eprintln!("ct-agent wrap: rekey drain limit: {}", drain.describe());
     let (stop, stop_rx) = watch::channel(false);
     let signal_task = crate::task_guard::TaskGuard::spawn(async move {
@@ -1624,7 +1726,7 @@ async fn wrap_run(args: &[String]) -> Outcome {
         limits,
         stats: stats.clone(),
         counters: counters.clone(),
-        tuning: Tuning { drain_max: drain.policy, ..Tuning::default() },
+        tuning: rekey.tuning(&drain),
         link: link.clone(),
     };
     let status_dir = dir.clone();
@@ -1639,6 +1741,7 @@ async fn wrap_run(args: &[String]) -> Outcome {
                 map.insert("channel".into(), hex_encode(&channel.0).into());
                 map.insert("link".into(), serde_json::to_value(link).unwrap_or_default());
                 map.insert("entrances".into(), bound.clone().into());
+                map.insert("rekey".into(), rekey.json(&counters));
                 map.insert("rekey_drain".into(), drain_json(&drain, &stats, &counters));
                 map.insert("updated".into(), now_unix().into());
             }
@@ -1710,9 +1813,12 @@ fn wrap_status(args: &[String]) -> Outcome {
                 }
                 let n = |k: &str| s.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
                 println!(
-                    "  sessions established {}, refused {}, rebuilt for fresh keys {}; streams {}, bytes in {} out {}",
+                    "  sessions established {}, refused {}, key renewals {}; streams {}, bytes in {} out {}",
                     n("established"), n("refused"), n("rekeys"), n("streams_total"), n("bytes_in"), n("bytes_out")
                 );
+                if let Some(line) = rekey_line(&s) {
+                    println!("  {line}");
+                }
                 if let Some(line) = drain_line(&s) {
                     println!("  {line}");
                 }
@@ -2005,6 +2111,42 @@ mod tests {
     /// G8: the name a legacy client already uses can be pointed at the entrance. Before,
     /// `--hostname` wrote `<service>.<channel>.wrap.internal` only, a name no certificate
     /// of an unchanged server is issued for.
+    #[test]
+    fn the_key_bound_can_be_lowered_and_in_band_renewal_switched_off_and_nothing_else() {
+        let d = rekey_settings(env_of(&[])).unwrap();
+        assert_eq!(d, RekeySettings { policy: RekeyPolicy::DEFAULT, inband: true });
+        assert_eq!(d.policy.max_bytes, 1 << 30);
+        assert_eq!(d.policy.max_age, Duration::from_secs(3600));
+        let d = rekey_settings(env_of(&[("CT_REKEY_MAX_SECS", "10"), ("CT_REKEY_MAX_BYTES", "1048576"), ("CT_REKEY_INBAND", "off")])).unwrap();
+        assert_eq!(d, RekeySettings { policy: RekeyPolicy { max_bytes: 1 << 20, max_age: Duration::from_secs(10) }, inband: false });
+        assert!(rekey_settings(env_of(&[("CT_REKEY_INBAND", "on")])).unwrap().inband);
+        for (key, value) in [
+            ("CT_REKEY_MAX_SECS", "9"),
+            ("CT_REKEY_MAX_SECS", "3601"),
+            ("CT_REKEY_MAX_SECS", "0"),
+            ("CT_REKEY_MAX_SECS", ""),
+            ("CT_REKEY_MAX_SECS", "1h"),
+            ("CT_REKEY_MAX_BYTES", "1048575"),
+            ("CT_REKEY_MAX_BYTES", "1073741825"),
+            ("CT_REKEY_MAX_BYTES", "-1"),
+            ("CT_REKEY_INBAND", "0"),
+            ("CT_REKEY_INBAND", ""),
+            ("CT_REKEY_INBAND", "no"),
+        ] {
+            let (code, message) = rekey_settings(|k: &str| (k == key).then(|| value.to_string())).unwrap_err();
+            assert_eq!(code, EXIT_USAGE, "{key}={value}");
+            assert!(message.contains(key), "{message}");
+        }
+        let tuning = d.tuning(&drain_settings(&DrainOptions::default(), &RekeyConfig::default(), env_of(&[])).unwrap());
+        assert!(!tuning.inband);
+        assert_eq!(tuning.rekey.max_age, Duration::from_secs(10));
+        let counters = Counters::default();
+        counters.renewed_inband.store(3, Ordering::SeqCst);
+        let line = rekey_line(&serde_json::json!({ "rekey": RekeySettings { policy: RekeyPolicy::DEFAULT, inband: true }.json(&counters) })).unwrap();
+        assert_eq!(line, "key bound 3600 s or 1073741824 bytes; keys renewed in-band 3 (in-band renewal on)");
+        assert_eq!(rekey_line(&serde_json::json!({})), None, "the status file of an older agent has no such entry");
+    }
+
     #[test]
     fn an_alias_is_a_host_name_for_a_service_of_the_channel_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
