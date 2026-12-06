@@ -679,7 +679,7 @@ dependencies = [
 [[package]]
 name = "ct-client"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=2c938e40f4fc9546c850db47af9e327451958219#2c938e40f4fc9546c850db47af9e327451958219"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=1019be44f108812c18105a5a87ae7227dd27fd3c#1019be44f108812c18105a5a87ae7227dd27fd3c"
 dependencies = [
  "ct-common",
  "futures-util",
@@ -692,7 +692,7 @@ dependencies = [
 [[package]]
 name = "ct-common"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=2c938e40f4fc9546c850db47af9e327451958219#2c938e40f4fc9546c850db47af9e327451958219"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=1019be44f108812c18105a5a87ae7227dd27fd3c#1019be44f108812c18105a5a87ae7227dd27fd3c"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -715,7 +715,7 @@ dependencies = [
 [[package]]
 name = "ct-control-plane"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=2c938e40f4fc9546c850db47af9e327451958219#2c938e40f4fc9546c850db47af9e327451958219"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=1019be44f108812c18105a5a87ae7227dd27fd3c#1019be44f108812c18105a5a87ae7227dd27fd3c"
 dependencies = [
  "axum",
  "base64",
@@ -742,7 +742,7 @@ dependencies = [
 [[package]]
 name = "ct-dns"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=2c938e40f4fc9546c850db47af9e327451958219#2c938e40f4fc9546c850db47af9e327451958219"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=1019be44f108812c18105a5a87ae7227dd27fd3c#1019be44f108812c18105a5a87ae7227dd27fd3c"
 dependencies = [
  "axum",
  "hickory-resolver 0.26.3",
@@ -755,12 +755,11 @@ dependencies = [
 [[package]]
 name = "ct-edge"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=2c938e40f4fc9546c850db47af9e327451958219#2c938e40f4fc9546c850db47af9e327451958219"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=1019be44f108812c18105a5a87ae7227dd27fd3c#1019be44f108812c18105a5a87ae7227dd27fd3c"
 dependencies = [
  "axum",
  "ct-common",
  "futures-util",
- "hmac",
  "hyper",
  "hyper-util",
  "quinn",
@@ -3978,7 +3977,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

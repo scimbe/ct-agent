@@ -482,7 +482,12 @@ impl PlaneClient {
         if !(cp_url.starts_with("http://") || cp_url.starts_with("https://")) {
             return Err(format!("{cp_url:?} is not an http(s) URL"));
         }
-        crate::transport::install_crypto_provider();
+        // The process default must be the provider with this build's key-exchange policy. If
+        // another one got there first, a TLS client built here would silently run on that
+        // one: refuse instead of guessing.
+        if !ct_common::tls_provider::install_default() {
+            return Err("the process-wide TLS provider is not the one of this build (another was installed first); refusing to open a TLS connection on an unknown key-exchange policy".to_string());
+        }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .connect_timeout(Duration::from_secs(4))

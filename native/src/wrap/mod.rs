@@ -72,7 +72,9 @@ mod isolation {
             // path is this module, so both are taken out before the text is searched. What is
             // left is held to the same rule as every other file.
             let text = std::fs::read_to_string(&file).unwrap().replace("ct_agent_wasm::wrap::", "").replace("ctwrap_web_compat_tests", "");
-            if name == "channel_run/mod.rs" {
+            // Only where that file exists: this check lives in the strand of the native
+            // module and holds with and without the browser strand merged in.
+            if name == "channel_run/mod.rs" && src.join("channel_run/ctwrap_web_compat_tests.rs").exists() {
                 let raw = std::fs::read_to_string(&file).unwrap();
                 assert!(raw.contains("#[cfg(test)]\nmod ctwrap_web_compat_tests;"), "the compatibility test is test-only code");
             }

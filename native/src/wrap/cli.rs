@@ -78,7 +78,7 @@ ct-agent wrap -- reach the services of a channel on local ports
 
 USAGE:
     ct-agent wrap join <invite-code> [--name NAME] [--fingerprint XXXXX-XXXXX-XXXXX-XXXXX]
-    ct-agent wrap run <name> [--map SERVICE=PORT]... [--socks PORT] [--hostname]
+    ct-agent wrap run <name> [--map SERVICE=PORT]... [--socks PORT] [--hostname [--alias HOST=SERVICE]...]
     ct-agent wrap install <name> [the options of run] [--no-start]
     ct-agent wrap uninstall <name>
     ct-agent wrap status [<name>] [--json]
@@ -93,6 +93,8 @@ USAGE:
                  --socks adds a SOCKS5 port that takes `<service>.<name>.wrap.internal`
                  (a PAC file is written next to the state). --hostname adds these names to
                  the hosts file for the time `run` is up.
+                 --alias HOST=SERVICE adds the name a legacy client already uses (the
+                 one its server's certificate is issued for) to the same block.
     install      Run `wrap run` as a systemd user service.
     doctor       Check state, grant, manifest pin, revocation list and a full handshake.
 
@@ -616,7 +618,38 @@ fn expose_remove(args: &[String]) -> Outcome {
     }
     std::fs::remove_dir_all(&dir).map_err(state_err)?;
     println!("channel {name} removed");
+    leave_no_residue(&dir);
     Ok(())
+}
+
+/// After the directory `removed` of a channel is gone: take away what only existed to hold
+/// it. The directories above it, as far as they are empty; and, if ct-wrap was the only
+/// thing this state directory was ever used for (nothing is left in it but the event log),
+/// the event log and a default state directory too. Anything else in there is not ct-wrap's
+/// and stays, and so does the event log then. Nothing may log an event after this.
+fn leave_no_residue(removed: &Path) {
+    let Ok(root) = state::root() else { return };
+    let Some(state_dir) = root.parent().map(Path::to_path_buf) else { return };
+    // `remove_dir` only removes an empty directory: that is the check.
+    if let Some(kind) = removed.parent().filter(|k| k.starts_with(&root)) {
+        let _ = std::fs::remove_dir(kind);
+    }
+    if std::fs::remove_dir(&root).is_err() && root.exists() {
+        return;
+    }
+    let ring = [crate::events::EVENTS_RING_FILE.to_string(), format!("{}.1", crate::events::EVENTS_RING_FILE)];
+    let Ok(entries) = std::fs::read_dir(&state_dir) else { return };
+    let names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    if names.is_empty() || names.iter().any(|n| !ring.contains(n)) {
+        return;
+    }
+    for name in &names {
+        let _ = std::fs::remove_file(state_dir.join(name));
+    }
+    println!("this was the last ct-wrap channel in {}: its event log is removed with it", state_dir.display());
+    if crate::events::configured_state_dir().is_none() {
+        let _ = std::fs::remove_dir(&state_dir);
+    }
 }
 
 // ---- wrap -----------------------------------------------------------------------------
@@ -769,7 +802,37 @@ fn entrances(manifest: &WrapManifest, maps: &[String]) -> Result<Vec<(String, Pr
 }
 
 const RUN_FLAGS: [&str; 2] = ["hostname", "no-start"];
-const RUN_VALUES: [&str; 2] = ["map", "socks"];
+const RUN_VALUES: [&str; 3] = ["map", "socks", "alias"];
+
+/// `--alias HOST=SERVICE`: the name a legacy client already uses for a service (the one in
+/// its configuration, the one the server's certificate is issued for). With `--hostname` it
+/// is pointed at 127.0.0.1 next to `<service>.<channel>.wrap.internal`, so the unchanged
+/// client reaches the entrance under the name it verifies the certificate against.
+///
+/// A host name only: letters, digits, '-' and '.', no empty label, at most 253 characters.
+/// `localhost` and names under it are refused -- the system resolves those itself, and a
+/// hosts line for them changes what every other program on this machine means by them.
+fn aliases(manifest: &WrapManifest, given: &[String]) -> Result<Vec<String>, String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for a in given {
+        let (host, service) = a.split_once('=').ok_or_else(|| format!("--alias {a:?}: expected HOSTNAME=SERVICE"))?;
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let label_ok = |l: &str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if host.is_empty() || host.len() > 253 || !host.split('.').all(label_ok) || host.parse::<std::net::IpAddr>().is_ok() {
+            return Err(format!("--alias {a:?}: {host:?} is not a host name"));
+        }
+        if host == "localhost" || host.ends_with(".localhost") {
+            return Err(format!("--alias {a:?}: {host:?} is this machine's own name and stays what it is"));
+        }
+        if !manifest.body.services.iter().any(|s| s.name == service) {
+            return Err(format!("--alias {a:?}: the channel has no service {service:?}"));
+        }
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    Ok(hosts)
+}
 
 /// Removes the hosts block when `wrap run` ends, however it ends.
 struct HostsBlock {
@@ -857,8 +920,13 @@ async fn wrap_run(args: &[String]) -> Outcome {
         bound.push(serde_json::json!({ "service": "*", "proto": "socks5", "addr": addr.to_string() }));
         guards.push(guard);
     }
+    let aliased = aliases(&manifest, args.all("alias")).map_err(usage)?;
+    if !aliased.is_empty() && !args.flag("hostname") {
+        return Err(usage("--alias names a host in the hosts file and needs --hostname"));
+    }
     let _hosts = if args.flag("hostname") {
-        let hosts: Vec<String> = manifest.body.services.iter().map(|s| format!("{}.{suffix}", s.name)).collect();
+        let mut hosts: Vec<String> = manifest.body.services.iter().map(|s| format!("{}.{suffix}", s.name)).collect();
+        hosts.extend(aliased);
         let block = HostsBlock { path: ingress::hosts_path(), backup: dir.join("hosts.backup"), name: name.clone() };
         ingress::hosts_add(&block.path, &block.backup, &name, &hosts)
             .map_err(|e| (EXIT_STATE, format!("--hostname: {e} (the hosts file needs root; SOCKS with --socks needs none)")))?;
@@ -946,6 +1014,16 @@ fn wrap_status(args: &[String]) -> Outcome {
                     link.get("state").and_then(serde_json::Value::as_str).unwrap_or("?"),
                     link.get("detail").and_then(serde_json::Value::as_str).unwrap_or("")
                 );
+                let text = |key: &str| link.get(key).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                if !text("hop_key_exchange").is_empty() {
+                    println!(
+                        "  hop: {} (required), path {}; end to end: {}; sessions finishing old streams: {}",
+                        text("hop_key_exchange"),
+                        text("path"),
+                        ct_common::ctwrap::e2e::SUITE_NAME,
+                        link.get("draining").and_then(serde_json::Value::as_u64).unwrap_or(0)
+                    );
+                }
                 for e in s.get("entrances").and_then(serde_json::Value::as_array).into_iter().flatten() {
                     println!(
                         "  {} ({}) on {}",
@@ -1104,9 +1182,10 @@ fn wrap_remove(args: &[String]) -> Outcome {
             return Err((EXIT_STATE, format!("the hosts file still has this channel's entries: {e}")));
         }
     }
-    let _ = remove_unit(name);
+    let _ = remove_unit(name, &dir);
     std::fs::remove_dir_all(&dir).map_err(state_err)?;
     println!("{name} removed");
+    leave_no_residue(&dir);
     Ok(())
 }
 
@@ -1158,12 +1237,31 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
     }
 }
 
-fn remove_unit(name: &str) -> Outcome {
+/// In the directory of a joined channel: the directories `install` had to create for the
+/// unit, one per line, outermost first. `uninstall` removes exactly these again, if empty.
+const UNIT_DIRS_CREATED: &str = "unit-dirs-created";
+
+/// The ancestors of `dir` (and `dir`) that do not exist, outermost first.
+fn missing_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut missing: Vec<PathBuf> = dir.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
+    missing.reverse();
+    missing
+}
+
+fn remove_unit(name: &str, join_dir: &Path) -> Outcome {
     let path = unit_dir()?.join(unit_name(name));
     if path.exists() {
         let _ = systemctl(&["disable", "--now", &unit_name(name)]);
         std::fs::remove_file(&path).map_err(state_err)?;
         let _ = systemctl(&["daemon-reload"]);
+    }
+    let record = join_dir.join(UNIT_DIRS_CREATED);
+    if let Ok(created) = std::fs::read_to_string(&record) {
+        // Innermost first; a directory somebody else uses by now is not empty and stays.
+        for dir in created.lines().rev().filter(|l| !l.is_empty()) {
+            let _ = std::fs::remove_dir(dir);
+        }
+        let _ = std::fs::remove_file(&record);
     }
     Ok(())
 }
@@ -1179,6 +1277,11 @@ fn wrap_install(args: &[String]) -> Outcome {
     let options: Vec<String> = args.iter().filter(|a| **a != name && a.as_str() != "--no-start").cloned().collect();
     let exe = std::env::current_exe().map_err(state_err)?;
     let units = unit_dir()?;
+    let created = missing_dirs(&units);
+    if !created.is_empty() && !dir.join(UNIT_DIRS_CREATED).exists() {
+        let lines: Vec<String> = created.iter().map(|d| d.to_string_lossy().into_owned()).collect();
+        write_durable(&dir.join(UNIT_DIRS_CREATED), lines.join("\n").as_bytes()).map_err(state_err)?;
+    }
     std::fs::create_dir_all(&units).map_err(state_err)?;
     let path = units.join(unit_name(&name));
     let state_dir = std::env::var("CT_AGENT_STATE_DIR").ok().filter(|v| !v.is_empty());
@@ -1202,8 +1305,8 @@ fn wrap_install(args: &[String]) -> Outcome {
 fn wrap_uninstall(args: &[String]) -> Outcome {
     let args = Args::parse(args, &[], &[])?;
     let name = args.name("wrap uninstall")?;
-    state::join_dir(name).map_err(state_err)?;
-    remove_unit(name)?;
+    let dir = state::join_dir(name).map_err(state_err)?;
+    remove_unit(name, &dir)?;
     println!("{} removed", unit_name(name));
     Ok(())
 }
@@ -1214,6 +1317,30 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// G8: the name a legacy client already uses can be pointed at the entrance. Before,
+    /// `--hostname` wrote `<service>.<channel>.wrap.internal` only, a name no certificate
+    /// of an unchanged server is issued for.
+    #[test]
+    fn an_alias_is_a_host_name_for_a_service_of_the_channel_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = ExposeConfig::from_toml("listen = \"127.0.0.1:0\"\nadvertise = [\"127.0.0.1:1\"]\n[[service]]\nname = \"web\"\ntarget = \"127.0.0.1:8443\"\n").unwrap();
+        let state = ExposeState::create(tmp.path(), config).unwrap();
+        let manifest = WrapManifest::decode(&state.manifest_bytes().unwrap()).unwrap();
+        assert_eq!(manifest.body.services.len(), 1);
+        let ok = aliases(&manifest, &strings(&["Legacy-Web.Example.TEST.=web", "intranet=web", "legacy-web.example.test=web"])).unwrap();
+        assert_eq!(ok, strings(&["legacy-web.example.test", "intranet"]), "lower case, no trailing dot, once");
+        for bad in [
+            "web", "=web", "legacy.example.test=db", "localhost=web", "x.localhost=web", "127.0.0.1=web", "::1=web",
+            "a b=web", "a\tb=web", "evil\n10.0.0.1 bank.example=web", "-a.test=web", "a-.test=web", "a..test=web", "a_b.test=web", "#x=web",
+        ] {
+            assert!(aliases(&manifest, &strings(&[bad])).is_err(), "{bad:?} must be refused");
+        }
+        assert!(aliases(&manifest, &[format!("{}.test=web", "a".repeat(64))]).is_err());
+        // What reaches the hosts file is a block of plain `127.0.0.1 name` lines.
+        let text = ingress::with_block("127.0.0.1 localhost\n", "lab", &ok);
+        assert_eq!(text, "127.0.0.1 localhost\n# ct-wrap begin lab\n127.0.0.1 legacy-web.example.test\n127.0.0.1 intranet\n# ct-wrap end lab\n");
     }
 
     #[test]

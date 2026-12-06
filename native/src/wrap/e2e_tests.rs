@@ -71,18 +71,27 @@ async fn rig_with(tuning: Tuning, observe: bool) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let (tcp_port, udp_port) = services(hits.clone()).await;
-    let (quic, http) = free_ports();
-    let config = ExposeConfig::from_toml(&format!(
-        "listen = \"127.0.0.1:{quic}\"\nadvertise = [\"127.0.0.1:{quic}\"]\nplane_listen = \"127.0.0.1:{http}\"\n\
-         plane_url = \"http://127.0.0.1:{http}\"\n[[service]]\nname = \"echo\"\ntarget = \"127.0.0.1:{tcp_port}\"\nport = 0\n\
-         [[service]]\nname = \"uecho\"\nproto = \"udp\"\ntarget = \"127.0.0.1:{udp_port}\"\nport = 0\n"
-    ))
-    .unwrap();
-    let state = ExposeState::create(&tmp.path().join("expose"), config).unwrap();
-    let shared = Shared::new(state, observe).unwrap();
-    let (stop, stop_rx) = watch::channel(false);
-    let running = start_expose(shared.clone(), tuning, stop_rx).await.unwrap();
-    Rig { tmp, shared, running: Some(running), _stop: stop, hits, plane_url: format!("http://127.0.0.1:{http}") }
+    // A port that was free when it was looked up can be another test's a moment later (the
+    // channel's addresses are part of its signed manifest, so they are chosen before the
+    // listeners exist). That is a property of this rig, not of `expose`: choose again.
+    for attempt in 1..=8 {
+        let (quic, http) = free_ports();
+        let config = ExposeConfig::from_toml(&format!(
+            "listen = \"127.0.0.1:{quic}\"\nadvertise = [\"127.0.0.1:{quic}\"]\nplane_listen = \"127.0.0.1:{http}\"\n\
+             plane_url = \"http://127.0.0.1:{http}\"\n[[service]]\nname = \"echo\"\ntarget = \"127.0.0.1:{tcp_port}\"\nport = 0\n\
+             [[service]]\nname = \"uecho\"\nproto = \"udp\"\ntarget = \"127.0.0.1:{udp_port}\"\nport = 0\n"
+        ))
+        .unwrap();
+        let state = ExposeState::create(&tmp.path().join(format!("expose-{attempt}")), config).unwrap();
+        let shared = Shared::new(state, observe).unwrap();
+        let (stop, stop_rx) = watch::channel(false);
+        match start_expose(shared.clone(), tuning, stop_rx).await {
+            Ok(running) => return Rig { tmp, shared, running: Some(running), _stop: stop, hits, plane_url: format!("http://127.0.0.1:{http}") },
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => eprintln!("rig: {e}; choosing other ports (attempt {attempt})"),
+            Err(e) => panic!("expose does not start: {e}"),
+        }
+    }
+    panic!("no free port pair in eight attempts");
 }
 
 async fn rig() -> Rig {
@@ -190,6 +199,14 @@ async fn echo_once(addr: SocketAddr, payload: &[u8]) -> std::io::Result<Vec<u8>>
     let mut got = Vec::new();
     c.read_to_end(&mut got).await?;
     Ok(got)
+}
+
+/// Send `payload` on an open connection and read as many bytes back, both at once.
+async fn echo_on(conn: &mut TcpStream, payload: &[u8], got: &mut [u8]) {
+    let (mut r, mut w) = conn.split();
+    let (sent, read) = tokio::join!(w.write_all(payload), r.read_exact(got));
+    sent.unwrap();
+    read.unwrap();
 }
 
 fn pattern(n: usize) -> Vec<u8> {
@@ -421,6 +438,121 @@ async fn a_session_is_rebuilt_with_fresh_keys_and_the_next_stream_just_works() {
     assert!(w.counters.rekeys.load(Ordering::SeqCst) + rig.shared.counters.rekeys.load(Ordering::SeqCst) >= 3);
     eventually("four sessions on the accepting side", 5, || rig.shared.counters.established.load(Ordering::SeqCst) == 4).await;
     assert_eq!(w.counters.refused.load(Ordering::SeqCst), 0);
+}
+
+/// G7/G16: a stream that is open when the session reaches its key bound is not cut. The
+/// member builds a session with fresh keys for every new stream; the old one carries its
+/// stream to that stream's own end. Before, the bound ended the session with every stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_open_at_the_key_bound_is_not_cut_and_new_streams_get_fresh_keys() {
+    let tuning = Tuning { rekey: RekeyPolicy { max_bytes: 200 * 1024, max_age: Duration::from_secs(3600) }, ..Tuning::default() };
+    let rig = rig_with(tuning, false).await;
+    let join = rig.member("alice", 3600).await;
+    let w = wrap_with(join, &rig.plane_url, tuning).await;
+    let chunk = pattern(160 * 1024);
+    let mut long = TcpStream::connect(w.echo).await.unwrap();
+    let mut got = vec![0u8; chunk.len()];
+    // 320 KiB in both directions together over one stream: past the bound, the stream open.
+    echo_on(&mut long, &chunk, &mut got).await;
+    assert!(got == chunk);
+    eventually("a second session exists while the first still carries the stream", 10, || {
+        w.counters.established.load(Ordering::SeqCst) == 2 && w.counters.sessions.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    eventually("status shows the draining session", 5, || w.link.lock().unwrap().draining == 1).await;
+    assert_eq!(w.counters.rekeys.load(Ordering::SeqCst), 0, "the old session has not ended");
+    // The old stream keeps working, far past the bound, in both directions ...
+    for round in 0..4 {
+        echo_on(&mut long, &chunk, &mut got).await;
+        assert!(got == chunk, "round {round} on the stream that was open at the bound");
+    }
+    // ... while a new stream runs over the new session.
+    let small = pattern(4096);
+    assert!(echo_once(w.echo, &small).await.unwrap() == small);
+    assert_eq!(w.counters.sessions.load(Ordering::SeqCst), 2);
+    assert_eq!(rig.shared.counters.sessions.load(Ordering::SeqCst), 2);
+    // The stream ends when its user ends it; then, and only then, the old session goes.
+    long.shutdown().await.unwrap();
+    let mut rest = Vec::new();
+    long.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty());
+    eventually("the drained session is gone on both sides", 10, || {
+        w.counters.sessions.load(Ordering::SeqCst) == 1
+            && rig.shared.counters.sessions.load(Ordering::SeqCst) == 1
+            && w.counters.rekeys.load(Ordering::SeqCst) == 1
+            && rig.shared.counters.rekeys.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(w.link.lock().unwrap().draining, 0);
+    assert_eq!(w.counters.refused.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.hits.load(Ordering::SeqCst), 2, "two connections reached the service: the long one and the small one");
+}
+
+/// A bound on draining, where one is configured, is kept: the stream that outlives it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_configured_drain_time_bounds_how_long_an_old_session_lives() {
+    let tuning = Tuning {
+        rekey: RekeyPolicy { max_bytes: 200 * 1024, max_age: Duration::from_secs(3600) },
+        drain_max: Some(Duration::from_secs(2)),
+        ..Tuning::default()
+    };
+    let rig = rig_with(tuning, false).await;
+    let join = rig.member("alice", 3600).await;
+    let w = wrap_with(join, &rig.plane_url, tuning).await;
+    let chunk = pattern(160 * 1024);
+    let mut long = TcpStream::connect(w.echo).await.unwrap();
+    let mut got = vec![0u8; chunk.len()];
+    echo_on(&mut long, &chunk, &mut got).await;
+    eventually("the successor is up", 10, || w.counters.established.load(Ordering::SeqCst) == 2).await;
+    eventually("the old session ended at its drain bound", 10, || {
+        w.counters.sessions.load(Ordering::SeqCst) == 1 && w.counters.rekeys.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let mut rest = Vec::new();
+    let _ = long.read_to_end(&mut rest).await;
+    assert!(rest.is_empty(), "the stream of the ended session is closed");
+    let small = pattern(4096);
+    assert!(echo_once(w.echo, &small).await.unwrap() == small, "the successor serves");
+}
+
+/// G5: the hop is hybrid because the profile says so, not because the process was started
+/// with CT_TLS_PQ_ONLY. A client that offers only classical groups gets no handshake from
+/// `expose`; the status of a connected `wrap` names the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hop_is_hybrid_or_there_is_none_and_status_names_it() {
+    assert!(!ct_common::tls_provider::pq_only(), "this test is about the default environment");
+    let rig = rig().await;
+    let dial = |provider: rustls::crypto::CryptoProvider| {
+        let (addr, cert) = (rig.quic(), rig.cert());
+        async move {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert).unwrap();
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let config = quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap()));
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(config);
+            endpoint.connect(addr, "localhost").unwrap().await.map(|c| c.close(0u32.into(), b"")).map_err(|e| e.to_string())
+        }
+    };
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    let classical = rustls::crypto::CryptoProvider { kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1], ..default_provider() };
+    let hybrid = rustls::crypto::CryptoProvider { kx_groups: vec![kx_group::X25519MLKEM768], ..default_provider() };
+    let refused = dial(classical).await.expect_err("a classical-only client must not complete the hop handshake");
+    assert!(refused.contains("handshake") || refused.contains("crypto") || refused.contains("peer"), "{refused}");
+    dial(hybrid).await.expect("the hybrid client completes the hop handshake");
+
+    let join = rig.member("alice", 3600).await;
+    let w = wrap_with(join, &rig.plane_url, Tuning::default()).await;
+    eventually("connected", 10, || w.link.lock().unwrap().state == "connected").await;
+    let link = w.link.lock().unwrap().clone();
+    assert_eq!(link.hop_key_exchange, "X25519MLKEM768");
+    assert_eq!(link.path, "direct");
+    let shown = serde_json::to_value(&link).unwrap();
+    assert_eq!(shown["hop_key_exchange"], "X25519MLKEM768");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

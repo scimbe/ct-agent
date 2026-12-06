@@ -301,28 +301,44 @@ pub fn loopback_trust_hint(target: &ServiceTarget) -> Option<&'static str> {
     LOOPBACK_TRUST_PORTS.iter().find(|(port, _)| *port == target.port).map(|(_, why)| *why)
 }
 
-/// Ask the service itself where that is possible without changing anything: a Redis that
-/// answers `PING` with `+PONG` has no password for loopback clients; a memcached that answers
-/// `version` is open by design. `Some(finding)` is a confirmed open service, `None` means not
-/// confirmed (closed, something else, or no answer within a second).
+/// Ask the service itself, where that is possible without changing anything, on whatever
+/// port it listens: the answer decides, not the port number. A Redis that answers `PING`
+/// with `+PONG` has no password for loopback clients; a memcached that answers `version` is
+/// open by design. `Some(finding)` is a confirmed open service, `None` means not confirmed
+/// (closed, protected, something else, or no answer in time).
+///
+/// A service that speaks first (SSH, SMTP, MySQL, ...) is neither of the two and gets no
+/// byte from here. One that waits gets the line `PING`, which is a no-op in both protocols
+/// and a syntax error in the others that read lines.
 pub async fn probe_loopback_trust(target: &ServiceTarget) -> Option<String> {
     if !target.is_loopback_literal() || target.proto != Proto::Tcp {
         return None;
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (probe, expect, finding): (&[u8], &[u8], &str) = match target.port {
-        6379 => (b"PING\r\n", b"+PONG", "Redis answers PING without a password"),
-        11211 => (b"version\r\n", b"VERSION", "memcached answers without authentication"),
-        _ => return None,
-    };
+    const STEP: Duration = Duration::from_millis(700);
     let exchange = async {
         let mut stream = dial_tcp(target, TargetPolicy::default(), Duration::from_secs(1)).await.ok()?;
-        stream.write_all(probe).await.ok()?;
-        let mut buf = [0u8; 16];
-        let n = stream.read(&mut buf).await.ok()?;
-        buf[..n].starts_with(expect).then(|| finding.to_string())
+        let mut buf = [0u8; 64];
+        // Who speaks first? Redis and memcached wait for the client.
+        if let Ok(read) = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await {
+            let _ = read;
+            return None;
+        }
+        stream.write_all(b"PING\r\n").await.ok()?;
+        let n = tokio::time::timeout(STEP, stream.read(&mut buf)).await.ok()?.ok()?;
+        if buf[..n].starts_with(b"+PONG") {
+            return Some(format!("Redis on port {} answers PING without a password", target.port));
+        }
+        if !buf[..n].starts_with(b"ERROR") {
+            // `-NOAUTH`, `-DENIED`, an HTTP 400, silence: not an open Redis, not a memcached.
+            return None;
+        }
+        // The text protocol of memcached says ERROR to an unknown command and nothing else.
+        stream.write_all(b"version\r\n").await.ok()?;
+        let n = tokio::time::timeout(STEP, stream.read(&mut buf)).await.ok()?.ok()?;
+        buf[..n].starts_with(b"VERSION ").then(|| format!("memcached on port {} answers without authentication", target.port))
     };
-    tokio::time::timeout(Duration::from_secs(1), exchange).await.ok().flatten()
+    tokio::time::timeout(Duration::from_secs(3), exchange).await.ok().flatten()
 }
 
 #[cfg(test)]
@@ -462,21 +478,70 @@ mod tests {
         assert!(loopback_trust_hint(&t("127.0.0.1", 5432, Proto::Udp)).is_none());
     }
 
-    #[tokio::test]
-    async fn the_probe_confirms_an_open_redis_and_stays_silent_otherwise() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // The probe keys on the port, so the fake Redis must sit on 6379. Skip if it is taken.
-        let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:6379").await else { return };
-        let server = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 16];
-            let _ = s.read(&mut buf).await;
-            let _ = s.write_all(b"+PONG\r\n").await;
+    /// A line-based fake on a free port: answers each received line with `answer(line)`.
+    /// `greeting` is sent first if there is one. Returns the port and the lines it received.
+    async fn fake_service(greeting: &'static [u8], answer: fn(&str) -> &'static [u8]) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener.accept().await else { return };
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = s.into_split();
+                    let _ = w.write_all(greeting).await;
+                    let mut lines = tokio::io::BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let reply = answer(&line);
+                        log.lock().unwrap().push(line);
+                        let _ = w.write_all(reply).await;
+                    }
+                });
+            }
         });
-        let target = ServiceTarget { name: "r".into(), proto: Proto::Tcp, host: "127.0.0.1".into(), port: 6379 };
-        assert!(probe_loopback_trust(&target).await.unwrap().contains("Redis"));
-        server.await.unwrap();
-        let other = ServiceTarget { name: "r".into(), proto: Proto::Tcp, host: "127.0.0.1".into(), port: 22 };
-        assert!(probe_loopback_trust(&other).await.is_none());
+        (port, seen)
+    }
+
+    fn at(port: u16) -> ServiceTarget {
+        ServiceTarget { name: "s".into(), proto: Proto::Tcp, host: "127.0.0.1".into(), port }
+    }
+
+    /// G12: the probe asks the service, on any port. It used to look only at 6379 and 11211,
+    /// so a Redis on 6380 or a memcached on 11212 went unreported.
+    #[tokio::test]
+    async fn the_probe_finds_an_open_redis_and_memcached_on_any_port() {
+        let (redis, _) = fake_service(b"", |l| if l == "PING" { b"+PONG\r\n" } else { b"-ERR unknown command\r\n" }).await;
+        assert!(![6379, 11211].contains(&redis));
+        let found = probe_loopback_trust(&at(redis)).await.expect("the open Redis is found by its answer");
+        assert!(found.contains("Redis") && found.contains(&redis.to_string()), "{found}");
+
+        let (memcached, seen) = fake_service(b"", |l| if l == "version" { b"VERSION 1.6.21\r\n" } else { b"ERROR\r\n" }).await;
+        let found = probe_loopback_trust(&at(memcached)).await.expect("the memcached is found by its answer");
+        assert!(found.contains("memcached") && found.contains(&memcached.to_string()), "{found}");
+        assert_eq!(*seen.lock().unwrap(), vec!["PING".to_string(), "version".to_string()], "two read-only lines, nothing else");
+    }
+
+    #[tokio::test]
+    async fn the_probe_reports_nothing_it_has_not_seen_and_sends_nothing_to_a_service_that_speaks_first() {
+        // A Redis with a password.
+        let (protected, _) = fake_service(b"", |_| b"-NOAUTH Authentication required.\r\n").await;
+        assert!(probe_loopback_trust(&at(protected)).await.is_none());
+        // Something that says ERROR to everything is not a memcached.
+        let (other, _) = fake_service(b"", |_| b"ERROR\r\n").await;
+        assert!(probe_loopback_trust(&at(other)).await.is_none());
+        // A service with a banner (SSH, SMTP, MySQL): no byte is sent to it.
+        let (ssh, seen) = fake_service(b"SSH-2.0-OpenSSH_9.6\r\n", |_| b"+PONG\r\n").await;
+        assert!(probe_loopback_trust(&at(ssh)).await.is_none());
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent to the service that spoke first");
+        // Silence, a closed port, UDP, a target that is not loopback.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(probe_loopback_trust(&at(silent.local_addr().unwrap().port())).await.is_none());
+        let closed = { tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port() };
+        assert!(probe_loopback_trust(&at(closed)).await.is_none());
+        assert!(probe_loopback_trust(&ServiceTarget { proto: Proto::Udp, ..at(protected) }).await.is_none());
+        assert!(probe_loopback_trust(&ServiceTarget { host: "192.0.2.1".into(), ..at(6379) }).await.is_none());
     }
 }

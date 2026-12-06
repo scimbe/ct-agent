@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, watch, Notify, oneshot};
 use tokio::task::JoinSet;
 
 use super::fwd_wire::{Frame, Proto, ResetCode, FWD_VERSION, MAX_PAYLOAD};
@@ -683,6 +683,7 @@ async fn run_engine(
     limits: Limits,
     stats: Arc<FwdStats>,
     mut stop: watch::Receiver<bool>,
+    mut closed_to_new: Option<oneshot::Sender<()>>,
 ) -> io::Result<()> {
     let limits = Arc::new(limits);
     let (mut session_rd, mut session_wr) = tokio::io::split(session);
@@ -760,6 +761,9 @@ async fn run_engine(
     });
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stopping = *stop.borrow();
+    if stopping {
+        drop(closed_to_new.take());
+    }
 
     let new_stream = |id: u32, proto: Proto| {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -974,6 +978,10 @@ async fn run_engine(
                 // A dropped sender means nobody can ask for a stop any more; keep running.
                 if changed.is_ok() && *stop.borrow() {
                     stopping = true;
+                    // From here on this engine never looks at the queue of the entrances
+                    // again (`may_open` above): say so to whoever waits to hand that queue
+                    // to another session. Dropping the sender is the message.
+                    drop(closed_to_new.take());
                 }
             }
             () = data_tx.closed() => break Ok(()),
@@ -987,10 +995,17 @@ async fn run_engine(
     result
 }
 
-fn spawn(role: Role, limits: Limits, stats: Arc<FwdStats>, stop: watch::Receiver<bool>, side: &'static str) -> (DuplexStream, TaskGuard<()>) {
+fn spawn(
+    role: Role,
+    limits: Limits,
+    stats: Arc<FwdStats>,
+    stop: watch::Receiver<bool>,
+    closed_to_new: Option<oneshot::Sender<()>>,
+    side: &'static str,
+) -> (DuplexStream, TaskGuard<()>) {
     let (session_side, engine_side) = tokio::io::duplex(SESSION_DUPLEX_BUF);
     let pump = TaskGuard::spawn(async move {
-        if let Err(e) = run_engine(role, engine_side, limits, stats, stop).await {
+        if let Err(e) = run_engine(role, engine_side, limits, stats, stop, closed_to_new).await {
             eprintln!("ct-agent {side}: forward session ended: {e}");
         }
     });
@@ -1005,7 +1020,23 @@ pub fn spawn_initiator(
     stats: Arc<FwdStats>,
     stop: watch::Receiver<bool>,
 ) -> (DuplexStream, TaskGuard<()>) {
-    spawn(Role::Initiate { queue }, limits, stats, stop, "wrap")
+    spawn(Role::Initiate { queue }, limits, stats, stop, None, "wrap")
+}
+
+/// [`spawn_initiator`] for a session that will hand the entrances' queue to a successor.
+/// The returned receiver completes (with an error: the sender is dropped, never used) at the
+/// moment this engine has stopped taking requests from the queue for good -- after `stop`
+/// turned true, or when the engine ended. A request taken before that moment belongs to this
+/// session; none is taken after it.
+pub fn spawn_initiator_handing_over(
+    queue: OpenQueue,
+    limits: Limits,
+    stats: Arc<FwdStats>,
+    stop: watch::Receiver<bool>,
+) -> (DuplexStream, TaskGuard<()>, oneshot::Receiver<()>) {
+    let (closed_tx, closed_rx) = oneshot::channel();
+    let (session, guard) = spawn(Role::Initiate { queue }, limits, stats, stop, Some(closed_tx), "wrap");
+    (session, guard, closed_rx)
 }
 
 /// Start the accepting engine of one session with the member `member` (a label for the audit
@@ -1017,7 +1048,7 @@ pub fn spawn_acceptor(
     stats: Arc<FwdStats>,
     stop: watch::Receiver<bool>,
 ) -> (DuplexStream, TaskGuard<()>) {
-    spawn(Role::Accept { resolver, member: Arc::from(member) }, limits, stats, stop, "expose")
+    spawn(Role::Accept { resolver, member: Arc::from(member) }, limits, stats, stop, None, "expose")
 }
 
 #[cfg(test)]

@@ -192,6 +192,102 @@ fn from_init_to_the_exit_code_of_a_revoked_member() {
     ok(&provider, &["expose", "remove", "lab", "--yes"]);
     ok(&member, &["wrap", "remove", "lab", "--yes"]);
     assert!(!provider.join("wrap/expose/lab").exists() && !member.join("wrap/join/lab").exists());
+    // G14: nothing is left of either side. (Before: events.jsonl and the empty directories
+    // wrap/expose and wrap/join.)
+    assert_eq!(left_in(&provider), Vec::<String>::new(), "the provider's state directory");
+    assert_eq!(left_in(&member), Vec::<String>::new(), "the member's state directory");
+}
+
+/// Every path under `dir`, relative to it.
+fn left_in(dir: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            out.push(entry.path().strip_prefix(base).unwrap().to_string_lossy().into_owned());
+            if entry.path().is_dir() {
+                walk(base, &entry.path(), out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// G14: what does not belong to ct-wrap is not removed with it, and the event log stays as
+/// long as anything else lives in the state directory.
+#[test]
+fn removing_the_last_channel_takes_only_what_ct_wrap_put_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let init = |name: &str| {
+        ok(&state, &["expose", "init", name, "--listen", "127.0.0.1:1", "--advertise", "127.0.0.1:1", "--service", "s=127.0.0.1:9"]);
+    };
+    init("one");
+    init("two");
+    std::fs::write(state.join("events.jsonl"), b"{}\n").unwrap();
+    ok(&state, &["expose", "remove", "one", "--yes"]);
+    assert!(state.join("wrap/expose/two/operator.key").exists(), "the other channel is untouched");
+    assert!(state.join("events.jsonl").exists(), "the event log stays while a channel exists");
+    std::fs::write(state.join("identity.key"), b"not ct-wrap's").unwrap();
+    ok(&state, &["expose", "remove", "two", "--yes"]);
+    assert_eq!(left_in(&state), vec!["events.jsonl".to_string(), "identity.key".to_string()], "foreign state and its event log stay");
+    std::fs::remove_file(state.join("identity.key")).unwrap();
+    init("three");
+    ok(&state, &["expose", "remove", "three", "--yes"]);
+    assert_eq!(left_in(&state), Vec::<String>::new());
+    assert!(state.exists(), "a state directory the operator configured is not removed");
+}
+
+/// G14: `wrap install` records the directories it had to create for the unit, and
+/// `wrap uninstall` removes them again. (Before: systemd/ and systemd/user/ stayed.)
+#[cfg(target_os = "linux")]
+#[test]
+fn uninstall_removes_the_unit_directories_install_created_and_no_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (provider, member) = (tmp.path().join("provider"), tmp.path().join("member"));
+    let (quic, http) = (free_udp(), free_tcp());
+    ok(
+        &provider,
+        &[
+            "expose", "init", "lab",
+            "--listen", &format!("127.0.0.1:{quic}"),
+            "--advertise", &format!("127.0.0.1:{quic}"),
+            "--plane-listen", &format!("127.0.0.1:{http}"),
+            "--plane-url", &format!("http://127.0.0.1:{http}"),
+            "--service", "s=127.0.0.1:9",
+        ],
+    );
+    let _expose = Kill(agent(&provider, &["expose", "run", "lab"]).stderr(Stdio::null()).spawn().unwrap());
+    wait_for_port(http, "the byte store");
+    let code = ok(&provider, &["expose", "invite", "lab", "--label", "alice"]).trim().to_string();
+    ok(&member, &["wrap", "join", &code, "--name", "lab"]);
+
+    let with_config = |config: &Path, args: &[&str]| {
+        let out = agent(&member, args).env("XDG_CONFIG_HOME", config).output().unwrap();
+        assert!(out.status.success(), "ct-agent {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    // Nothing existed: everything goes again.
+    let fresh = tmp.path().join("config-fresh");
+    std::fs::create_dir(&fresh).unwrap();
+    with_config(&fresh, &["wrap", "install", "lab", "--no-start"]);
+    assert_eq!(left_in(&fresh), vec!["systemd", "systemd/user", "systemd/user/ct-wrap-lab.service"]);
+    with_config(&fresh, &["wrap", "uninstall", "lab"]);
+    assert_eq!(left_in(&fresh), Vec::<String>::new());
+    assert!(!member.join("wrap/join/lab/unit-dirs-created").exists());
+    // The directories were there before: they stay.
+    let used = tmp.path().join("config-used");
+    std::fs::create_dir_all(used.join("systemd/user")).unwrap();
+    with_config(&used, &["wrap", "install", "lab", "--no-start"]);
+    with_config(&used, &["wrap", "uninstall", "lab"]);
+    assert_eq!(left_in(&used), vec!["systemd", "systemd/user"]);
+    // Created by install, used by somebody else since: only the unit goes.
+    let shared = tmp.path().join("config-shared");
+    std::fs::create_dir(&shared).unwrap();
+    with_config(&shared, &["wrap", "install", "lab", "--no-start"]);
+    std::fs::write(shared.join("systemd/user/other.service"), b"[Unit]\n").unwrap();
+    with_config(&shared, &["wrap", "remove", "lab", "--yes"]);
+    assert_eq!(left_in(&shared), vec!["systemd", "systemd/user", "systemd/user/other.service"]);
 }
 
 #[test]

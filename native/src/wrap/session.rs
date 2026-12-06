@@ -13,9 +13,22 @@
 //! side's, and ends the session when it cannot get a list younger than
 //! [`plane::REVOCATION_MAX_AGE`].
 //!
-//! Keys are renewed by rebuilding the session ([`RekeyPolicy`]: 1 GiB or 1 h). A session past
-//! three quarters of either bound is rebuilt at the first moment no stream is open; one that
-//! reaches a bound is rebuilt regardless.
+//! The hop under the session is QUIC with TLS 1.3 on a provider that has one key-exchange
+//! group, X25519MLKEM768 ([`ct_common::tls_provider::provider_hybrid_required`]): the profile
+//! requires the hybrid hop on its own, whatever `CT_TLS_PQ_ONLY` says, on the listener of
+//! `expose` and on every dial of `wrap`. [`HOP_KEY_EXCHANGE`] is what `status` shows; it is
+//! the only group a handshake on these configurations can complete with.
+//!
+//! Keys are renewed by building a new session ([`RekeyPolicy`]: 1 GiB or 1 h), and **no
+//! stream is cut for it**. The initiating side decides. Past three quarters of either bound
+//! it moves on at the first moment no stream is open; at a bound it moves on regardless: the
+//! old session takes no new stream from then on, the streams it carries run to their own end
+//! under the keys they started with, and every new stream goes to a session with fresh keys
+//! that is built at that moment (see [`Client::run`]). A session that only finishes its
+//! streams is *draining*; [`Tuning::drain_max`] bounds how long it may, if the provider or
+//! the member wants a bound. The accepting side does not end a session for its age or
+//! volume while it carries a stream; at twice a bound it stops accepting new streams on it,
+//! which a correct initiator never notices.
 
 use std::collections::HashMap;
 use std::io;
@@ -25,12 +38,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ct_common::ctwrap::channel_id::WrapChannelDescriptor;
-use ct_common::ctwrap::e2e::{e2e_initiate, e2e_respond, Admission, Authorized, E2eError, GateKey, RekeyPolicy, SUITE_NAME};
+use ct_common::ctwrap::e2e::{e2e_initiate, e2e_respond, Admission, Authorized, E2eError, Established, GateKey, RekeyPolicy, SUITE_NAME};
 use ct_common::ctwrap::grant::{authorize_handshake_peer, verify_grant_for_wrap_channel, SignedChannelGrantV2};
 use quinn::VarInt;
 use rand::rngs::OsRng;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::fwd::{self, FwdStats, Limits, OpenQueue, Resolver};
@@ -49,8 +63,17 @@ pub const CLOSE_NORMAL: u32 = 0;
 pub const CLOSE_REFUSED: u32 = 76;
 /// QUIC application close code: the member's grant is revoked or expired.
 pub const CLOSE_REVOKED: u32 = 77;
-/// QUIC application close code: the session is being rebuilt for fresh keys.
+/// QUIC application close code: the session ended because its keys reached their bound and
+/// its last stream is done; the next stream runs on a session with fresh keys.
 pub const CLOSE_REKEY: u32 = 78;
+
+/// The key exchange of the hop under a session, as `status` names it: the one group of the
+/// provider every listener and dial of this module is built on.
+pub const HOP_KEY_EXCHANGE: &str = ct_common::tls_provider::HYBRID_REQUIRED_KX;
+/// Keepalive of the hop on the dialling side: keeps the NAT mapping and notices a dead path.
+const HOP_KEEPALIVE: Duration = Duration::from_secs(5);
+/// A hop without a packet for this long is gone.
+const HOP_MAX_IDLE: Duration = Duration::from_secs(30);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -65,11 +88,19 @@ pub struct Tuning {
     pub recheck: Duration,
     /// The oldest revocation list the initiating side accepts.
     pub revocation_max_age: Duration,
+    /// How long a session past its key bound may go on finishing the streams it carries.
+    /// `None`: until they end by themselves.
+    pub drain_max: Option<Duration>,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        Self { rekey: RekeyPolicy::DEFAULT, recheck: plane::REVOCATION_RECHECK, revocation_max_age: plane::REVOCATION_MAX_AGE }
+        Self {
+            rekey: RekeyPolicy::DEFAULT,
+            recheck: plane::REVOCATION_RECHECK,
+            revocation_max_age: plane::REVOCATION_MAX_AGE,
+            drain_max: None,
+        }
     }
 }
 
@@ -81,13 +112,70 @@ pub(crate) async fn stopped(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Whether a session with `bytes` carried and `age` must be rebuilt now.
-fn rebuild_due(policy: &RekeyPolicy, bytes: u64, age: Duration, streams_open: u64) -> bool {
+/// Whether the initiating side must move on to a session with fresh keys now: at a bound in
+/// any case, past three quarters of one as soon as no stream is open. Moving on cuts nothing;
+/// the session this is asked about keeps the streams it has.
+fn rekey_due(policy: &RekeyPolicy, bytes: u64, age: Duration, streams_open: u64) -> bool {
     if policy.must_rebuild(bytes, age) {
         return true;
     }
     let soft = RekeyPolicy { max_bytes: policy.max_bytes / 4 * 3, max_age: policy.max_age / 4 * 3 };
     streams_open == 0 && soft.must_rebuild(bytes, age)
+}
+
+/// Whether the accepting side stops taking new streams on a session: at twice a bound. The
+/// initiating side has moved on at the bound itself, so this is reached only by a peer that
+/// does not follow the policy, and even then no running stream is cut.
+fn backstop_due(policy: &RekeyPolicy, bytes: u64, age: Duration) -> bool {
+    bytes >= policy.max_bytes.saturating_mul(2) || age >= policy.max_age.saturating_mul(2)
+}
+
+/// Whether a session that has been draining since `since` has used up [`Tuning::drain_max`].
+fn drain_over(tuning: &Tuning, since: Option<Instant>) -> bool {
+    match (tuning.drain_max, since) {
+        (Some(max), Some(since)) => since.elapsed() >= max,
+        _ => false,
+    }
+}
+
+/// What a session runs over: one QUIC stream and the connection it belongs to. The session
+/// does not care whether the stream ends at the other side itself or at an edge that splices
+/// it there; it needs to read, write, name the other end of the hop, and end the path.
+pub(crate) struct Carrier {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    conn: quinn::Connection,
+    /// The address the hop runs to (the other side itself, or the edge).
+    pub(crate) remote: SocketAddr,
+    /// `direct` or `relay`.
+    pub(crate) path: &'static str,
+}
+
+impl Carrier {
+    /// The first bidirectional stream of a QUIC connection straight to the other side.
+    pub(crate) fn direct(conn: quinn::Connection, send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
+        let remote = conn.remote_address();
+        Self { send, recv, conn, remote, path: "direct" }
+    }
+
+    fn close(&self, code: u32, why: &[u8]) {
+        self.conn.close(VarInt::from_u32(code), why);
+    }
+}
+
+/// The application close code the other side ended the path with, if it did.
+fn peer_close_code(conn: &quinn::Connection) -> Option<u32> {
+    match conn.close_reason() {
+        Some(quinn::ConnectionError::ApplicationClosed(c)) => u32::try_from(c.error_code.into_inner()).ok(),
+        _ => None,
+    }
+}
+
+fn lost(conn: &quinn::Connection) -> String {
+    match conn.close_reason() {
+        Some(e) => format!("session lost: {e}"),
+        None => "session ended".to_string(),
+    }
 }
 
 fn session_bytes(stats: &FwdStats) -> u64 {
@@ -166,10 +254,11 @@ impl Running {
 }
 
 fn server_endpoint(shared: &Shared, addr: SocketAddr) -> io::Result<quinn::Endpoint> {
-    crate::transport::install_crypto_provider();
     let cert = CertificateDer::from(shared.state.tls_cert.clone());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(shared.state.tls_key.to_vec()));
-    let mut config = ct_common::tls_provider::quic_server_config(vec![cert], key).map_err(io::Error::other)?;
+    // The hop is hybrid or it does not exist: this listener has no classical key exchange to
+    // fall back to, with or without CT_TLS_PQ_ONLY.
+    let mut config = ct_common::tls_provider::quic_server_config_hybrid_required(vec![cert], key).map_err(io::Error::other)?;
     let mut transport = quinn::TransportConfig::default();
     // One stream per connection is all a session uses; nothing else is buffered for a peer.
     transport.max_concurrent_bidi_streams(VarInt::from_u32(1));
@@ -285,26 +374,57 @@ fn refused(side: &str, channel: &str, source: Option<SocketAddr>, reason: &str) 
     );
 }
 
-/// One connection on the accepting side, from the first packet to the end of the session.
+/// One QUIC connection on the accepting side: the hop handshake and the session's stream.
 async fn serve_member(
     shared: Arc<Shared>,
     incoming: quinn::Incoming,
     resolver: Arc<dyn Resolver>,
     limits: Limits,
     tuning: Tuning,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) {
     let source = incoming.remote_address();
     let channel = hex_encode(&shared.channel.0[..8]);
-    let handshake = async {
+    let opened = async {
         let conn = incoming.await.map_err(|e| format!("transport: {e}"))?;
-        let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| format!("transport: {e}"))?;
+        let (send, recv) = conn.accept_bi().await.map_err(|e| format!("transport: {e}"))?;
+        Ok::<_, String>(Carrier::direct(conn, send, recv))
+    };
+    let carrier = match tokio::time::timeout(HANDSHAKE_TIMEOUT, opened).await {
+        Ok(Ok(carrier)) => carrier,
+        Ok(Err(reason)) => {
+            shared.counters.refused.fetch_add(1, Ordering::Relaxed);
+            refused("expose", &channel, Some(source), &reason);
+            return;
+        }
+        Err(_) => {
+            shared.counters.refused.fetch_add(1, Ordering::Relaxed);
+            refused("expose", &channel, Some(source), "handshake timeout");
+            return;
+        }
+    };
+    serve_session(shared, carrier, source, resolver, limits, tuning, shutdown).await;
+}
+
+/// One session on the accepting side, from the first byte of the handshake to its end, over
+/// whatever path `carrier` is. `source` is who the rate limit counts the handshake against.
+pub(crate) async fn serve_session(
+    shared: Arc<Shared>,
+    mut carrier: Carrier,
+    source: SocketAddr,
+    resolver: Arc<dyn Resolver>,
+    limits: Limits,
+    tuning: Tuning,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let channel = hex_encode(&shared.channel.0[..8]);
+    let handshake = async {
         let mut member: Option<SignedChannelGrantV2> = None;
         let mut why: Option<String> = None;
         let own = shared.own_grant();
         let result = e2e_respond(
-            &mut send,
-            &mut recv,
+            &mut carrier.send,
+            &mut carrier.recv,
             &shared.channel,
             &shared.state.noise_private,
             &shared.state.mlkem,
@@ -329,14 +449,21 @@ async fn serve_member(
         .await;
         if result.is_err() {
             // The refusal (pq_refused, busy) is on the stream: let it reach the peer before
-            // the connection is closed under it. Bounded, so a peer that never reads holds
-            // this slot two seconds and no longer.
-            let _ = send.finish();
-            let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+            // the path is closed under it. "Acknowledged" is not "read": a connection closed
+            // right after the transport's acknowledgement takes the bytes away from a peer
+            // that has not read them yet. So the peer closes, having read; this side only
+            // when the peer does not, and bounded: a peer that never reads holds this slot
+            // two seconds and no longer.
+            let _ = carrier.send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                let _ = carrier.send.stopped().await;
+                carrier.conn.closed().await;
+            })
+            .await;
         }
         match (result, member) {
-            (Ok(established), Some(member)) => Ok((conn, send, recv, established, member)),
-            (Ok(_), None) => Err((Some(conn), "no grant".to_string(), false)),
+            (Ok(established), Some(member)) => Ok((established, member)),
+            (Ok(_), None) => Err(("no grant".to_string(), false)),
             (Err(e), _) => {
                 let revoked = why.as_deref() == Some("grant revoked");
                 let reason = match (why, &e) {
@@ -344,25 +471,20 @@ async fn serve_member(
                     (None, E2eError::PqRefused(r)) => format!("pq_refused: {}", r.label()),
                     (None, e) => e.to_string(),
                 };
-                Err((Some(conn), reason, revoked))
+                Err((reason, revoked))
             }
         }
-        .map_err(|(conn, reason, revoked)| {
-            if let Some(conn) = conn {
-                let code = if revoked { CLOSE_REVOKED } else { CLOSE_REFUSED };
-                conn.close(VarInt::from_u32(code), b"refused");
-            }
-            reason
-        })
     };
-    let (conn, send, recv, established, member) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+    let (established, member) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
         Ok(Ok(parts)) => parts,
-        Ok(Err(reason)) => {
+        Ok(Err((reason, revoked))) => {
+            carrier.close(if revoked { CLOSE_REVOKED } else { CLOSE_REFUSED }, b"refused");
             shared.counters.refused.fetch_add(1, Ordering::Relaxed);
             refused("expose", &channel, Some(source), &reason);
             return;
         }
         Err(_) => {
+            carrier.close(CLOSE_REFUSED, b"timeout");
             shared.counters.refused.fetch_add(1, Ordering::Relaxed);
             refused("expose", &channel, Some(source), "handshake timeout");
             return;
@@ -375,21 +497,33 @@ async fn serve_member(
     shared.counters.sessions.fetch_add(1, Ordering::Relaxed);
     events::emit(
         events::PQ_E2E_ESTABLISHED,
-        serde_json::json!({ "side": "expose", "channel": channel, "member": holder, "suite": SUITE_NAME }),
+        serde_json::json!({
+            "side": "expose", "channel": channel, "member": holder, "suite": SUITE_NAME,
+            "path": carrier.path, "hop_key_exchange": HOP_KEY_EXCHANGE,
+        }),
     );
 
+    let Carrier { send, recv, conn, .. } = carrier;
     let (stop, stop_rx) = watch::channel(false);
     let stats = Arc::new(FwdStats::default());
     let (plain, engine) = fwd::spawn_acceptor(resolver, &holder, limits, stats.clone(), stop_rx);
     let pump = ct_common::noise::noise_pump(established.transport, tokio::io::join(recv, send), plain);
     tokio::pin!(pump);
     let started = Instant::now();
+    let mut draining: Option<Instant> = None;
     let mut revocations = shared.revocations.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut fold = Fold::new();
     let (code, why): (u32, &str) = loop {
         tokio::select! {
-            _ = &mut pump => break (CLOSE_NORMAL, "closed"),
+            _ = &mut pump => {
+                // Why the member ended the session is in the code it closes the connection
+                // with, right after its last frame: a session that moved on to fresh keys
+                // and finished its last stream says so.
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                let rekeyed = draining.is_some() || peer_close_code(&conn) == Some(CLOSE_REKEY);
+                break if rekeyed { (CLOSE_REKEY, "rekey") } else { (CLOSE_NORMAL, "closed") };
+            }
             _ = revocations.changed() => {
                 if shared.is_revoked(&digest) {
                     break (CLOSE_REVOKED, "revoked");
@@ -403,8 +537,15 @@ async fn serve_member(
                 if now_unix() >= expires_at {
                     break (CLOSE_REVOKED, "expired");
                 }
-                if rebuild_due(&tuning.rekey, session_bytes(&stats), started.elapsed(), stats.streams_open.load(Ordering::Relaxed)) {
-                    break (CLOSE_REKEY, "rekey");
+                if draining.is_none() && backstop_due(&tuning.rekey, session_bytes(&stats), started.elapsed()) {
+                    // The member did not move on at the bound. No stream is cut: this session
+                    // takes no new one, the ones it carries finish, then it ends.
+                    draining = Some(Instant::now());
+                    let _ = stop.send(true);
+                    eprintln!("ct-agent expose: session of member {holder} is past twice its key bound; it takes no new stream");
+                }
+                if drain_over(&tuning, draining) {
+                    break (CLOSE_REKEY, "rekey: drain time over");
                 }
             }
             _ = stopped(&mut shutdown) => {
@@ -442,6 +583,15 @@ pub struct Link {
     pub since: u64,
     /// The address the session runs to, or the last reason there is none.
     pub detail: String,
+    /// While connected: how the session's bytes travel, `direct` or `relay`.
+    #[serde(default)]
+    pub path: String,
+    /// While connected: the key exchange of the hop under the session ([`HOP_KEY_EXCHANGE`]).
+    #[serde(default)]
+    pub hop_key_exchange: String,
+    /// Sessions past their key bound that are finishing the streams they carry.
+    #[serde(default)]
+    pub draining: u64,
 }
 
 /// Everything a running `wrap` needs to keep a session up.
@@ -466,32 +616,83 @@ pub struct Client {
     pub link: Arc<Mutex<Link>>,
 }
 
+/// How a session, or an attempt at one, ended.
+#[derive(Debug)]
 enum End {
     Shutdown,
     /// The process ends with this exit code and message.
     Fatal(i32, String),
     /// Try again after a pause; the string says why there is no session.
     Retry(String),
-    /// Rebuild at once.
+    /// The session was past its key bound and its last stream is done (or the accepting side
+    /// ended it for its age). Nothing to report; the successor is up already or built at once.
     Rekey,
 }
 
-impl Client {
-    fn set_link(&self, state: &str, detail: &str) {
-        let mut link = self.link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if link.state != state || link.detail != detail {
-            *link = Link { state: state.to_string(), since: now_unix(), detail: detail.to_string() };
-        }
-    }
+/// A session that is up, before its loop starts.
+struct Session {
+    carrier: Carrier,
+    established: Established,
+    descriptor: WrapChannelDescriptor,
+    own_digest: [u8; 32],
+    own_expiry: u64,
+    peer_digest: [u8; 32],
+    peer_expiry: u64,
+}
 
-    /// The current revocation list, verified, or why there is none.
-    async fn revocations(&self, descriptor: &WrapChannelDescriptor) -> Result<RevocationList, String> {
-        let bytes = match tokio::time::timeout(self.tuning.recheck.max(Duration::from_secs(2)), self.plane.revocations()).await {
-            Ok(Ok(b)) => b,
-            Ok(Err(e)) => return Err(e.to_string()),
-            Err(_) => return Err("byte store unreachable: timeout".to_string()),
-        };
-        RevocationList::verify(descriptor, &bytes, now_unix(), self.tuning.revocation_max_age)
+/// What the loop of one session needs from the client it belongs to.
+#[derive(Clone)]
+struct Shared2 {
+    plane: PlaneClient,
+    queue: OpenQueue,
+    limits: Limits,
+    stats: Arc<FwdStats>,
+    counters: Arc<Counters>,
+    tuning: Tuning,
+}
+
+/// The current revocation list, verified, or why there is none.
+async fn revocation_list(plane: &PlaneClient, tuning: &Tuning, descriptor: &WrapChannelDescriptor) -> Result<RevocationList, String> {
+    let bytes = match tokio::time::timeout(tuning.recheck.max(Duration::from_secs(2)), plane.revocations()).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(_) => return Err("byte store unreachable: timeout".to_string()),
+    };
+    RevocationList::verify(descriptor, &bytes, now_unix(), tuning.revocation_max_age)
+}
+
+fn hop_client_config(anchor: CertificateDer<'static>) -> Result<quinn::ClientConfig, String> {
+    let mut config = ct_common::tls_provider::quic_client_config_hybrid_required(anchor).map_err(|e| e.to_string())?;
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(HOP_KEEPALIVE));
+    transport.max_idle_timeout(Some(quinn::IdleTimeout::try_from(HOP_MAX_IDLE).map_err(|e| e.to_string())?));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+/// Dial `addr` over QUIC, accepting only the certificate `anchor` and only the hybrid key
+/// exchange.
+pub(crate) async fn dial_hop(addr: SocketAddr, anchor: CertificateDer<'static>) -> Result<quinn::Connection, String> {
+    let mut endpoint = quinn::Endpoint::client(crate::transport::unspecified_for(addr)).map_err(|e| e.to_string())?;
+    endpoint.set_default_client_config(hop_client_config(anchor)?);
+    endpoint.connect(addr, "localhost").map_err(|e| e.to_string())?.await.map_err(|e| e.to_string())
+}
+
+impl Client {
+    fn set_link(&self, state: &str, detail: &str, path: &str, draining: u64) {
+        let mut link = self.link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hop = if state == "connected" { HOP_KEY_EXCHANGE } else { "" };
+        if link.state != state || link.detail != detail || link.path != path || link.draining != draining {
+            let since = if link.state == state && link.detail == detail { link.since } else { now_unix() };
+            *link = Link {
+                state: state.to_string(),
+                since,
+                detail: detail.to_string(),
+                path: path.to_string(),
+                hop_key_exchange: hop.to_string(),
+                draining,
+            };
+        }
     }
 
     pub(crate) async fn dial(&self, edges: &[String], cas: &[Vec<u8>]) -> Result<(quinn::Connection, SocketAddr), String> {
@@ -507,9 +708,10 @@ impl Client {
             for addr in addrs {
                 for ca in cas {
                     // The certificate is the trust anchor: a listener with any other one
-                    // fails the TLS handshake. There is no path without a pin.
+                    // fails the TLS handshake. There is no path without a pin, and none
+                    // with a classical key exchange.
                     let pinned = CertificateDer::from(ca.clone());
-                    match tokio::time::timeout(DIAL_TIMEOUT, crate::transport::dial_quic(addr, pinned)).await {
+                    match tokio::time::timeout(DIAL_TIMEOUT, dial_hop(addr, pinned)).await {
                         Ok(Ok(conn)) => return Ok((conn, addr)),
                         Ok(Err(e)) => last = format!("{addr}: {e}"),
                         Err(_) => last = format!("{addr}: no answer within {DIAL_TIMEOUT:?}"),
@@ -520,16 +722,28 @@ impl Client {
         Err(last)
     }
 
-    /// One session, from the manifest to its end.
-    async fn attempt(&mut self, shutdown: &mut watch::Receiver<bool>) -> End {
+    fn for_sessions(&self) -> Shared2 {
+        Shared2 {
+            plane: self.plane.clone(),
+            queue: self.queue.clone(),
+            limits: self.limits.clone(),
+            stats: self.stats.clone(),
+            counters: self.counters.clone(),
+            tuning: self.tuning,
+        }
+    }
+
+    /// Build one session: the manifest, the grants, the revocation list, the path, the
+    /// handshake. Nothing of the session runs yet when this returns.
+    async fn connect(&mut self) -> Result<Session, End> {
         let channel = hex_encode(&self.join.channel.0[..8]);
         let manifest = match self.plane.manifest().await {
             Ok(bytes) => match self.join.accept_manifest(&bytes) {
                 Ok(m) => m,
-                Err(e) => return End::Fatal(EXIT_VERIFY, e),
+                Err(e) => return Err(End::Fatal(EXIT_VERIFY, e)),
             },
-            Err(PlaneError::Refused(404, _)) => return End::Retry("the byte store does not know this channel".to_string()),
-            Err(e) => return End::Retry(e.to_string()),
+            Err(PlaneError::Refused(404, _)) => return Err(End::Retry("the byte store does not know this channel".to_string())),
+            Err(e) => return Err(End::Retry(e.to_string())),
         };
         let descriptor = manifest.descriptor.clone();
         let own = match verify_grant_for_wrap_channel(
@@ -541,21 +755,21 @@ impl Client {
             now_unix(),
         ) {
             Ok(g) => g,
-            Err(e) => return End::Fatal(EXIT_REFUSED, format!("this member's grant is not valid any more: {e}")),
+            Err(e) => return Err(End::Fatal(EXIT_REFUSED, format!("this member's grant is not valid any more: {e}"))),
         };
         let own_digest = own.digest();
         let own_expiry = own.grant.base.expires_at;
         // Revocation is required: no list, no session.
-        let list = match self.revocations(&descriptor).await {
+        let list = match revocation_list(&self.plane, &self.tuning, &descriptor).await {
             Ok(l) => l,
-            Err(e) => return End::Retry(format!("revocation state unavailable: {e}")),
+            Err(e) => return Err(End::Retry(format!("revocation state unavailable: {e}"))),
         };
         if list.contains(&own_digest) {
-            return End::Fatal(EXIT_REFUSED, "this member's grant was revoked".to_string());
+            return Err(End::Fatal(EXIT_REFUSED, "this member's grant was revoked".to_string()));
         }
         let (conn, addr) = match self.dial(&manifest.body.edges, &manifest.body.edge_cas).await {
             Ok(c) => c,
-            Err(e) => return End::Retry(format!("cannot reach the provider: {e}")),
+            Err(e) => return Err(End::Retry(format!("cannot reach the provider: {e}"))),
         };
         let handshake = async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| format!("transport: {e}"))?;
@@ -580,13 +794,13 @@ impl Client {
                 self.counters.refused.fetch_add(1, Ordering::Relaxed);
                 refused("wrap", &channel, Some(addr), &reason);
                 conn.close(VarInt::from_u32(CLOSE_REFUSED), b"refused");
-                return End::Retry(format!("handshake with {addr} failed: {reason}"));
+                return Err(End::Retry(format!("handshake with {addr} failed: {reason}")));
             }
             Err(_) => {
                 self.counters.refused.fetch_add(1, Ordering::Relaxed);
                 refused("wrap", &channel, Some(addr), "handshake timeout");
                 conn.close(VarInt::from_u32(CLOSE_REFUSED), b"timeout");
-                return End::Retry(format!("handshake with {addr} timed out"));
+                return Err(End::Retry(format!("handshake with {addr} timed out")));
             }
         };
         // The accepting side answers with its own grant; this side checks it like the other
@@ -609,132 +823,301 @@ impl Client {
                 self.counters.refused.fetch_add(1, Ordering::Relaxed);
                 refused("wrap", &channel, Some(addr), &reason);
                 conn.close(VarInt::from_u32(CLOSE_REFUSED), b"refused");
-                return End::Retry(reason);
+                return Err(End::Retry(reason));
             }
         };
-        let (peer_digest, peer_expiry) = (peer.digest(), peer.grant.base.expires_at);
+        let carrier = Carrier::direct(conn, send, recv);
         self.counters.established.fetch_add(1, Ordering::Relaxed);
         self.counters.sessions.fetch_add(1, Ordering::Relaxed);
         events::emit(
             events::PQ_E2E_ESTABLISHED,
-            serde_json::json!({ "side": "wrap", "channel": channel, "peer": addr.to_string(), "suite": SUITE_NAME }),
+            serde_json::json!({
+                "side": "wrap", "channel": channel, "peer": carrier.remote.to_string(), "suite": SUITE_NAME,
+                "path": carrier.path, "hop_key_exchange": HOP_KEY_EXCHANGE,
+            }),
         );
-        self.set_link("connected", &addr.to_string());
-
-        let (stop, stop_rx) = watch::channel(false);
-        let stats = Arc::new(FwdStats::default());
-        let (plain, engine) = fwd::spawn_initiator(self.queue.clone(), self.limits.clone(), stats.clone(), stop_rx);
-        let pump = ct_common::noise::noise_pump(established.transport, tokio::io::join(recv, send), plain);
-        tokio::pin!(pump);
-        let started = Instant::now();
-        let mut last_list = Instant::now();
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        let mut recheck = tokio::time::interval_at(Instant::now() + self.tuning.recheck, self.tuning.recheck);
-        let mut fold = Fold::new();
-        let end = loop {
-            tokio::select! {
-                _ = &mut pump => {
-                    break match conn.close_reason() {
-                        Some(quinn::ConnectionError::ApplicationClosed(c)) if c.error_code == VarInt::from_u32(CLOSE_REKEY) => End::Rekey,
-                        Some(quinn::ConnectionError::ApplicationClosed(c)) if c.error_code == VarInt::from_u32(CLOSE_REVOKED) => {
-                            match self.revocations(&descriptor).await {
-                                Ok(l) if l.contains(&own_digest) => End::Fatal(EXIT_REFUSED, "this member's grant was revoked".to_string()),
-                                _ if now_unix() >= own_expiry => End::Fatal(EXIT_REFUSED, "this member's grant has expired".to_string()),
-                                _ => End::Retry("the provider ended the session: grant revoked".to_string()),
-                            }
-                        }
-                        Some(e) => End::Retry(format!("session lost: {e}")),
-                        None => End::Retry("session ended".to_string()),
-                    };
-                }
-                _ = recheck.tick() => {
-                    match self.revocations(&descriptor).await {
-                        Ok(l) if l.contains(&own_digest) => break End::Fatal(EXIT_REFUSED, "this member's grant was revoked".to_string()),
-                        Ok(l) if l.contains(&peer_digest) => break End::Retry("the provider's grant was revoked".to_string()),
-                        Ok(_) => last_list = Instant::now(),
-                        Err(e) if last_list.elapsed() > self.tuning.revocation_max_age => {
-                            break End::Retry(format!("revocation state unavailable: {e}"));
-                        }
-                        Err(_) => {}
-                    }
-                }
-                _ = tick.tick() => {
-                    fold.run(&stats, &self.stats);
-                    let now = now_unix();
-                    if now >= own_expiry {
-                        break End::Fatal(EXIT_REFUSED, "this member's grant has expired".to_string());
-                    }
-                    if now >= peer_expiry {
-                        break End::Retry("the provider's grant has expired".to_string());
-                    }
-                    if rebuild_due(&self.tuning.rekey, session_bytes(&stats), started.elapsed(), stats.streams_open.load(Ordering::Relaxed)) {
-                        break End::Rekey;
-                    }
-                }
-                _ = stopped(shutdown) => {
-                    let _ = stop.send(true);
-                    break End::Shutdown;
-                }
-            }
-        };
-        drop(engine);
-        fold.run(&stats, &self.stats);
-        self.counters.sessions.fetch_sub(1, Ordering::Relaxed);
-        let code = match &end {
-            End::Rekey => {
-                self.counters.rekeys.fetch_add(1, Ordering::Relaxed);
-                CLOSE_REKEY
-            }
-            End::Fatal(..) => {
-                self.counters.revoked.fetch_add(1, Ordering::Relaxed);
-                CLOSE_REVOKED
-            }
-            _ => CLOSE_NORMAL,
-        };
-        conn.close(VarInt::from_u32(code), b"");
-        end
+        Ok(Session {
+            carrier,
+            established,
+            descriptor,
+            own_digest,
+            own_expiry,
+            peer_digest: peer.digest(),
+            peer_expiry: peer.grant.base.expires_at,
+        })
     }
 
     /// Keep a session up until `shutdown` turns true or the channel refuses this member for
     /// good. Returns the exit code and what to tell the user.
+    ///
+    /// There is one *current* session, which takes the requests of the entrances, and any
+    /// number of *draining* ones: sessions past their key bound that finish the streams they
+    /// carry. When the current session reports that it is past its bound, its successor is
+    /// built first; once that attempt is over the predecessor takes no new stream and ends
+    /// when its last stream does. A refusal for good (the grant revoked or expired) ends all
+    /// of them.
     pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) -> (i32, String) {
+        let channel = hex_encode(&self.join.channel.0[..8]);
+        let for_sessions = self.for_sessions();
+        let mut sessions: JoinSet<(u64, End)> = JoinSet::new();
+        let (moved_on_tx, mut moved_on) = mpsc::unbounded_channel::<u64>();
+        let mut next_id = 0u64;
+        let mut current: Option<Current> = None;
+        let mut want_successor = false;
         let mut pause = Duration::from_millis(500);
-        loop {
+        let mut connect_at = Instant::now();
+        let mut why = String::new();
+        let fatal = loop {
             if *shutdown.borrow() {
-                self.set_link("stopped", "shutdown");
-                return (0, String::new());
+                break None;
             }
-            self.set_link("connecting", "");
-            let began = Instant::now();
-            match self.attempt(&mut shutdown).await {
-                End::Shutdown => {
-                    self.set_link("stopped", "shutdown");
-                    return (0, String::new());
-                }
-                End::Fatal(code, message) => {
-                    refused("wrap", &hex_encode(&self.join.channel.0[..8]), None, &message);
-                    self.set_link("stopped", &message);
-                    return (code, message);
-                }
-                End::Rekey => {
-                    pause = Duration::from_millis(500);
-                    continue;
-                }
-                End::Retry(reason) => {
-                    if began.elapsed() > Duration::from_secs(30) {
-                        pause = Duration::from_millis(500);
+            let draining = (sessions.len() as u64).saturating_sub(u64::from(current.is_some()));
+            match &current {
+                Some(c) => self.set_link("connected", &c.peer, c.path, draining),
+                None => self.set_link("connecting", &why, "", draining),
+            }
+            if (current.is_none() || want_successor) && Instant::now() >= connect_at {
+                let connected = tokio::select! {
+                    c = self.connect() => c,
+                    _ = stopped(&mut shutdown) => Err(End::Shutdown),
+                };
+                // Whatever came of the attempt, the session past its bound takes no new
+                // stream from here on. The ones it carries stay with it.
+                // Handing over is ordered: the old session stops taking requests first, then
+                // the new one starts. A request is never taken by a session past its bound
+                // while its successor is up, so every stream opened from here on runs under
+                // the fresh keys.
+                if want_successor {
+                    if let Some(old) = current.take() {
+                        let _ = old.retire.send(true);
+                        let _ = tokio::time::timeout(Duration::from_secs(2), old.retired).await;
                     }
-                    eprintln!("ct-agent wrap: no session ({reason}); next attempt in {pause:?}");
-                    self.set_link("connecting", &reason);
-                    tokio::select! {
-                        _ = tokio::time::sleep(pause) => {}
-                        _ = stopped(&mut shutdown) => {}
-                    }
-                    pause = (pause * 2).min(Duration::from_secs(30));
+                    want_successor = false;
                 }
+                match connected {
+                    Ok(session) => {
+                        next_id += 1;
+                        let (retire, retire_rx) = watch::channel(false);
+                        let (retired_tx, retired) = oneshot::channel();
+                        current = Some(Current {
+                            id: next_id,
+                            peer: session.carrier.remote.to_string(),
+                            path: session.carrier.path,
+                            since: Instant::now(),
+                            retire,
+                            retired,
+                        });
+                        why.clear();
+                        sessions.spawn(crate::task_guard::tracked(run_session(
+                            next_id,
+                            session,
+                            for_sessions.clone(),
+                            moved_on_tx.clone(),
+                            retire_rx,
+                            retired_tx,
+                            shutdown.clone(),
+                        )));
+                    }
+                    Err(End::Shutdown) => break None,
+                    Err(End::Fatal(code, message)) => break Some((code, message)),
+                    Err(End::Retry(reason)) => {
+                        eprintln!("ct-agent wrap: no session ({reason}); next attempt in {pause:?}");
+                        why = reason;
+                        connect_at = Instant::now() + pause;
+                        pause = (pause * 2).min(Duration::from_secs(30));
+                    }
+                    Err(End::Rekey) => connect_at = Instant::now(),
+                }
+                continue;
+            }
+            tokio::select! {
+                Some(joined) = sessions.join_next(), if !sessions.is_empty() => {
+                    let (id, end) = match joined {
+                        Ok(done) => done,
+                        Err(e) => (0, End::Retry(format!("a session task failed: {e}"))),
+                    };
+                    let was_current = current.as_ref().is_some_and(|c| c.id == id);
+                    let lived = current.as_ref().map(|c| c.since.elapsed());
+                    if was_current {
+                        current = None;
+                    }
+                    match end {
+                        End::Shutdown => {}
+                        End::Fatal(code, message) => break Some((code, message)),
+                        End::Rekey => {
+                            if was_current {
+                                pause = Duration::from_millis(500);
+                                connect_at = Instant::now();
+                            }
+                        }
+                        End::Retry(reason) if was_current => {
+                            if lived.is_some_and(|l| l > Duration::from_secs(30)) {
+                                pause = Duration::from_millis(500);
+                            }
+                            eprintln!("ct-agent wrap: no session ({reason}); next attempt in {pause:?}");
+                            why = reason;
+                            connect_at = Instant::now() + pause;
+                            pause = (pause * 2).min(Duration::from_secs(30));
+                        }
+                        End::Retry(reason) => eprintln!("ct-agent wrap: a session past its key bound ended early ({reason})"),
+                    }
+                }
+                Some(id) = moved_on.recv() => {
+                    if current.as_ref().is_some_and(|c| c.id == id) {
+                        want_successor = true;
+                        connect_at = Instant::now();
+                    }
+                }
+                _ = tokio::time::sleep_until(connect_at), if current.is_none() => {}
+                _ = stopped(&mut shutdown) => break None,
+            }
+        };
+        match fatal {
+            Some((code, message)) => {
+                // Refused for good: nothing of this member's stays up, draining or not.
+                sessions.shutdown().await;
+                refused("wrap", &channel, None, &message);
+                self.set_link("stopped", &message, "", 0);
+                (code, message)
+            }
+            None => {
+                // Every session watches `shutdown` itself and closes its path with a code;
+                // a session that does not within five seconds is ended here.
+                let _ = tokio::time::timeout(Duration::from_secs(5), async { while sessions.join_next().await.is_some() {} }).await;
+                sessions.shutdown().await;
+                self.set_link("stopped", "shutdown", "", 0);
+                (0, String::new())
             }
         }
     }
+}
+
+/// The session the entrances' requests go to.
+struct Current {
+    id: u64,
+    peer: String,
+    path: &'static str,
+    since: Instant,
+    /// Turned true when a successor is ready (or could not be built): no new stream here.
+    retire: watch::Sender<bool>,
+    /// Completes when the session has stopped taking requests of the entrances for good.
+    retired: oneshot::Receiver<()>,
+}
+
+/// One session of a member from the moment it is up to its end.
+///
+/// At its key bound the session says so on `moved_on` and keeps working until `retire` turns
+/// true; from then on it opens no stream, and it ends when the last one it carries does.
+async fn run_session(
+    id: u64,
+    session: Session,
+    shared: Shared2,
+    moved_on: mpsc::UnboundedSender<u64>,
+    mut retire: watch::Receiver<bool>,
+    retired: oneshot::Sender<()>,
+    mut shutdown: watch::Receiver<bool>,
+) -> (u64, End) {
+    let Session { carrier, established, descriptor, own_digest, own_expiry, peer_digest, peer_expiry } = session;
+    let Carrier { send, recv, conn, .. } = carrier;
+    let (stop, stop_rx) = watch::channel(false);
+    let stats = Arc::new(FwdStats::default());
+    let (plain, engine, closed_to_new) = fwd::spawn_initiator_handing_over(shared.queue.clone(), shared.limits.clone(), stats.clone(), stop_rx);
+    let pump = ct_common::noise::noise_pump(established.transport, tokio::io::join(recv, send), plain);
+    tokio::pin!(pump);
+    // The engine's word that it is closed to new requests is passed on as it is: `retired`
+    // is dropped (which is the message) when `closed_to_new` completes or this session ends.
+    let mut retired = Some(retired);
+    tokio::pin!(closed_to_new);
+    let started = Instant::now();
+    let mut asked = false;
+    let mut draining: Option<Instant> = None;
+    let mut last_list = Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut recheck = tokio::time::interval_at(Instant::now() + shared.tuning.recheck, shared.tuning.recheck);
+    let mut fold = Fold::new();
+    let end = loop {
+        tokio::select! {
+            _ = &mut pump => {
+                break match peer_close_code(&conn) {
+                    Some(CLOSE_REVOKED) => match revocation_list(&shared.plane, &shared.tuning, &descriptor).await {
+                        Ok(l) if l.contains(&own_digest) => End::Fatal(EXIT_REFUSED, "this member's grant was revoked".to_string()),
+                        _ if now_unix() >= own_expiry => End::Fatal(EXIT_REFUSED, "this member's grant has expired".to_string()),
+                        _ => End::Retry("the provider ended the session: grant revoked".to_string()),
+                    },
+                    Some(CLOSE_REKEY) => End::Rekey,
+                    // Its last stream is done: the end this session was waiting for.
+                    _ if draining.is_some() => End::Rekey,
+                    _ => End::Retry(lost(&conn)),
+                };
+            }
+            _ = recheck.tick() => {
+                match revocation_list(&shared.plane, &shared.tuning, &descriptor).await {
+                    Ok(l) if l.contains(&own_digest) => break End::Fatal(EXIT_REFUSED, "this member's grant was revoked".to_string()),
+                    Ok(l) if l.contains(&peer_digest) => break End::Retry("the provider's grant was revoked".to_string()),
+                    Ok(_) => last_list = Instant::now(),
+                    Err(e) if last_list.elapsed() > shared.tuning.revocation_max_age => {
+                        break End::Retry(format!("revocation state unavailable: {e}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+            _ = tick.tick() => {
+                fold.run(&stats, &shared.stats);
+                let now = now_unix();
+                if now >= own_expiry {
+                    break End::Fatal(EXIT_REFUSED, "this member's grant has expired".to_string());
+                }
+                if now >= peer_expiry {
+                    break End::Retry("the provider's grant has expired".to_string());
+                }
+                if !asked && rekey_due(&shared.tuning.rekey, session_bytes(&stats), started.elapsed(), stats.streams_open.load(Ordering::Relaxed)) {
+                    asked = true;
+                    let _ = moved_on.send(id);
+                }
+                if drain_over(&shared.tuning, draining) {
+                    break End::Rekey;
+                }
+            }
+            _ = &mut closed_to_new, if retired.is_some() => {
+                retired = None;
+            }
+            changed = retire.changed(), if draining.is_none() => {
+                if changed.is_ok() && *retire.borrow() {
+                    draining = Some(Instant::now());
+                    // A stop is a drain: no new stream, the open ones finish, then the engine
+                    // ends and with it the pump above.
+                    let _ = stop.send(true);
+                    let open = stats.streams_open.load(Ordering::Relaxed);
+                    if open > 0 {
+                        eprintln!("ct-agent wrap: session {id} is past its key bound; it finishes {open} open stream(s), new ones use fresh keys");
+                    }
+                } else if changed.is_err() {
+                    // Nobody can retire this session any more; it runs on as it is.
+                    std::future::pending::<()>().await;
+                }
+            }
+            _ = stopped(&mut shutdown) => {
+                let _ = stop.send(true);
+                break End::Shutdown;
+            }
+        }
+    };
+    drop(engine);
+    fold.run(&stats, &shared.stats);
+    shared.counters.sessions.fetch_sub(1, Ordering::Relaxed);
+    let code = match &end {
+        End::Rekey => {
+            shared.counters.rekeys.fetch_add(1, Ordering::Relaxed);
+            CLOSE_REKEY
+        }
+        End::Fatal(..) => {
+            shared.counters.revoked.fetch_add(1, Ordering::Relaxed);
+            CLOSE_REVOKED
+        }
+        _ => CLOSE_NORMAL,
+    };
+    conn.close(VarInt::from_u32(code), b"");
+    (id, end)
 }
 
 #[cfg(test)]
@@ -742,19 +1125,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_session_is_rebuilt_at_a_bound_and_earlier_when_idle() {
+    fn the_member_moves_on_at_a_bound_and_earlier_when_idle() {
         let p = RekeyPolicy::DEFAULT;
         let (gib, hour) = (1u64 << 30, Duration::from_secs(3600));
-        assert!(!rebuild_due(&p, 0, Duration::ZERO, 0));
-        assert!(!rebuild_due(&p, gib / 2, hour / 2, 0));
+        assert!(!rekey_due(&p, 0, Duration::ZERO, 0));
+        assert!(!rekey_due(&p, gib / 2, hour / 2, 0));
         // Past three quarters: only while no stream is open.
-        assert!(rebuild_due(&p, gib / 4 * 3, Duration::ZERO, 0));
-        assert!(!rebuild_due(&p, gib / 4 * 3, Duration::ZERO, 1));
-        assert!(rebuild_due(&p, 0, hour / 4 * 3, 0));
-        assert!(!rebuild_due(&p, 0, hour / 4 * 3, 5));
+        assert!(rekey_due(&p, gib / 4 * 3, Duration::ZERO, 0));
+        assert!(!rekey_due(&p, gib / 4 * 3, Duration::ZERO, 1));
+        assert!(rekey_due(&p, 0, hour / 4 * 3, 0));
+        assert!(!rekey_due(&p, 0, hour / 4 * 3, 5));
         // At a bound: regardless.
-        assert!(rebuild_due(&p, gib, Duration::ZERO, 9));
-        assert!(rebuild_due(&p, 0, hour, 9));
+        assert!(rekey_due(&p, gib, Duration::ZERO, 9));
+        assert!(rekey_due(&p, 0, hour, 9));
+    }
+
+    #[test]
+    fn the_accepting_side_only_stops_new_streams_and_only_at_twice_a_bound() {
+        let p = RekeyPolicy::DEFAULT;
+        let (gib, hour) = (1u64 << 30, Duration::from_secs(3600));
+        assert!(!backstop_due(&p, gib, hour), "at the bound the member moves on by itself");
+        assert!(!backstop_due(&p, 2 * gib - 1, 2 * hour - Duration::from_secs(1)));
+        assert!(backstop_due(&p, 2 * gib, Duration::ZERO));
+        assert!(backstop_due(&p, 0, 2 * hour));
+        // Draining has no deadline unless one is configured.
+        let long_ago = Instant::now() - Duration::from_secs(1);
+        assert!(!drain_over(&Tuning::default(), Some(long_ago)));
+        assert!(!drain_over(&Tuning { drain_max: Some(Duration::from_secs(60)), ..Tuning::default() }, Some(long_ago)));
+        assert!(drain_over(&Tuning { drain_max: Some(Duration::from_millis(500)), ..Tuning::default() }, Some(long_ago)));
+        assert!(!drain_over(&Tuning { drain_max: Some(Duration::ZERO), ..Tuning::default() }, None));
     }
 
     #[test]
