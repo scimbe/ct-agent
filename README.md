@@ -85,20 +85,22 @@ latest release. A candidate — such as the ct-wrap candidates `0.9.0-ctwrap.rc.
 release, and is installed only where it is named:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.sh | bash -s -- --client-only --version 0.9.0-ctwrap.rc.2
+curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.sh | bash -s -- --client-only --version 0.9.0-ctwrap.rc.3
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.ps1))) -ClientOnly -Version 0.9.0-ctwrap.rc.2
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.ps1))) -ClientOnly -Version 0.9.0-ctwrap.rc.3
 ```
 
 (Until the ct-wrap branch is merged, take `setup.sh` / `setup.ps1` from the tag of the
-candidate instead of `main`: `.../ct-agent/v0.9.0-ctwrap.rc.2/scripts/setup.sh`.)
+candidate instead of `main`: `.../ct-agent/v0.9.0-ctwrap.rc.3/scripts/setup.sh`.)
 
 For a release of this line the installer checks the hybrid release signature (Ed25519
-and ML-DSA-65) itself and needs Python 3 for it. Without Python 3 it installs nothing
-and says so; `CT_AGENT_VERIFIER=/path/to/ct-agent` names an agent that is already on the
-machine as the checker instead.
+and ML-DSA-65) itself and needs Python 3 for it. It looks for Python 3 before it downloads
+anything; without it, it says what is missing and why, and installs nothing. Install it
+with `sudo apt install python3`, `brew install python` or `winget install Python.Python.3`
+(any other system: <https://www.python.org/downloads/>), or name an agent that is already
+on the machine as the checker: `CT_AGENT_VERIFIER=/path/to/ct-agent`.
 
 This is the one supported way to install `ct-agent` — it downloads the right
 [prebuilt release binary](https://github.com/scimbe/ct-agent/releases) for your
