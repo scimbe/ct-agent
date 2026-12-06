@@ -53,6 +53,11 @@ USAGE:
                                  Set CT_AGENT_AUTO_UPDATE=1 to do this automatically in the
                                  background while serving (see below) -- requires a process
                                  supervisor to actually restart into a newer build after a swap
+    ct-agent update --version V | --channel C | --rollback | --check
+                                 Install a named release (also a candidate such as
+                                 0.9.0-ctwrap.rc.1), the newest of a channel (stable, ct-wrap), or
+                                 put back the binary the last update replaced; see
+                                 `ct-agent update --help`
     ct-agent expose <cmd>       Offer local TCP/UDP services over an end-to-end encrypted
                                  channel (hybrid suite ct-e2e/1); see `ct-agent expose --help`
     ct-agent wrap <cmd>         Reach the services of such a channel on local ports; see
@@ -188,6 +193,15 @@ manifest is fetched and logged as \"unverified: no release key pinned\" and the 
 check decides, exactly as before. CT_AGENT_RELEASE_PUBKEY=<64 hex> pins a private build's
 own key instead (it replaces the compiled-in list). CT_AGENT_UPDATE_SKIP_VERIFY=1 bypasses
 the manifest check as well, loudly.
+
+Hybrid release signature: a build that pins a hybrid release key (native/release-keys/hybrid.pub)
+additionally REQUIRES release-manifest.hybrid with release-manifest.hybrid.sig -- one statement
+of every asset's size and sha256 under an Ed25519 AND an ML-DSA-65 signature, both of which must
+verify -- and refuses a release without it. CT_AGENT_RELEASE_HYBRID_PUBKEY=<hex> pins a private
+build's own hybrid key instead; CT_AGENT_RELEASES_API and CT_AGENT_RELEASE_ROOT point `update`
+at a private release stream (what it serves is still held to the pinned keys). An update keeps
+the binary it replaces as <binary>.previous; `ct-agent update --rollback` exchanges the two.
+Neither happens without the command.
 
 `manifest` (CADS-agent-marketplace: Compose services since Phase 1, Binary executables since
 Phase 5 -- K8s remains a reserved, unexecuted schema slot) reads:
@@ -520,9 +534,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // `scripts/setup.sh`'s install_docker(), which resolves the latest release
     // tag at INSTALL time for a fresh Docker build -- this is the host-native
     // counterpart for an already-running install updating itself in place.
-    if std::env::args().nth(1).as_deref() == Some("update") {
-        ct_agent::self_update::run_update(env!("CARGO_PKG_VERSION")).await?;
-        return Ok(());
+    // With arguments (`--version`, `--channel`, `--rollback`, `--check`) the same command
+    // installs a named release or puts the replaced binary back; a bare `update` is the
+    // check against the latest release it has always been. `self-update` is the same command.
+    if matches!(std::env::args().nth(1).as_deref(), Some("update") | Some("self-update")) {
+        let argv: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(ct_agent::self_update::command(env!("CARGO_PKG_VERSION"), &argv).await);
     }
 
     // ct-wrap (profile legacy-forward): `expose` offers local services over a channel with

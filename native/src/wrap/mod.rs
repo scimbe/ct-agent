@@ -79,6 +79,18 @@ mod isolation {
                 let raw = std::fs::read_to_string(&file).unwrap();
                 assert!(raw.contains("#[cfg(test)]\nmod ctwrap_web_compat_tests;"), "the compatibility test is test-only code");
             }
+            // The updater (decision 25): a build that pins a hybrid release key installs a
+            // release only if its manifest verifies under Ed25519 and ML-DSA-65. For that
+            // `self_update.rs` and its submodules call `wrap::release` -- the manifest format,
+            // its verification and the key types -- and nothing else of this module, and they
+            // name the candidates' version line in version strings (`0.9.0-ctwrap.rc.1`). Both
+            // are taken out here; what is left is held to the rule as it was. A build without
+            // a pinned hybrid key never calls the verification.
+            let text = if name == "self_update.rs" || name.starts_with("self_update/") || name.starts_with("self_update\\") {
+                text.replace("crate::wrap::release", "").replace("-ctwrap.", "-candidate.")
+            } else {
+                text
+            };
             let uses = text.matches("wrap::").count() - text.matches("ct_wrap::").count() - text.matches("ctwrap::").count();
             match name.as_str() {
                 // The declaration.

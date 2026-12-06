@@ -15,16 +15,33 @@
 //! ```
 //!
 //! The signature covers exactly these bytes and travels beside them (`<manifest>.sig`: hex of
-//! the hybrid signature). This module signs and verifies; `ct-agent update` still verifies
-//! releases the way it did before -- switching it over is a release decision, not a code path
-//! that turns itself on.
+//! the hybrid signature). This module signs and verifies. `ct-agent update` requires such a
+//! manifest (published as `release-manifest.hybrid`) once a hybrid release key is pinned in
+//! `native/release-keys/hybrid.pub` -- see `self_update.rs`.
 
 use ct_common::ctwrap::hybrid_sig::{HybridPublicKey, HybridSignature, HybridSigningKey};
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 
-use super::state::unhex;
+pub use super::state::unhex;
 use crate::codec::{hex_decode, hex_encode};
+
+/// The key types of a release signature, under the names the updater uses: it reaches the
+/// hybrid signature through this module only.
+pub type PublicKey = HybridPublicKey;
+/// See [`PublicKey`].
+pub type SigningKey = HybridSigningKey;
+
+/// The pre-release line of the candidates that carry this module (`v0.9.0-ctwrap.rc.1`): what
+/// the update channel `ct-wrap` follows besides the releases.
+pub const CANDIDATE_LINE: &str = "ctwrap";
+
+/// A release public key from the hex of its encoding.
+pub fn decode_public_key(hex: &str) -> Result<PublicKey, String> {
+    unhex(hex.trim())
+        .and_then(|b| HybridPublicKey::decode(&b).ok())
+        .ok_or_else(|| "not a hybrid release public key (hex of Ed25519 and ML-DSA-65)".to_string())
+}
 
 /// Signature domain of a release manifest.
 pub const RELEASE_DOMAIN: &[u8] = b"ct-agent-release-manifest-v1";
@@ -150,7 +167,14 @@ pub fn command(args: &[String]) -> i32 {
     const USAGE: &str = "\
 ct-agent release-manifest keygen <secret-key-file>
 ct-agent release-manifest sign --key <secret-key-file> --version V --out <manifest> <artifact>...
+ct-agent release-manifest sign --key-env <VARIABLE> --version V --out <manifest> <artifact>...
 ct-agent release-manifest verify --pubkey <hex> <manifest> [<artifact>...]
+ct-agent release-manifest verify --pinned <manifest> [<artifact>...]
+ct-agent release-manifest pinned
+
+--key-env reads the secret key as hex from an environment variable, so it never is a file.
+--pinned verifies against the release keys this build pins (the ones `ct-agent update`
+trusts); `pinned` lists their fingerprints, one per line.
 
 Signs and verifies a release manifest with Ed25519 and ML-DSA-65 (both must hold).
 The signature is written to and read from <manifest>.sig.";
@@ -180,14 +204,24 @@ The signature is written to and read from <manifest>.sig.";
                 Ok(())
             }
             Some("sign") => {
-                let key_path = value("--key").ok_or(USAGE)?;
                 let version = value("--version").ok_or(USAGE)?;
                 let out = value("--out").ok_or(USAGE)?;
-                let secret = zeroize::Zeroizing::new(std::fs::read(&key_path).map_err(|e| format!("{key_path}: {e}"))?);
-                let secret: &[u8; 64] = secret.as_slice().try_into().map_err(|_| format!("{key_path}: not a release key"))?;
+                let (source, secret) = match (value("--key"), value("--key-env")) {
+                    (Some(path), None) => {
+                        let bytes = zeroize::Zeroizing::new(std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?);
+                        (path, bytes)
+                    }
+                    (None, Some(name)) => {
+                        let hex = zeroize::Zeroizing::new(std::env::var(&name).map_err(|_| format!("{name}: not set"))?);
+                        let bytes = zeroize::Zeroizing::new(unhex(hex.trim()).ok_or_else(|| format!("{name}: not hex"))?);
+                        (name, bytes)
+                    }
+                    _ => return Err(USAGE.to_string()),
+                };
+                let secret: &[u8; 64] = secret.as_slice().try_into().map_err(|_| format!("{source}: not a release key"))?;
                 let key = HybridSigningKey::from_secret_bytes(secret);
                 let mut artifacts = Vec::new();
-                for path in files(&["--key", "--version", "--out"]) {
+                for path in files(&["--key", "--key-env", "--version", "--out"]) {
                     let name = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{path}: no file name"))?.to_string();
                     artifacts.push((name, std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?));
                 }
@@ -199,18 +233,35 @@ The signature is written to and read from <manifest>.sig.";
                 Ok(())
             }
             Some("verify") => {
-                let pubkey = value("--pubkey").ok_or(USAGE)?;
-                let key = unhex(pubkey.trim()).and_then(|b| HybridPublicKey::decode(&b).ok()).ok_or("--pubkey: not a hybrid public key (hex)")?;
-                let rest = files(&["--pubkey"]);
+                let pinned = args.iter().any(|a| a == "--pinned");
+                let keys = match value("--pubkey") {
+                    Some(_) if pinned => return Err(USAGE.to_string()),
+                    Some(pubkey) => vec![unhex(pubkey.trim()).and_then(|b| HybridPublicKey::decode(&b).ok()).ok_or("--pubkey: not a hybrid public key (hex)")?],
+                    None if pinned => {
+                        let keys = crate::self_update::pinned_hybrid_keys()?;
+                        if keys.is_empty() {
+                            return Err("this build pins no hybrid release key".to_string());
+                        }
+                        keys
+                    }
+                    None => return Err(USAGE.to_string()),
+                };
+                let rest: Vec<String> = files(&["--pubkey"]).into_iter().filter(|a| a != "--pinned").collect();
                 let (manifest_path, artifacts) = rest.split_first().ok_or(USAGE)?;
                 let text = std::fs::read_to_string(manifest_path).map_err(|e| format!("{manifest_path}: {e}"))?;
                 let signature = std::fs::read_to_string(format!("{manifest_path}.sig")).map_err(|e| format!("{manifest_path}.sig: {e}"))?;
-                let manifest = verify(&text, &signature, &[key])?;
+                let manifest = verify(&text, &signature, &keys)?;
                 for path in artifacts {
                     let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{path}: no file name"))?;
                     manifest.check(name, &std::fs::read(path).map_err(|e| format!("{path}: {e}"))?)?;
                 }
                 println!("ok: version {}, {} artifacts in the manifest, {} checked", manifest.version, manifest.artifacts.len(), artifacts.len());
+                Ok(())
+            }
+            Some("pinned") => {
+                for key in crate::self_update::pinned_hybrid_keys()? {
+                    println!("{}", hex_encode(&key.fingerprint()));
+                }
                 Ok(())
             }
             _ => Err(USAGE.to_string()),
@@ -297,5 +348,15 @@ mod tests {
         assert_eq!(command(&args(&["verify", "--pubkey", &public, &p("manifest"), &p("ct-agent")])), 1);
         assert_eq!(command(&args(&["verify", "--pubkey", &public, &p("manifest")])), 0);
         assert_eq!(command(&args(&["nonsense"])), 1);
+        // The key from a variable (hex) signs the same way; a wrong value signs nothing.
+        std::env::set_var("CT_TEST_RELEASE_KEY_HEX", hex_encode(&secret));
+        assert_eq!(command(&args(&["sign", "--key-env", "CT_TEST_RELEASE_KEY_HEX", "--version", "0.9.0-ctwrap.rc.1", "--out", &p("manifest2"), &p("ct-agent")])), 0);
+        assert_eq!(command(&args(&["verify", "--pubkey", &public, &p("manifest2"), &p("ct-agent")])), 0);
+        std::env::set_var("CT_TEST_RELEASE_KEY_HEX", "abcd");
+        assert_eq!(command(&args(&["sign", "--key-env", "CT_TEST_RELEASE_KEY_HEX", "--version", "0.9.0", "--out", &p("manifest3"), &p("ct-agent")])), 1);
+        assert!(!std::path::Path::new(&p("manifest3")).exists());
+        assert_eq!(command(&args(&["sign", "--key-env", "CT_TEST_RELEASE_KEY_UNSET", "--version", "0.9.0", "--out", &p("manifest3"), &p("ct-agent")])), 1);
+        // A manifest of another key does not verify against the pinned keys of this build.
+        assert_eq!(command(&args(&["verify", "--pinned", &p("manifest")])), 1);
     }
 }

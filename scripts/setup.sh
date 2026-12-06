@@ -12,6 +12,8 @@
 #   ./scripts/setup.sh --template       # also fetch the starter site template
 #   ./scripts/setup.sh --green          # push straight through to Grün (own cert)
 #   ./scripts/setup.sh --client-only    # just install the binary (ssh/ssh-config/login/channel)
+#   ./scripts/setup.sh --version V      # install exactly release V instead of the latest one
+#                                       # (also a candidate, e.g. 0.9.0-ctwrap.rc.1 for ct-wrap)
 #   ./scripts/setup.sh --help
 #
 # Env overrides: CT_RELEASE_BASE (default: this repo's GitHub releases), NO_COLOR.
@@ -43,9 +45,14 @@ Grün) and the commands you need to stop/reset it or go from Gelb to Grün.
   ./scripts/setup.sh --template       # also fetch the starter site template
   ./scripts/setup.sh --green          # push straight through to Grün (own cert)
   ./scripts/setup.sh --client-only    # just install the binary (ssh/ssh-config/login/channel)
+  ./scripts/setup.sh --version V      # install exactly release V instead of the latest one
+                                      # (also a candidate, e.g. 0.9.0-ctwrap.rc.1 for ct-wrap)
   ./scripts/setup.sh --help
 
 Piped: curl -fsSL .../setup.sh | bash -s -- --client-only
+
+Without --version the latest release is installed. A candidate is never the latest release:
+it is installed only when it is named here or by `ct-agent update --version V`.
 
 Env overrides: CT_RELEASE_BASE (default: this repo's GitHub releases), NO_COLOR.
 USAGE
@@ -61,6 +68,8 @@ ASSUME_YES=0
 WANT_TEMPLATE=0
 WANT_GREEN=0
 CLIENT_ONLY=0
+VERSION=""
+VERSION_GIVEN=0
 STATE_DIR="${CT_AGENT_STATE_DIR:-./.ct-agent-state}"
 PID_FILE="./ct-agent.pid"
 
@@ -71,6 +80,9 @@ while [ $# -gt 0 ]; do
     --template) WANT_TEMPLATE=1 ;;
     --green)    WANT_GREEN=1 ;;
     --client-only) CLIENT_ONLY=1 ;;
+    --version)  [ $# -ge 2 ] || die "--version needs a value (e.g. --version 0.9.0-ctwrap.rc.1)"
+                VERSION="$2"; VERSION_GIVEN=1; shift ;;
+    --version=*) VERSION="${1#--version=}"; VERSION_GIVEN=1 ;;
     -h|--help)  usage 0 ;;
     *)          die "unknown argument: $1 (try --help)" ;;
   esac
@@ -79,6 +91,20 @@ done
 
 if [ "$CLIENT_ONLY" -eq 1 ] && { [ "$MODE" = "docker" ] || [ "$WANT_TEMPLATE" -eq 1 ] || [ "$WANT_GREEN" -eq 1 ]; }; then
   die "--client-only installs just the CLI binary; it can't be combined with --docker/--template/--green"
+fi
+
+# --version: the release is named, so the download comes from that release's own directory
+# and not from wherever "latest" points. The value becomes a URL path segment: only the shape
+# of a release version is accepted (MAJOR.MINOR.PATCH, optionally -PRE of letters, digits, dots).
+if [ "$VERSION_GIVEN" -eq 1 ]; then
+  [ "$MODE" = "docker" ] && die "--version selects a release binary; the Docker image is built from the latest release (--docker cannot be combined with it)"
+  [ -z "${CT_RELEASE_BASE:-}" ] || die "--version and CT_RELEASE_BASE both name where to download from; give one (CT_AGENT_RELEASE_ROOT moves the root that --version resolves under)"
+  VERSION="${VERSION#v}"
+  if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z]{1,32}(\.[0-9A-Za-z]{1,32})*)?$'; then
+    die "--version '$VERSION' is not a release version (expected MAJOR.MINOR.PATCH, optionally with a pre-release part such as 0.9.0-ctwrap.rc.1)"
+  fi
+  RELEASE_ROOT="${CT_AGENT_RELEASE_ROOT:-https://github.com/scimbe/ct-agent/releases/download}"
+  RELEASE_BASE="${RELEASE_ROOT%/}/v${VERSION}"
 fi
 
 # --- 1. environment check ------------------------------------------------------
@@ -318,12 +344,12 @@ maybe_install_template() {
 download_binary() {
   local asset="ct-agent-${os}-${arch}"
   local url="${RELEASE_BASE%/}/${asset}"
-  log "downloading $asset"
+  log "downloading $asset${VERSION:+ of release v$VERSION}"
   curl -fsSL "$url" -o ./ct-agent.download -w '' || { rm -f ./ct-agent.download; die "download failed: $url"; }
   verify_release_asset ./ct-agent.download "$asset" || { rm -f ./ct-agent.download; die "refusing to install $asset"; }
   chmod +x ./ct-agent.download
   mv -f ./ct-agent.download ./ct-agent
-  ok "ct-agent binary ready"
+  ok "ct-agent binary ready${VERSION:+ (release v$VERSION)}"
 }
 
 sha256_of() {
@@ -357,11 +383,13 @@ verify_release_asset_in() {
   ok "checksum verified"
 
   case "${CT_AGENT_UPDATE_SKIP_VERIFY:-}" in
-    1|true|yes|on) warn "CT_AGENT_UPDATE_SKIP_VERIFY is set: release signature NOT verified"; return 0 ;;
+    1|true|yes|on) warn "CT_AGENT_UPDATE_SKIP_VERIFY is set: Ed25519 release signature NOT verified"
+                   verify_hybrid_manifest "$tmp" "$file" "$asset" "$expected"; return $? ;;
   esac
   if ! command -v openssl >/dev/null 2>&1 || ! openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
-    warn "OpenSSL >= 3 not found: the release signature was NOT verified (checksum only)"
-    return 0
+    warn "OpenSSL >= 3 not found: the Ed25519 release signature was NOT verified (checksum only)"
+    verify_hybrid_manifest "$tmp" "$file" "$asset" "$expected"
+    return $?
   fi
   curl -fsSL "$base/release-manifest.json" -o "$tmp/manifest" \
     || { warn "the release publishes no release-manifest.json"; return 1; }
@@ -385,7 +413,35 @@ verify_release_asset_in() {
   [ "$verified" -eq 1 ] || { warn "release-manifest.json does not verify against the pinned release key"; return 1; }
   grep -qF "\"$asset\":\"$expected\"" "$tmp/manifest" \
     || { warn "the signed release-manifest.json does not list $asset with this digest"; return 1; }
+  if [ -n "$VERSION" ] && ! grep -qF "\"tag\":\"v$VERSION\"" "$tmp/manifest"; then
+    warn "the signed release-manifest.json is not the one of release v$VERSION"; return 1
+  fi
   ok "release signature verified"
+  verify_hybrid_manifest "$tmp" "$file" "$asset" "$expected"
+}
+
+# A release with a hybrid manifest (release-manifest.hybrid: every asset's size and digest under
+# an Ed25519 AND an ML-DSA-65 signature) must list this download with exactly its size and
+# digest. The two signatures are checked by the downloaded binary against the release key it
+# pins (`release-manifest verify --pinned`), because no tool this script can count on verifies
+# ML-DSA-65. That binary has passed the checksum and the Ed25519 release signature above; what
+# this adds is that the hybrid statement is present, consistent and about this very file -- the
+# check that needs no trust in the download is the one `ct-agent update` makes from then on.
+verify_hybrid_manifest() {
+  local tmp="$1" file="$2" asset="$3" expected="$4" base="${RELEASE_BASE%/}" size
+  curl -fsSL "$base/release-manifest.hybrid" -o "$tmp/release-manifest.hybrid" 2>/dev/null || return 0
+  curl -fsSL "$base/release-manifest.hybrid.sig" -o "$tmp/release-manifest.hybrid.sig" 2>/dev/null \
+    || { warn "the release publishes release-manifest.hybrid without its signature"; return 1; }
+  size="$(wc -c < "$file" | tr -d '[:space:]')"
+  grep -qxF "artifact $expected $size $asset" "$tmp/release-manifest.hybrid" \
+    || { warn "release-manifest.hybrid does not list $asset with this size and digest"; return 1; }
+  if [ -n "$VERSION" ] && ! grep -qxF "version $VERSION" "$tmp/release-manifest.hybrid"; then
+    warn "release-manifest.hybrid is not the one of release v$VERSION"; return 1
+  fi
+  chmod +x "$file"
+  "$file" release-manifest verify --pinned "$tmp/release-manifest.hybrid" >/dev/null 2>"$tmp/hybrid.err" \
+    || { warn "the hybrid release signature does not verify: $(head -1 "$tmp/hybrid.err")"; return 1; }
+  ok "hybrid release signature verified (Ed25519 and ML-DSA-65, by the release key the binary pins)"
 }
 
 install_direct() {
@@ -577,7 +633,7 @@ client_only() {
   detect_env
   download_binary
   echo
-  log "done — ct-agent CLI installed at $(pwd)/ct-agent (no serving agent was started)"
+  log "done — ct-agent CLI${VERSION:+ v$VERSION} installed at $(pwd)/ct-agent (no serving agent was started)"
   echo "  move it onto your PATH, e.g.:  sudo install -m 0755 ./ct-agent /usr/local/bin/ct-agent"
   echo "  then see:  ct-agent --help"
 }
