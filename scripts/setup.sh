@@ -782,9 +782,8 @@ verify_hybrid_manifest() {
     return 0
   fi
   py="${CT_AGENT_PYTHON:-python3}"
-  if ! "$py" -I -c 'import hashlib, sys; hashlib.shake_256; sys.exit(0 if sys.version_info >= (3, 6) else 1)' >/dev/null 2>&1; then
-    warn "no Python 3 found ($py): this script cannot check the hybrid release signature"
-    warn "install Python 3 (macOS: xcode-select --install), or name an installed ct-agent in CT_AGENT_VERIFIER"
+  if ! have_python; then
+    python_missing "the download was discarded, nothing was installed"
     return 1
   fi
   keys="${CT_AGENT_RELEASE_HYBRID_PUBKEY:-$RELEASE_HYBRID_PUBKEYS}"
@@ -980,6 +979,43 @@ final_report() {
 
 # The CLI subcommands (ssh, ssh-config, login, channel ...) take everything via
 # flags/args and need no .env, tunnel config or running agent (#219).
+# The Python 3 the script's verifier runs with (CT_AGENT_PYTHON names another one).
+have_python() {
+  "${CT_AGENT_PYTHON:-python3}" -I -c 'import hashlib, sys; hashlib.shake_256; sys.exit(0 if sys.version_info >= (3, 6) else 1)' >/dev/null 2>&1
+}
+
+# What is missing, why it is needed, where to get it.
+PYTHON_HELP_URL="https://www.python.org/downloads/"
+python_missing() { # <what happened to the installation>
+  {
+    printf "${C_R}error:${C_0} Python 3 is missing (looked for: %s)\n" "${CT_AGENT_PYTHON:-python3}"
+    printf '  why: this installer checks the hybrid release signature (Ed25519 and ML-DSA-65) of the\n'
+    printf '       download itself, with its own verifier; without Python 3 it cannot check the hybrid release signature\n'
+    printf '  how to install Python 3: %s\n' "$PYTHON_HELP_URL"
+    printf '       Debian/Ubuntu: sudo apt install python3    macOS: brew install python    Windows: winget install Python.Python.3\n'
+    printf '  or name a ct-agent that is already on this machine as the checker: CT_AGENT_VERIFIER=/path/to/ct-agent\n'
+    printf '  %s\n' "$1"
+  } >&2
+}
+
+# Before anything is downloaded: a release that is named (--version) carries a hybrid
+# manifest, and this script needs Python 3 to check it. Without one it stops here, not
+# after the download. Not asked for: v0.8.1 (pinned by SHA-256, no hybrid manifest), an
+# installed ct-agent as the checker (CT_AGENT_VERIFIER), a private mirror installed on its
+# classic checks (CT_AGENT_ALLOW_CLASSIC_RELEASE), and the Docker mode, which downloads no
+# binary. Without --version the release is whatever "latest" is when the download answers;
+# if that one carries a hybrid manifest, verify_hybrid_manifest says the same thing then.
+require_release_checker() {
+  [ "$MODE" = "docker" ] && return 0
+  [ -n "${CT_AGENT_VERIFIER:-}" ] && return 0
+  [ "$VERSION_GIVEN" -eq 1 ] || return 0
+  [ "$VERSION" = "0.8.1" ] && return 0
+  case "${CT_AGENT_ALLOW_CLASSIC_RELEASE:-}" in 1|true|yes|on) return 0 ;; esac
+  have_python && return 0
+  python_missing "nothing was downloaded, nothing was installed"
+  exit 1
+}
+
 client_only() {
   detect_env
   download_binary
@@ -990,6 +1026,7 @@ client_only() {
 }
 
 main() {
+  require_release_checker
   if [ "$CLIENT_ONLY" -eq 1 ]; then client_only; return; fi
   detect_env
   confirm_mode

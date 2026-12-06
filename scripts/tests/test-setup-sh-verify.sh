@@ -164,6 +164,41 @@ expect_refused "another binary under a genuine hybrid manifest is refused" "does
 # No checker on this machine (macOS without Python, for one): refused, not "checksum only".
 hybrid_install "$m/hybrid" CT_AGENT_PYTHON=/nonexistent/python3
 expect_refused "without a Python 3 the install is refused" "cannot check the hybrid release signature"
+printf '%s' "$out" | grep -qF "Python 3 is missing" && printf '%s' "$out" | grep -qF "https://www.python.org/downloads/" \
+  && echo "ok: that refusal says what is missing and where to get it" || { echo "FAIL: the refusal names no Python 3 or no link: $out" >&2; fail=1; }
+
+# A named release (--version): the same question is asked before anything is downloaded.
+# The release root of these runs does not exist, so a download would fail with another text.
+precheck() { # <version> [VAR=value ...]
+  local version="$1"; shift
+  dir="$(mktemp -d)"
+  out=$(cd "$dir" && env -i PATH="$PATH" HOME="$dir" CT_AGENT_RELEASE_ROOT="file://$m/no-such-root" "$@" \
+    bash "$SETUP_SH" --client-only --version "$version" 2>&1 </dev/null)
+  rc=$?
+}
+precheck 0.9.0-ctwrap.rc.3 CT_AGENT_PYTHON=/nonexistent/python3
+expect_refused "a named release without a Python 3 is refused" "Python 3 is missing (looked for: /nonexistent/python3)"
+if printf '%s' "$out" | grep -qF "hybrid release signature" && printf '%s' "$out" | grep -qF "https://www.python.org/downloads/" \
+   && printf '%s' "$out" | grep -qF "nothing was downloaded, nothing was installed" \
+   && ! printf '%s' "$out" | grep -qE "downloading|download failed|checking your environment" && [ -z "$(ls -A "$dir")" ]; then
+  echo "ok: it says why, gives the link, and has neither downloaded nor written anything"
+else
+  echo "FAIL: the refusal before the download is not as specified (dir: $(ls -A "$dir")): $out" >&2; fail=1
+fi
+# Where the check is not needed, or another checker is named, the script goes on to the
+# download (which fails here, the root being empty) and does not ask for Python.
+for case in "0.8.1 CT_AGENT_PYTHON=/nonexistent/python3" \
+            "0.9.0-ctwrap.rc.3 CT_AGENT_PYTHON=/nonexistent/python3 CT_AGENT_VERIFIER=/usr/local/bin/ct-agent" \
+            "0.9.0-ctwrap.rc.3 CT_AGENT_PYTHON=/nonexistent/python3 CT_AGENT_ALLOW_CLASSIC_RELEASE=1" \
+            "0.9.0-ctwrap.rc.3"; do
+  # shellcheck disable=SC2086
+  precheck $case
+  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qF "download failed" && ! printf '%s' "$out" | grep -qF "Python 3 is missing"; then
+    echo "ok: no question for Python before the download: --version $case"
+  else
+    echo "FAIL: --version $case: expected the download to be tried: rc=$rc $out" >&2; fail=1
+  fi
+done
 
 # The Ed25519 check skipped (what a machine without OpenSSL 3 does): the hybrid one decides.
 hybrid_install "$m/selfsigned" CT_AGENT_UPDATE_SKIP_VERIFY=1

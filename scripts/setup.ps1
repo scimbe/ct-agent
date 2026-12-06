@@ -592,6 +592,42 @@ if __name__ == "__main__":
 # <<< ct-release-verify.py
 '@
 
+# What is missing, why it is needed, where to get it.
+$PythonHelpUrl = 'https://www.python.org/downloads/'
+function Get-PythonMissingMessage([string]$outcome) {
+  $looked = if ($env:CT_AGENT_PYTHON) { $env:CT_AGENT_PYTHON } else { 'python3, python, py -3' }
+  return @(
+    "Python 3 is missing (looked for: $looked)",
+    '  why: this installer checks the hybrid release signature (Ed25519 and ML-DSA-65) of the',
+    '       download itself, with its own verifier; without Python 3 it cannot check the hybrid release signature',
+    "  how to install Python 3: $PythonHelpUrl",
+    '       Windows: winget install Python.Python.3    macOS: brew install python    Debian/Ubuntu: sudo apt install python3',
+    '  or name a ct-agent that is already on this machine as the checker: $env:CT_AGENT_VERIFIER = ''C:\path\to\ct-agent.exe''',
+    "  $outcome"
+  ) -join "`n"
+}
+
+# Whether the check of the hybrid manifest is certain to be needed, known before anything is
+# downloaded: a named release (-Version) other than v0.8.1 (pinned by SHA-256), with no
+# installed ct-agent as the checker, not a private mirror on its classic checks, not Docker.
+# Without -Version the release is whatever "latest" is when the download answers; if that
+# one carries a hybrid manifest, Install-Binary says the same thing then.
+function Test-ReleaseCheckerNeeded([bool]$versionGiven, [string]$version, [string]$mode) {
+  if ($mode -eq 'docker') { return $false }
+  if ($env:CT_AGENT_VERIFIER) { return $false }
+  if (-not $versionGiven) { return $false }
+  if ($version -eq '0.8.1') { return $false }
+  if ($env:CT_AGENT_ALLOW_CLASSIC_RELEASE -in @('1', 'true', 'yes', 'on')) { return $false }
+  return $true
+}
+
+# Before anything is downloaded: without a Python 3 for the verifier, stop here.
+function Assert-ReleaseChecker {
+  if (-not (Test-ReleaseCheckerNeeded $script:VersionGiven $script:Version $Mode)) { return }
+  if (Find-Python) { return }
+  Die (Get-PythonMissingMessage 'nothing was downloaded, nothing was installed')
+}
+
 # The Python 3 to run the verifier with: $env:CT_AGENT_PYTHON, python3, python, or py -3.
 function Find-Python {
   $candidates = @()
@@ -668,7 +704,7 @@ function Install-Binary {
         } else {
           $python = Find-Python
           if (-not $python) {
-            $refuse = 'no Python 3 found: this script cannot check the hybrid release signature (install Python 3, or name an installed ct-agent in CT_AGENT_VERIFIER)'
+            $refuse = Get-PythonMissingMessage 'the download was discarded, nothing was installed'
           } else {
             $verifyPath = Join-Path $tmp 'ct-release-verify.py'
             [System.IO.File]::WriteAllText($verifyPath, ($ReleaseVerifier -replace "`r`n", "`n"), $utf8)
@@ -908,6 +944,7 @@ function Show-FinalReport {
 
 function Invoke-Main {
   Initialize-Release
+  Assert-ReleaseChecker
   if ($ClientOnly) { Install-ClientOnly; return }
   Test-Environment
   Confirm-Mode

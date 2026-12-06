@@ -40,5 +40,28 @@ Check 'an unknown architecture has no asset' $null (Get-AssetArch 'IA64')
 # Without -Version the latest release is what is asked for.
 Check 'default is the latest release' 'https://github.com/scimbe/ct-agent/releases/latest/download' $ReleaseBase
 
+# Before anything is downloaded: when the check of the hybrid manifest is certain to be needed.
+$savedEnv = @{ V = $env:CT_AGENT_VERIFIER; C = $env:CT_AGENT_ALLOW_CLASSIC_RELEASE; P = $env:CT_AGENT_PYTHON }
+$env:CT_AGENT_VERIFIER = $null; $env:CT_AGENT_ALLOW_CLASSIC_RELEASE = $null; $env:CT_AGENT_PYTHON = $null
+Check 'a named candidate needs the checker' $true (Test-ReleaseCheckerNeeded $true '0.9.0-ctwrap.rc.3' 'direct')
+Check 'v0.8.1 is pinned by SHA-256 and needs none' $false (Test-ReleaseCheckerNeeded $true '0.8.1' 'direct')
+Check 'without -Version the question is asked at the download' $false (Test-ReleaseCheckerNeeded $false '' 'direct')
+Check 'the Docker mode downloads no binary' $false (Test-ReleaseCheckerNeeded $true '0.9.0-ctwrap.rc.3' 'docker')
+$env:CT_AGENT_VERIFIER = 'C:\ct-agent.exe'
+Check 'an installed ct-agent is the checker' $false (Test-ReleaseCheckerNeeded $true '0.9.0-ctwrap.rc.3' 'direct')
+$env:CT_AGENT_VERIFIER = $null; $env:CT_AGENT_ALLOW_CLASSIC_RELEASE = '1'
+Check 'a private mirror on its classic checks needs none' $false (Test-ReleaseCheckerNeeded $true '0.7.0' 'direct')
+$env:CT_AGENT_ALLOW_CLASSIC_RELEASE = $null
+$message = Get-PythonMissingMessage 'nothing was downloaded, nothing was installed'
+Check 'the message says what is missing' $true ($message.StartsWith('Python 3 is missing (looked for: python3, python, py -3)'))
+Check 'the message says why' $true ($message.Contains('hybrid release signature'))
+Check 'the message gives the link' $true ($message.Contains('https://www.python.org/downloads/'))
+Check 'the message gives the package command' $true ($message.Contains('winget install Python.Python.3'))
+Check 'the message says that nothing was installed' $true ($message.Contains('nothing was downloaded, nothing was installed'))
+$env:CT_AGENT_PYTHON = 'C:\no-such-python.exe'
+Check 'a Python that does not exist is not found' $true ($null -eq (Find-Python))
+Check 'the message names the Python that was looked for' $true ((Get-PythonMissingMessage 'x').Contains('C:\no-such-python.exe'))
+$env:CT_AGENT_VERIFIER = $savedEnv.V; $env:CT_AGENT_ALLOW_CLASSIC_RELEASE = $savedEnv.C; $env:CT_AGENT_PYTHON = $savedEnv.P
+
 if ($script:Fail) { Write-Host 'FAIL: setup.ps1 release selection regressed' -ForegroundColor Red; exit 1 }
 Write-Host 'PASS: setup.ps1 selects the release and the asset as documented'
