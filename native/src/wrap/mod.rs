@@ -65,8 +65,19 @@ mod isolation {
         sources(&src, &mut files);
         assert!(files.len() > 30, "the walk found the crate's sources");
         for file in files {
-            let text = std::fs::read_to_string(&file).unwrap();
             let name = file.strip_prefix(&src).unwrap().to_string_lossy().into_owned();
+            // The browser strand's compatibility test (`channel_run/ctwrap_web_compat_tests.rs`,
+            // compiled under `#[cfg(test)]` only) drives the classic forward engine with the
+            // mux of the other crate, `ct_agent_wasm::wrap::mux`. Neither its name nor that
+            // path is this module, so both are taken out before the text is searched. What is
+            // left is held to the same rule as every other file.
+            let text = std::fs::read_to_string(&file).unwrap().replace("ct_agent_wasm::wrap::", "").replace("ctwrap_web_compat_tests", "");
+            // Only where that file exists: this check lives in the strand of the native
+            // module and holds with and without the browser strand merged in.
+            if name == "channel_run/mod.rs" && src.join("channel_run/ctwrap_web_compat_tests.rs").exists() {
+                let raw = std::fs::read_to_string(&file).unwrap();
+                assert!(raw.contains("#[cfg(test)]\nmod ctwrap_web_compat_tests;"), "the compatibility test is test-only code");
+            }
             let uses = text.matches("wrap::").count() - text.matches("ct_wrap::").count() - text.matches("ctwrap::").count();
             match name.as_str() {
                 // The declaration.
