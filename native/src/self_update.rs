@@ -51,6 +51,15 @@
 //! `--restart=always`); without one, enabling this trades "silently stale
 //! forever" for "silently stopped after the next update" -- also bad, just
 //! differently. Off by default, and its own startup notice says so.
+//!
+//! **Reaching the releases API** (#1181): behind a shared or NAT address the
+//! anonymous API limit is used up by others and the check gets 403. A
+//! `GITHUB_TOKEN` in the environment is sent (to GitHub's API only, never to a
+//! mirror, never logged) for the authenticated limit. Every API GET is retried
+//! with bounded exponential backoff and equal jitter on a rate limit, a 5xx, a
+//! timeout or a connection error -- not on a 404 or another refusal. When the
+//! `latest` check still fails that way, the tag is read off the redirect of the
+//! release page's `/latest`, which the API limit does not count.
 
 mod swap;
 mod version;
@@ -66,9 +75,22 @@ use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-/// The GitHub API endpoint this checks against. A plain, unauthenticated GET
-/// -- no token needed, same rate limits any anonymous release-checker has.
+/// The GitHub API endpoint this checks against. Unauthenticated unless
+/// [`GITHUB_TOKEN_ENV`] is set (#1181): behind a shared or NAT address the
+/// anonymous rate limit is used up by others, and the check then gets 403.
 const RELEASES_API: &str = "https://api.github.com/repos/scimbe/ct-agent/releases";
+
+/// The release web page whose `/latest` redirects to `/tag/<tag>` of the newest release. It is
+/// not served by the REST API and not counted against the API's anonymous limit, so it is the
+/// fallback for the `latest` check when the API keeps refusing (#1181).
+const RELEASE_PAGE_ROOT: &str = "https://github.com/scimbe/ct-agent/releases";
+
+/// A GitHub token for the releases API (#1181). Sent only to [`GITHUB_API_ORIGIN`], never to a
+/// mirror named by [`RELEASES_API_ENV`] or to a download host, and never written to a log.
+pub(crate) const GITHUB_TOKEN_ENV: &str = "GITHUB_TOKEN";
+
+/// The only origin [`GITHUB_TOKEN_ENV`] is sent to.
+const GITHUB_API_ORIGIN: &str = "https://api.github.com/";
 
 /// Env override of [`RELEASES_API`] for a private release stream (a mirror that answers
 /// `<url>/latest` and `<url>?per_page=N` like GitHub does). What is installed from it is
@@ -323,10 +345,12 @@ fn platform_asset_name() -> Result<String, String> {
 /// pure function.
 pub async fn check_latest(current_version: &str) -> Result<UpdateCheck, String> {
     let client = http_client(current_version)?;
-    let url = format!("{}/latest", endpoint(RELEASES_API_ENV, RELEASES_API)?);
-    let body = api_get(&client, &url).await?;
-    let latest_version =
-        extract_tag_name(&body).ok_or_else(|| "no tag_name in the releases API response".to_string())?;
+    let api = endpoint(RELEASES_API_ENV, RELEASES_API)?;
+    // The web-page fallback belongs to GitHub's own release stream; a mirror has none.
+    let page_root = (api == RELEASES_API).then_some(RELEASE_PAGE_ROOT);
+    let token = github_token_from(|k| std::env::var(k).ok());
+    let token = token_for_url(&api, token.as_deref());
+    let latest_version = latest_tag(&client, &api, page_root, token, &RetryPolicy::DEFAULT).await?;
     let asset_name = platform_asset_name()?;
     Ok(UpdateCheck {
         update_available: version_is_newer(current_version, &latest_version),
@@ -336,13 +360,209 @@ pub async fn check_latest(current_version: &str) -> Result<UpdateCheck, String> 
     })
 }
 
-async fn api_get(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    let resp = client.get(url).send().await.map_err(|e| format!("GET {url}: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("GET {url}: HTTP {}", resp.status()));
+/// The tag of the newest release: from `<api>/latest`, and when the API keeps failing with a
+/// transient cause (rate limit, 5xx, timeout -- not a 404), from the redirect of
+/// `<page_root>/latest` if there is a page root (#1181).
+async fn latest_tag(
+    client: &reqwest::Client,
+    api: &str,
+    page_root: Option<&str>,
+    token: Option<&str>,
+    policy: &RetryPolicy,
+) -> Result<String, String> {
+    let url = format!("{api}/latest");
+    match api_get_with(client, &url, token, policy).await {
+        Ok(body) => extract_tag_name(&body).ok_or_else(|| "no tag_name in the releases API response".to_string()),
+        Err(e) if e.transient => match page_root {
+            Some(root) => {
+                eprintln!("ct-agent: releases API failed ({}); asking the release page instead", e.message);
+                latest_tag_from_page(client, root, policy)
+                    .await
+                    .map_err(|fallback| format!("{}; fallback: {fallback}", e.message))
+            }
+            None => Err(e.message),
+        },
+        Err(e) => Err(e.message),
     }
-    let body = read_body_capped(resp, url, MAX_API_BYTES).await?;
-    String::from_utf8(body).map_err(|e| format!("GET {url}: non-UTF-8 body: {e}"))
+}
+
+/// `<root>/latest` answers with a redirect to `<root>/tag/<tag>`; the tag is read off the final
+/// URL, the page itself is never read. The tag is held to the same shape as one from the API.
+async fn latest_tag_from_page(client: &reqwest::Client, root: &str, policy: &RetryPolicy) -> Result<String, String> {
+    let url = format!("{}/latest", root.trim_end_matches('/'));
+    let url_ref = url.as_str();
+    let final_url = with_retry(policy, || async move {
+        let url = url_ref;
+        let resp = client.get(url).send().await.map_err(|e| request_failure(url, &e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(status_failure(url, status, resp.headers(), ""));
+        }
+        Ok(resp.url().clone())
+    })
+    .await
+    .map_err(|e| e.message)?;
+    let tag = final_url
+        .path()
+        .rsplit_once("/tag/")
+        .map(|(_, tag)| tag.trim_end_matches('/').to_string())
+        .ok_or_else(|| format!("GET {url}: did not redirect to a release tag (ended at {})", final_url.path()))?;
+    if Version::parse(&tag).is_none() || !tag.starts_with('v') {
+        return Err(format!("GET {url}: redirected to {tag:?}, not a vMAJOR.MINOR.PATCH[-PRE] tag"));
+    }
+    Ok(tag)
+}
+
+/// The token for the releases API, if any: [`GITHUB_TOKEN_ENV`] when it is set and non-empty. Whether it may go to a given URL is [`token_for_url`]'s decision.
+fn github_token_from(f: impl Fn(&str) -> Option<String>) -> Option<String> {
+    f(GITHUB_TOKEN_ENV).map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// The token only ever goes to GitHub's own API over https: never to a mirror, never in clear.
+fn token_for_url<'a>(url: &str, token: Option<&'a str>) -> Option<&'a str> {
+    token.filter(|_| url.starts_with(GITHUB_API_ORIGIN))
+}
+
+async fn api_get(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    let token = github_token_from(|k| std::env::var(k).ok());
+    api_get_with(client, url, token_for_url(url, token.as_deref()), &RetryPolicy::DEFAULT)
+        .await
+        .map_err(|e| e.message)
+}
+
+/// GET `url` and return its body, retried per `policy` on a transient failure. `token`, when
+/// given, is sent as a bearer token in a header marked sensitive; it never appears in a URL or
+/// a message. Callers decide with [`token_for_url`] whether it may go to `url`.
+async fn api_get_with(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    policy: &RetryPolicy,
+) -> Result<String, FetchFailure> {
+    with_retry(policy, || async move {
+        let mut req = client.get(url).header(reqwest::header::ACCEPT, "application/vnd.github+json");
+        if let Some(token) = token {
+            let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| FetchFailure::permanent(format!("GET {url}: {GITHUB_TOKEN_ENV} is not a valid header value")))?;
+            value.set_sensitive(true);
+            req = req.header(reqwest::header::AUTHORIZATION, value);
+        }
+        let resp = req.send().await.map_err(|e| request_failure(url, &e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let headers = resp.headers().clone();
+            // A rate-limit 403 says so in its body when the headers do not; a short read suffices.
+            let body = read_body_capped(resp, url, MAX_ERROR_BODY_BYTES).await.unwrap_or_default();
+            return Err(status_failure(url, status, &headers, &String::from_utf8_lossy(&body)));
+        }
+        let body = read_body_capped(resp, url, MAX_API_BYTES).await.map_err(FetchFailure::transient)?;
+        String::from_utf8(body).map_err(|e| FetchFailure::permanent(format!("GET {url}: non-UTF-8 body: {e}")))
+    })
+    .await
+}
+
+/// Ceiling on the body of an error response that is read to tell a rate limit from a refusal.
+const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
+
+/// Why a GET failed, and whether trying again can help.
+#[derive(Debug)]
+pub(crate) struct FetchFailure {
+    message: String,
+    /// Rate limit (403/429), 5xx, timeout, connection or body-read error. Not a 404 or any
+    /// other refusal: repeating those gives the same answer.
+    transient: bool,
+    /// The server's own `Retry-After`, in seconds, when it gave one.
+    retry_after: Option<Duration>,
+}
+
+impl FetchFailure {
+    fn transient(message: String) -> Self {
+        FetchFailure { message, transient: true, retry_after: None }
+    }
+    fn permanent(message: String) -> Self {
+        FetchFailure { message, transient: false, retry_after: None }
+    }
+}
+
+fn request_failure(url: &str, e: &reqwest::Error) -> FetchFailure {
+    // reqwest's Display carries the URL and the cause, never the request headers.
+    let cause = if e.is_timeout() { "timed out" } else if e.is_connect() { "could not connect" } else { "request failed" };
+    FetchFailure::transient(format!("GET {url}: {cause}: {e}"))
+}
+
+/// Classify a non-2xx answer. A 403 is a rate limit when GitHub says so (`x-ratelimit-remaining:
+/// 0`, a `Retry-After`, or "rate limit" in the body) and a plain refusal otherwise.
+fn status_failure(url: &str, status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap, body: &str) -> FetchFailure {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    let retry_after = header("retry-after").and_then(|v| v.parse::<u64>().ok()).map(Duration::from_secs);
+    let rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || (status == reqwest::StatusCode::FORBIDDEN
+            && (header("x-ratelimit-remaining") == Some("0")
+                || retry_after.is_some()
+                || body.to_ascii_lowercase().contains("rate limit")));
+    let (transient, cause) = if rate_limited {
+        (true, format!("rate limited (set {GITHUB_TOKEN_ENV} for the authenticated limit)"))
+    } else if status.is_server_error() {
+        (true, "server error".to_string())
+    } else if status == reqwest::StatusCode::NOT_FOUND {
+        (false, "not found".to_string())
+    } else {
+        (false, "refused".to_string())
+    };
+    FetchFailure { message: format!("GET {url}: HTTP {status}: {cause}"), transient, retry_after }
+}
+
+/// Bounded exponential backoff with equal jitter for the releases API and the fallback page.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RetryPolicy {
+    /// Attempts in all, the first included.
+    attempts: u32,
+    base: Duration,
+    max: Duration,
+}
+
+impl RetryPolicy {
+    /// Four attempts, waits of about 2, 4 and 8 s: a transient failure is ridden out within
+    /// one check, and a lasting one costs well under a minute before the check gives up.
+    pub(crate) const DEFAULT: RetryPolicy =
+        RetryPolicy { attempts: 4, base: Duration::from_secs(2), max: Duration::from_secs(30) };
+
+    /// The wait before attempt `retry + 1` (`retry` counts from 0): `base * 2^retry`, capped at
+    /// `max`, then jittered into its upper half. A server's `Retry-After` lengthens it, never
+    /// beyond `max`.
+    fn delay(&self, retry: u32, retry_after: Option<Duration>, rand01: f64) -> Duration {
+        let backoff = self.base.saturating_mul(1u32 << retry.min(16)).min(self.max);
+        let jittered = crate::reconnect::equal_jitter(backoff, rand01);
+        jittered.max(retry_after.unwrap_or_default()).min(self.max)
+    }
+}
+
+/// Run `attempt` until it succeeds, fails permanently, or `policy` is spent. Each retry is
+/// logged with its cause and wait.
+async fn with_retry<T, F, Fut>(policy: &RetryPolicy, mut attempt: F) -> Result<T, FetchFailure>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, FetchFailure>>,
+{
+    let attempts = policy.attempts.max(1);
+    let mut retry = 0;
+    loop {
+        match attempt().await {
+            Ok(v) => return Ok(v),
+            Err(e) if e.transient && retry + 1 < attempts => {
+                let wait = policy.delay(retry, e.retry_after, rand::random::<f64>());
+                retry += 1;
+                eprintln!("ct-agent: {} -- retry {retry}/{} in {:.1}s", e.message, attempts - 1, wait.as_secs_f64());
+                tokio::time::sleep(wait).await;
+            }
+            Err(mut e) => {
+                if e.transient && attempts > 1 {
+                    e.message = format!("{} (gave up after {attempts} attempts)", e.message);
+                }
+                return Err(e);
+            }
+        }
+    }
 }
 
 /// Ceiling on a releases API response (a page of 30 releases with all their assets is
@@ -2606,5 +2826,227 @@ mod tests {
         assert_eq!(newest_in_channel(&later, Channel::CtWrap).unwrap().as_deref(), Some("v0.9.0"));
         assert_eq!(newest_in_channel("[]", Channel::CtWrap).unwrap(), None);
         assert!(newest_in_channel(r#"{"message":"rate limited"}"#, Channel::CtWrap).is_err());
+    }
+
+    // ---- #1181: token, retry with backoff, fallback to the release page ----
+
+    /// One scripted answer of the mock API.
+    #[derive(Clone)]
+    enum Answer {
+        /// Status, extra headers, body.
+        Status(u16, Vec<(&'static str, String)>, String),
+        /// Hold the request longer than the client waits.
+        Hang(Duration),
+    }
+
+    #[derive(Default)]
+    struct ScriptedApi {
+        /// Per path: the answers in order; the last one repeats.
+        scripts: std::sync::Mutex<HashMap<String, std::collections::VecDeque<Answer>>>,
+        hits: std::sync::Mutex<HashMap<String, usize>>,
+        auth: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ScriptedApi {
+        fn hits(&self, path: &str) -> usize {
+            self.hits.lock().unwrap().get(path).copied().unwrap_or(0)
+        }
+    }
+
+    async fn serve_scripted(AxState(s): AxState<Arc<ScriptedApi>>, req: axum::extract::Request) -> axum::response::Response {
+        let path = req.uri().path().to_string();
+        if let Some(a) = req.headers().get("authorization") {
+            s.auth.lock().unwrap().push(a.to_str().unwrap().to_string());
+        }
+        *s.hits.lock().unwrap().entry(path.clone()).or_default() += 1;
+        let answer = {
+            let mut scripts = s.scripts.lock().unwrap();
+            match scripts.get_mut(&path) {
+                Some(q) if q.len() > 1 => q.pop_front(),
+                Some(q) => q.front().cloned(),
+                None => None,
+            }
+        };
+        match answer {
+            Some(Answer::Status(code, headers, body)) => {
+                let mut resp = (StatusCode::from_u16(code).unwrap(), body).into_response();
+                for (k, v) in headers {
+                    resp.headers_mut().insert(k, v.parse().unwrap());
+                }
+                resp
+            }
+            Some(Answer::Hang(d)) => {
+                tokio::time::sleep(d).await;
+                StatusCode::OK.into_response()
+            }
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn spawn_scripted(scripts: Vec<(&str, Vec<Answer>)>) -> (String, Arc<ScriptedApi>) {
+        let state = Arc::new(ScriptedApi::default());
+        *state.scripts.lock().unwrap() = scripts.into_iter().map(|(p, a)| (p.to_string(), a.into_iter().collect())).collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().fallback(serve_scripted).with_state(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), state)
+    }
+
+    const FAST: RetryPolicy = RetryPolicy { attempts: 4, base: Duration::from_millis(1), max: Duration::from_millis(5) };
+
+    fn rate_limited_403() -> Answer {
+        Answer::Status(
+            403,
+            vec![("x-ratelimit-remaining", "0".into())],
+            r#"{"message":"API rate limit exceeded for 192.0.2.1."}"#.into(),
+        )
+    }
+
+    fn latest_ok(tag: &str) -> Answer {
+        Answer::Status(200, vec![], format!(r#"{{"tag_name":"{tag}"}}"#))
+    }
+
+    fn client() -> reqwest::Client {
+        http_client("0.0.0-test").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_403_and_a_503_are_retried_until_the_check_succeeds() {
+        let (base, api) =
+            spawn_scripted(vec![("/releases/latest", vec![rate_limited_403(), Answer::Status(503, vec![], String::new()), latest_ok("v9.9.9")])])
+                .await;
+        let tag = latest_tag(&client(), &format!("{base}/releases"), None, None, &FAST).await.unwrap();
+        assert_eq!(tag, "v9.9.9");
+        assert_eq!(api.hits("/releases/latest"), 3, "403 rate limit, 503, then success");
+    }
+
+    #[tokio::test]
+    async fn a_429_and_a_retry_after_403_count_as_rate_limits() {
+        let (base, api) = spawn_scripted(vec![(
+            "/releases/latest",
+            vec![
+                Answer::Status(429, vec![], String::new()),
+                Answer::Status(403, vec![("retry-after", "0".into())], String::new()),
+                Answer::Status(403, vec![], "You have exceeded a secondary rate limit".into()),
+                latest_ok("v9.9.9"),
+            ],
+        )])
+        .await;
+        assert_eq!(latest_tag(&client(), &format!("{base}/releases"), None, None, &FAST).await.unwrap(), "v9.9.9");
+        assert_eq!(api.hits("/releases/latest"), 4);
+    }
+
+    #[tokio::test]
+    async fn a_404_and_a_plain_403_are_not_retried() {
+        let (base, api) = spawn_scripted(vec![
+            ("/a/latest", vec![Answer::Status(404, vec![], String::new()), latest_ok("v9.9.9")]),
+            ("/b/latest", vec![Answer::Status(403, vec![], r#"{"message":"Resource not accessible"}"#.into()), latest_ok("v9.9.9")]),
+        ])
+        .await;
+        let page = format!("{base}/page");
+        let e = latest_tag(&client(), &format!("{base}/a"), Some(&page), None, &FAST).await.unwrap_err();
+        assert!(e.contains("404") && e.contains("not found"), "{e}");
+        assert_eq!(api.hits("/a/latest"), 1, "a 404 is an answer, not a hiccup");
+        let e = latest_tag(&client(), &format!("{base}/b"), Some(&page), None, &FAST).await.unwrap_err();
+        assert!(e.contains("403") && e.contains("refused") && !e.contains("rate limited"), "{e}");
+        assert_eq!(api.hits("/b/latest"), 1);
+        assert_eq!(api.hits("/page/latest"), 0, "neither falls back to the page");
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded_and_the_last_cause_is_named() {
+        let (base, api) = spawn_scripted(vec![("/releases/latest", vec![Answer::Status(503, vec![], String::new())])]).await;
+        let policy = RetryPolicy { attempts: 3, ..FAST };
+        let e = latest_tag(&client(), &format!("{base}/releases"), None, None, &policy).await.unwrap_err();
+        assert_eq!(api.hits("/releases/latest"), 3);
+        assert!(e.contains("503") && e.contains("server error") && e.contains("gave up after 3 attempts"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_timeout_is_retried() {
+        let (base, api) = spawn_scripted(vec![("/releases/latest", vec![Answer::Hang(Duration::from_secs(5)), latest_ok("v9.9.9")])]).await;
+        let client = reqwest::Client::builder().timeout(Duration::from_millis(300)).build().unwrap();
+        assert_eq!(latest_tag(&client, &format!("{base}/releases"), None, None, &FAST).await.unwrap(), "v9.9.9");
+        assert_eq!(api.hits("/releases/latest"), 2);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_api_falls_back_to_the_redirect_of_the_release_page() {
+        let (base, api) = spawn_scripted(vec![
+            ("/api/latest", vec![rate_limited_403()]),
+            ("/page/latest", vec![Answer::Status(302, vec![("location", "/page/tag/v9.9.9".into())], String::new())]),
+            ("/page/tag/v9.9.9", vec![Answer::Status(200, vec![], "<html>".into())]),
+        ])
+        .await;
+        let page = format!("{base}/page");
+        let tag = latest_tag(&client(), &format!("{base}/api"), Some(&page), None, &FAST).await.unwrap();
+        assert_eq!(tag, "v9.9.9");
+        assert_eq!(api.hits("/api/latest"), FAST.attempts as usize, "the API is tried to the bound first");
+        assert_eq!(api.hits("/page/latest"), 1);
+    }
+
+    #[tokio::test]
+    async fn the_page_fallback_refuses_a_redirect_that_is_no_version_tag() {
+        let (base, _api) = spawn_scripted(vec![
+            ("/api/latest", vec![Answer::Status(502, vec![], String::new())]),
+            ("/page/latest", vec![Answer::Status(302, vec![("location", "/page/tag/..%2Fevil".into())], String::new())]),
+            ("/page/tag/..%2Fevil", vec![Answer::Status(200, vec![], String::new())]),
+            ("/none/latest", vec![Answer::Status(302, vec![("location", "/none".into())], String::new())]),
+            ("/none", vec![Answer::Status(200, vec![], String::new())]),
+        ])
+        .await;
+        let api = format!("{base}/api");
+        let e = latest_tag(&client(), &api, Some(&format!("{base}/page")), None, &FAST).await.unwrap_err();
+        assert!(e.contains("502") && e.contains("fallback") && e.contains("not a vMAJOR"), "{e}");
+        let e = latest_tag(&client(), &api, Some(&format!("{base}/none")), None, &FAST).await.unwrap_err();
+        assert!(e.contains("did not redirect to a release tag"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_token_is_sent_as_a_bearer_header_and_never_appears_in_a_message() {
+        const TOKEN: &str = "ghp_test_secret_value_1181";
+        let (base, api) = spawn_scripted(vec![
+            ("/ok/latest", vec![rate_limited_403(), latest_ok("v9.9.9")]),
+            ("/bad/latest", vec![rate_limited_403()]),
+        ])
+        .await;
+        let tag = latest_tag(&client(), &format!("{base}/ok"), None, Some(TOKEN), &FAST).await.unwrap();
+        assert_eq!(tag, "v9.9.9");
+        assert_eq!(*api.auth.lock().unwrap(), vec![format!("Bearer {TOKEN}"); 2], "every attempt carries the token");
+        let e = latest_tag(&client(), &format!("{base}/bad"), None, Some(TOKEN), &FAST).await.unwrap_err();
+        assert!(e.contains("rate limited") && e.contains(GITHUB_TOKEN_ENV), "{e}");
+        assert!(!e.contains(TOKEN), "the token leaked into the message: {e}");
+        let e = api_get_with(&client(), &format!("{base}/bad/latest"), Some("bad\ntoken"), &FAST).await.unwrap_err();
+        assert!(!e.message.contains("bad\ntoken") && !e.transient, "{}", e.message);
+    }
+
+    #[test]
+    fn the_token_comes_from_the_environment_and_goes_only_to_the_github_api() {
+        assert_eq!(github_token_from(lookup(&[])), None);
+        assert_eq!(github_token_from(lookup(&[(GITHUB_TOKEN_ENV, "  ")])), None, "blank is unset");
+        assert_eq!(github_token_from(lookup(&[(GITHUB_TOKEN_ENV, " t0k ")])).as_deref(), Some("t0k"));
+        assert_eq!(token_for_url(&format!("{RELEASES_API}/latest"), Some("t")), Some("t"));
+        assert_eq!(token_for_url("https://mirror.example/releases/latest", Some("t")), None, "never to a mirror");
+        assert_eq!(token_for_url("http://api.github.com/repos/x/releases", Some("t")), None, "never in clear");
+        assert_eq!(token_for_url("https://api.github.com.evil.example/x", Some("t")), None, "never to a look-alike host");
+        assert_eq!(token_for_url(&format!("{RELEASE_PAGE_ROOT}/latest"), Some("t")), None, "not to the page");
+    }
+
+    #[test]
+    fn the_retry_delay_grows_is_jittered_and_stays_bounded() {
+        let p = RetryPolicy { attempts: 10, base: Duration::from_secs(2), max: Duration::from_secs(30) };
+        assert_eq!(p.delay(0, None, 1.0), Duration::from_secs(2));
+        assert_eq!(p.delay(0, None, 0.0), Duration::from_secs(1), "equal jitter: never below half");
+        assert_eq!(p.delay(2, None, 1.0), Duration::from_secs(8));
+        assert_eq!(p.delay(9, None, 1.0), Duration::from_secs(30), "capped at max");
+        assert_eq!(p.delay(40, None, 1.0), Duration::from_secs(30), "no overflow on a huge retry count");
+        assert_eq!(p.delay(0, Some(Duration::from_secs(10)), 0.0), Duration::from_secs(10), "Retry-After lengthens");
+        assert_eq!(p.delay(0, Some(Duration::from_secs(3600)), 0.0), Duration::from_secs(30), "but never beyond max");
+        let d = RetryPolicy::DEFAULT;
+        let worst: Duration = (0..d.attempts - 1).map(|r| d.delay(r, None, 1.0)).sum();
+        assert!(worst <= Duration::from_secs(30), "the default gives up within half a minute of waiting: {worst:?}");
     }
 }
