@@ -126,6 +126,9 @@ run setup-hybrid-digest "setup.sh does not compare the hybrid manifest\x27s entr
 run setup-hybrid-signature "setup.sh ignores the result of the hybrid signature check" "$SH" \
   's.replace("    || { warn \"the hybrid release signature does not verify: $(head -1 \"$tmp/hybrid.err\")\"; return 1; }", "    || true")' \
   setup
+run isolation-beyond-release "the updater reaches into ct-wrap beyond wrap::release" "$SU" \
+  's.replace("crate::wrap::release::decode_public_key(hex)", "crate::wrap::state::unhex(hex.trim()).and_then(|b| HybridPublicKey::decode(&b).ok()).ok_or_else(String::new)")' \
+  lib wrap::isolation
 
 restore
 if [ "$RESULT" -eq 0 ]; then echo "PASS: every mutation was caught"; else echo "FAIL: see RED lines"; fi

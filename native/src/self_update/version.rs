@@ -64,7 +64,7 @@ impl Version {
         self.pre.is_empty()
     }
 
-    /// The first part of the pre-release (`ctwrap` in `0.9.0-ctwrap.rc.1`): the line of
+    /// The first part of the pre-release (the word before `.rc.1` in `0.9.0-ctwrap.rc.1`): the line of
     /// candidates this version belongs to.
     pub(crate) fn pre_line(&self) -> Option<&str> {
         match self.pre.first() {
@@ -152,7 +152,7 @@ mod tests {
         }
         assert!(Version::parse(" 1.2.3").is_none() && Version::parse("1.2.3 ").is_none());
         assert!(v("0.9.0").is_stable() && !v("0.9.0-ctwrap.rc.1").is_stable());
-        assert_eq!(v("0.9.0-ctwrap.rc.1").pre_line(), Some("ctwrap"));
+        assert_eq!(v("0.9.0-ctwrap.rc.1").pre_line(), Some(crate::wrap::release::CANDIDATE_LINE));
         assert_eq!(v("0.9.0-1.x").pre_line(), None);
         assert_eq!(tag_for("0.9.0-ctwrap.rc.1").unwrap(), "v0.9.0-ctwrap.rc.1");
         assert_eq!(tag_for(" v0.8.1 ").unwrap(), "v0.8.1");

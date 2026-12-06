@@ -56,7 +56,7 @@ mod swap;
 mod version;
 
 use crate::codec::hex_encode;
-use ct_common::ctwrap::hybrid_sig::HybridPublicKey;
+use crate::wrap::release::PublicKey as HybridPublicKey;
 use std::collections::BTreeMap;
 use version::Version;
 use std::path::{Path, PathBuf};
@@ -199,9 +199,7 @@ const RELEASE_HYBRID_PUBKEYS: &str = include_str!("../release-keys/hybrid.pub");
 pub(crate) const RELEASE_HYBRID_PUBKEY_ENV: &str = "CT_AGENT_RELEASE_HYBRID_PUBKEY";
 
 fn decode_hybrid_pubkey_hex(hex: &str) -> Result<HybridPublicKey, String> {
-    crate::wrap::state::unhex(hex.trim())
-        .and_then(|b| HybridPublicKey::decode(&b).ok())
-        .ok_or_else(|| "not a hybrid release public key (hex of Ed25519 and ML-DSA-65)".to_string())
+    crate::wrap::release::decode_public_key(hex)
 }
 
 /// The keys in the text of `hybrid.pub`.
@@ -1080,7 +1078,7 @@ CT_AGENT_RELEASE_HYBRID_PUBKEY (see `ct-agent --help`).";
 pub(crate) enum Channel {
     /// What the releases API calls the latest release.
     Stable,
-    /// The newest of the releases and the candidates of the line `ctwrap`
+    /// The newest of the releases and the candidates of the ct-wrap line
     /// (`v0.9.0-ctwrap.rc.1`), so the channel moves on to the release that follows them.
     CtWrap,
 }
@@ -1126,7 +1124,7 @@ pub(crate) fn parse_update_args(args: &[String]) -> Result<(UpdateRequest, bool)
             "--channel" => {
                 let channel = match value("--channel")?.as_str() {
                     "stable" => Channel::Stable,
-                    "ct-wrap" | "ctwrap" => Channel::CtWrap,
+                    "ct-wrap" => Channel::CtWrap,
                     other => return Err(format!("unknown channel {other:?} (stable, ct-wrap)")),
                 };
                 set(UpdateRequest::Channel(channel), &mut request)?
@@ -1161,7 +1159,7 @@ pub(crate) fn newest_in_channel(listing: &str, channel: Channel) -> Result<Optio
         .into_iter()
         .filter(|r| !r.draft && r.tag_name.starts_with('v'))
         .filter_map(|r| Version::parse(&r.tag_name).map(|v| (v, r.tag_name)))
-        .filter(|(v, _)| v.is_stable() || (channel == Channel::CtWrap && v.pre_line() == Some("ctwrap")))
+        .filter(|(v, _)| v.is_stable() || (channel == Channel::CtWrap && v.pre_line() == Some(crate::wrap::release::CANDIDATE_LINE)))
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, tag)| tag))
 }
@@ -2285,7 +2283,7 @@ mod tests {
     // ---- hybrid release manifest (Ed25519 and ML-DSA-65), versions, channels ---------------
 
     use crate::wrap::release as hybrid_release;
-    use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
+    use crate::wrap::release::SigningKey as HybridSigningKey;
 
     fn hybrid_key() -> HybridSigningKey {
         HybridSigningKey::from_secret_bytes(&[7u8; 64])
@@ -2361,7 +2359,7 @@ mod tests {
         // signature. Each alone must refuse -- a hybrid signature holds only as a whole.
         let good = hybrid_signed_release(NEW_BINARY);
         let sig = good.iter().find(|(n, _)| n == HYBRID_MANIFEST_SIG_NAME).unwrap().1.clone();
-        let raw = crate::wrap::state::unhex(std::str::from_utf8(&sig).unwrap().trim()).unwrap();
+        let raw = crate::wrap::release::unhex(std::str::from_utf8(&sig).unwrap().trim()).unwrap();
         for (half, index) in [("Ed25519", 5usize), ("ML-DSA-65", 200)] {
             let mut broken = raw.clone();
             broken[index] ^= 1;

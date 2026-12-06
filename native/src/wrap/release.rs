@@ -23,8 +23,25 @@ use ct_common::ctwrap::hybrid_sig::{HybridPublicKey, HybridSignature, HybridSign
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 
-use super::state::unhex;
+pub use super::state::unhex;
 use crate::codec::{hex_decode, hex_encode};
+
+/// The key types of a release signature, under the names the updater uses: it reaches the
+/// hybrid signature through this module only.
+pub type PublicKey = HybridPublicKey;
+/// See [`PublicKey`].
+pub type SigningKey = HybridSigningKey;
+
+/// The pre-release line of the candidates that carry this module (`v0.9.0-ctwrap.rc.1`): what
+/// the update channel `ct-wrap` follows besides the releases.
+pub const CANDIDATE_LINE: &str = "ctwrap";
+
+/// A release public key from the hex of its encoding.
+pub fn decode_public_key(hex: &str) -> Result<PublicKey, String> {
+    unhex(hex.trim())
+        .and_then(|b| HybridPublicKey::decode(&b).ok())
+        .ok_or_else(|| "not a hybrid release public key (hex of Ed25519 and ML-DSA-65)".to_string())
+}
 
 /// Signature domain of a release manifest.
 pub const RELEASE_DOMAIN: &[u8] = b"ct-agent-release-manifest-v1";
