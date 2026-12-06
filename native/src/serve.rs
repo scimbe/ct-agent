@@ -2395,6 +2395,8 @@ pub async fn run_agent(
         // the connection it binds over is gone (it already gave up on its own then).
         let _host_bind = match (&config.hostname, config.browser_forward) {
             (Some(host), true) => {
+                // CADS-Tunnel#1187 (3): unbound until the edge says OK.
+                crate::status::set_hostname_bound(Some(false));
                 let conn = conn.clone();
                 let token = token.clone();
                 let host = host.clone();
@@ -2404,10 +2406,14 @@ pub async fn run_agent(
                         HOST_BIND_RETRY_MAX,
                         HOST_BIND_RETRY_ATTEMPTS,
                     );
-                    bind_hostname_with_retry(&conn, &token, &host, backoff).await;
+                    bind_hostname_with_retry(&conn, &token, &host, backoff, HOST_BIND_RETRY_SLOW)
+                        .await;
                 }))
             }
-            _ => None,
+            _ => {
+                crate::status::set_hostname_bound(None);
+                None
+            }
         };
         eprintln!(
             "ct-agent: registered with edge {} (serving){}",
@@ -2533,6 +2539,12 @@ async fn dial_via_masque_once(
 const HOST_BIND_RETRY_BASE: Duration = Duration::from_secs(1);
 const HOST_BIND_RETRY_MAX: Duration = Duration::from_secs(15);
 const HOST_BIND_RETRY_ATTEMPTS: u32 = 8;
+/// CADS-Tunnel#1187 (2): once the fast budget above is spent, the bind keeps
+/// being retried at this capped interval for as long as the connection lives.
+/// Giving up left a 0.6.9 agent registered but unbound for hours after a token
+/// drift was fixed on the control plane; one bind attempt per minute is cheap
+/// for the edge and heals such a case within a minute.
+const HOST_BIND_RETRY_SLOW: Duration = Duration::from_secs(60);
 
 /// Bind the public hostname, retrying a rejection with backoff (#502).
 ///
@@ -2541,20 +2553,25 @@ const HOST_BIND_RETRY_ATTEMPTS: u32 = 8;
 /// token's authorize-host call from the control plane hasn't landed yet — a
 /// freshly onboarded agent loses that race routinely. A one-shot bind turned
 /// the transient case into "serving without a hostname until process restart"
-/// (help.bunsenbrenner.org, field incident 2026-08-14). Retrying is safe for
-/// the permanent case too: the edge's answer is idempotent and the budget is
-/// bounded. Gives up early once the connection is gone — the reconnect loop
-/// re-binds on the next connection anyway.
+/// (field incident 2026-08-14). Retrying is safe for the permanent case too:
+/// the edge's answer is idempotent. After `backoff` is spent the bind is
+/// retried every `slow` (CADS-Tunnel#1187 (2)) -- it never stops while the
+/// connection lives, because a refusal that is permanent now (an unauthorized
+/// token) can be fixed on the control plane later. Stops once the connection
+/// is gone — the reconnect loop re-binds on the next connection anyway.
 async fn bind_hostname_with_retry(
     conn: &Connection,
     token: &RoutingToken,
     host: &str,
     mut backoff: Backoff,
+    slow: Duration,
 ) {
     let mut retries = 0u32;
+    let mut slow_attempts = 0u32;
     loop {
         match bind_hostname(conn, token, host).await {
             Ok(()) => {
+                crate::status::set_hostname_bound(Some(true));
                 if retries > 0 {
                     eprintln!(
                         "ct-agent: hostname binding for '{host}' established after {retries} retry(s) (#502)"
@@ -2576,10 +2593,20 @@ async fn bind_hostname_with_retry(
                         retries += 1;
                     }
                     None => {
-                        eprintln!(
-                            "ct-agent: hostname binding for '{host}' failed ({e}); giving up until the next reconnect"
-                        );
-                        return;
+                        // Logged once when the fast budget runs out, then every
+                        // tenth slow attempt, so a long refusal stays visible
+                        // without one line per minute (CADS-Tunnel#1187).
+                        if slow_attempts % 10 == 0 {
+                            eprintln!(
+                                "ct-agent: WARNING hostname binding for '{host}' still refused ({e}) after \
+                                 {retries} retry(s); registered but NOT reachable by browsers, retrying every \
+                                 {}s (CADS-Tunnel#1187)",
+                                slow.as_secs()
+                            );
+                        }
+                        tokio::time::sleep(slow).await;
+                        retries += 1;
+                        slow_attempts += 1;
                     }
                 }
             }
@@ -3915,24 +3942,68 @@ mod tests {
         let (addr, cert, edge) = mock_edge_ack_sequence(&[b"NO", b"OK"]).await;
         let conn = dial_quic(addr, cert).await.expect("dial");
         let backoff = Backoff::new(Duration::from_millis(20), Duration::from_millis(40), 5);
-        bind_hostname_with_retry(&conn, &RoutingToken([9u8; 32]), "retry.example.test", backoff)
-            .await;
+        bind_hostname_with_retry(
+            &conn,
+            &RoutingToken([9u8; 32]),
+            "retry.example.test",
+            backoff,
+            Duration::from_millis(20),
+        )
+        .await;
         conn.close(0u32.into(), b"done");
         assert_eq!(edge.await.unwrap(), 2, "exactly one refused bind + one accepted retry");
     }
 
-    /// #502: the retry budget is bounded — a permanently refused bind (hostname
-    /// owned by another token) stops after the configured attempts instead of
-    /// hammering the edge for the connection's whole life.
+    /// CADS-Tunnel#1187 (2): the bind never gives up while the connection
+    /// lives -- after the fast budget it keeps retrying at the capped slow
+    /// interval, so a refusal fixed later on the control plane (token drift)
+    /// heals without a restart. Before, the agent stopped after the budget and
+    /// sat registered but unbound for hours.
     #[tokio::test]
-    async fn hostname_bind_gives_up_after_the_retry_budget() {
-        let (addr, cert, edge) = mock_edge_ack_sequence(&[b"NO", b"NO", b"NO", b"NO"]).await;
+    async fn hostname_bind_keeps_retrying_past_the_budget_at_the_slow_cap() {
+        let (addr, cert, edge) =
+            mock_edge_ack_sequence(&[b"NO", b"NO", b"NO", b"NO", b"NO", b"OK"]).await;
         let conn = dial_quic(addr, cert).await.expect("dial");
         let backoff = Backoff::new(Duration::from_millis(10), Duration::from_millis(20), 2);
-        bind_hostname_with_retry(&conn, &RoutingToken([9u8; 32]), "taken.example.test", backoff)
-            .await;
+        let bound = tokio::time::timeout(
+            Duration::from_secs(10),
+            bind_hostname_with_retry(
+                &conn,
+                &RoutingToken([9u8; 32]),
+                "drift.example.test",
+                backoff,
+                Duration::from_millis(15),
+            ),
+        )
+        .await;
         conn.close(0u32.into(), b"done");
-        assert_eq!(edge.await.unwrap(), 3, "initial attempt + exactly 2 budgeted retries");
+        assert!(bound.is_ok(), "the bind returned once the edge accepted");
+        assert_eq!(edge.await.unwrap(), 6, "initial attempt + 2 budgeted + 3 slow retries");
+    }
+
+    /// CADS-Tunnel#1187 (2): the endless retry still ends with the connection.
+    #[tokio::test]
+    async fn hostname_bind_stops_retrying_once_the_connection_is_gone() {
+        let (addr, cert, _edge) = mock_edge_ack_sequence(&[b"NO", b"NO", b"NO"]).await;
+        let conn = dial_quic(addr, cert).await.expect("dial");
+        let backoff = Backoff::new(Duration::from_millis(10), Duration::from_millis(20), 1);
+        let closer = conn.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            closer.close(0u32.into(), b"gone");
+        });
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            bind_hostname_with_retry(
+                &conn,
+                &RoutingToken([9u8; 32]),
+                "gone.example.test",
+                backoff,
+                Duration::from_millis(20),
+            ),
+        )
+        .await;
+        assert!(ended.is_ok(), "the retry loop ends when the connection closes");
     }
 
     /// issue #3 acceptance: with UDP blocked, the agent registers over the TLS-TCP

@@ -65,6 +65,19 @@ struct StatusInner {
     reconnects: u64,
     last_error: Option<String>,
     update_state: String,
+    /// CADS-Tunnel#1187 (3): `None` when this registration binds no public
+    /// hostname, `Some(false)` while the bind is still refused, `Some(true)` once
+    /// the edge accepted it.
+    hostname_bound: Option<bool>,
+}
+
+impl StatusInner {
+    /// Registered with the edge, but the public hostname it should carry is not
+    /// bound -- browsers get nothing although the agent looks healthy
+    /// (CADS-Tunnel#1187: token drift left an agent in this state for hours).
+    fn hostname_unbound(&self) -> bool {
+        self.registered_since.is_some() && self.hostname_bound == Some(false)
+    }
 }
 
 /// `Ok` when `inner` is registered and the edge was seen within
@@ -151,6 +164,7 @@ impl AgentStatus {
                 reconnects: 0,
                 last_error: None,
                 update_state: String::new(),
+                hostname_bound: None,
             }),
         }
     }
@@ -177,6 +191,17 @@ impl AgentStatus {
     /// to see the last thing that went wrong even after recovery).
     pub fn set_last_error(&self, error: impl Into<String>) {
         self.inner.write_safe().last_error = Some(error.into());
+    }
+
+    /// CADS-Tunnel#1187 (3): whether the public hostname of this registration
+    /// is bound (`None`: there is none to bind).
+    pub fn set_hostname_bound(&self, bound: Option<bool>) {
+        self.inner.write_safe().hostname_bound = bound;
+    }
+
+    /// Registered, but the hostname it should carry is not bound.
+    pub fn hostname_unbound(&self) -> bool {
+        self.inner.read_safe().hostname_unbound()
     }
 
     /// The edge was observed alive just now (a keepalive, ping, ACK, relayed
@@ -223,6 +248,7 @@ impl AgentStatus {
             "transport": s.transport.as_str(),
             "registered": s.registered_since.is_some(),
             "registered_since": s.registered_since,
+            "hostname_bound": s.hostname_bound,
             "last_seen_secs_ago": s.last_seen.map(|t| now.saturating_sub(t)),
             "reconnects": s.reconnects,
             "last_error": s.last_error,
@@ -257,10 +283,14 @@ impl AgentStatus {
              # HELP ct_agent_reconnects_total Reconnect attempts after a failed registration or a dropped \
              edge connection (ct-agent#178).\n# TYPE ct_agent_reconnects_total counter\n\
              ct_agent_reconnects_total {}\n\
+             # HELP ct_agent_hostname_unbound 1 while registered with the edge but the public \
+             hostname is not bound -- browsers reach nothing (CADS-Tunnel#1187).\n\
+             # TYPE ct_agent_hostname_unbound gauge\nct_agent_hostname_unbound {}\n\
              # HELP ct_agent_transport The transport the agent is serving over (1 for the current one).\n\
              # TYPE ct_agent_transport gauge\n",
             u8::from(s.registered_since.is_some()),
-            s.reconnects
+            s.reconnects,
+            u8::from(s.hostname_unbound())
         );
         for t in Transport::ALL {
             text.push_str(&format!(
@@ -307,6 +337,11 @@ pub fn note_reconnect() {
 /// [`AgentStatus::set_last_error`] on [`STATUS`].
 pub fn set_last_error(error: impl Into<String>) {
     STATUS.set_last_error(error)
+}
+
+/// [`AgentStatus::set_hostname_bound`] on [`STATUS`].
+pub fn set_hostname_bound(bound: Option<bool>) {
+    STATUS.set_hostname_bound(bound)
 }
 
 /// [`AgentStatus::note_keepalive`] on [`STATUS`].
@@ -441,6 +476,7 @@ mod tests {
             "transport",
             "registered",
             "registered_since",
+            "hostname_bound",
             "last_seen_secs_ago",
             "reconnects",
             "last_error",
@@ -527,6 +563,26 @@ mod tests {
         assert!(text.contains("\nct_agent_transport{transport=\"tcp-fallback\"} 0\n"));
         assert!(text.contains("\nct_agent_transport{transport=\"none\"} 0\n"));
         assert!(text.ends_with('\n'));
+    }
+
+    /// CADS-Tunnel#1187 (3): "registered but hostname not bound" is visible in
+    /// `/metrics` and `/status`, and only while registered.
+    #[test]
+    fn hostname_unbound_gauge_is_one_only_while_registered_and_unbound() {
+        let st = AgentStatus::new();
+        assert!(st.render_prometheus().contains("\nct_agent_hostname_unbound 0\n"));
+        st.set_registered(Some(1));
+        st.set_hostname_bound(Some(false));
+        assert!(st.hostname_unbound());
+        assert!(st.render_prometheus().contains("# TYPE ct_agent_hostname_unbound gauge\nct_agent_hostname_unbound 1\n"));
+        assert_eq!(st.snapshot_at(2, &facts())["hostname_bound"], json!(false));
+        st.set_hostname_bound(Some(true));
+        assert!(st.render_prometheus().contains("\nct_agent_hostname_unbound 0\n"));
+        st.set_hostname_bound(Some(false));
+        st.set_registered(None);
+        assert!(!st.hostname_unbound(), "a dropped registration is reported by ct_agent_registered");
+        st.set_hostname_bound(None);
+        assert_eq!(st.snapshot_at(2, &facts())["hostname_bound"], Value::Null);
     }
 
     #[test]
