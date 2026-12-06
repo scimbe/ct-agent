@@ -2098,7 +2098,9 @@ mod tests {
     #[test]
     fn a_drain_limit_that_is_not_accepted_is_a_configuration_error_with_exit_code_64() {
         let none = RekeyConfig::default();
-        let cases: Vec<(DrainOptions, RekeyConfig, &'static [(&'static str, &'static str)], &str)> = vec![
+        /// Options, file, environment, and what the message must contain.
+        type Case = (DrainOptions, RekeyConfig, &'static [(&'static str, &'static str)], &'static str);
+        let cases: Vec<Case> = vec![
             (drain_args(&["--rekey-drain-max-secs", "0"]), none, &[], "--rekey-drain-max-secs = \"0\": a rekey drain is never unbounded"),
             (drain_args(&["--rekey-drain-max-bytes", "unlimited"]), none, &[], "--rekey-drain-max-bytes = \"unlimited\": a rekey drain is never unbounded"),
             (drain_args(&["--rekey-drain-max-secs", "29"]), none, &[], "below the minimum of 30 seconds"),
