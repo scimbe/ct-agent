@@ -615,7 +615,22 @@ test('a worker changed on its way does not replace the running one: its install 
   await page.goto(middle.origin + '/#' + (await stack.invite()));
   await poll('the signed worker is active', async () =>
     page.evaluate(async () => { const r = await navigator.serviceWorker.getRegistration('/'); return !!(r && r.active && !r.installing && !r.waiting); }).catch(() => false));
-  const who = () => page.evaluate(() => new Promise((resolve) => {
+  // Once its worker is registered the shell loads the application: `location.reload()` in
+  // shell.js, right after the moment the poll above waits for, and a second time when the
+  // first load still ends in the shell. A question that is under way then loses its page
+  // ("Execution context was destroyed"); it is asked again of the page that came. The
+  // worker it is put to is the same one: a reload does not replace it.
+  const ask = async (question) => {
+    for (let reloads = 0; ; reloads += 1) {
+      try {
+        return await page.evaluate(question);
+      } catch (e) {
+        if (reloads >= 3 || !/Execution context was destroyed/.test(String(e))) throw e;
+        await page.waitForLoadState('load').catch(() => {});
+      }
+    }
+  };
+  const who = () => ask(() => new Promise((resolve) => {
     const channel = new MessageChannel();
     channel.port1.onmessage = (event) => resolve(event.data);
     setTimeout(() => resolve('silent'), 1500);
@@ -627,12 +642,12 @@ test('a worker changed on its way does not replace the running one: its install 
   const marker = Buffer.from('\nself.addEventListener("message", (e) => { if (e.data && e.data.type === "who" && e.ports[0]) e.ports[0].postMessage("forged"); });\n');
   for (const [key, value] of forgedShell((f) => { f['sw.js'] = Buffer.concat([f['sw.js'], marker]); }, true)) replaced.set(key, value);
   const before = middle.seen.length;
-  await page.evaluate(async () => { try { await (await navigator.serviceWorker.getRegistration('/')).update(); } catch (_) { /* a failed install rejects */ } });
+  await ask(async () => { try { await (await navigator.serviceWorker.getRegistration('/')).update(); } catch (_) { /* a failed install rejects */ } });
   await poll('the browser fetched the other worker and it asked for the statement', async () =>
     middle.seen.slice(before).includes('GET /.ct-wrap/sw.js') && middle.seen.slice(before).includes('GET /.ct-wrap/shell.sig'));
   await new Promise((r) => setTimeout(r, 1500));
   assert.equal(await who(), 'silent', 'the running worker is still the signed one');
-  assert.deepEqual(await page.evaluate(async () => { const r = await navigator.serviceWorker.getRegistration('/'); return [!!r.active, !!r.installing, !!r.waiting]; }), [true, false, false]);
+  assert.deepEqual(await ask(async () => { const r = await navigator.serviceWorker.getRegistration('/'); return [!!r.active, !!r.installing, !!r.waiting]; }), [true, false, false]);
 });
 
 // A site the user did not come from by a link of the application: a navigation without a
