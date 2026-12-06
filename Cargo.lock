@@ -681,7 +681,7 @@ dependencies = [
 [[package]]
 name = "ct-client"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=71ef9c23aa063a6e56a2903761e8ae16eda89029#71ef9c23aa063a6e56a2903761e8ae16eda89029"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=edab79464f31fcdecffdbe0be48916d2c30ddc76#edab79464f31fcdecffdbe0be48916d2c30ddc76"
 dependencies = [
  "ct-common",
  "futures-util",
@@ -694,7 +694,7 @@ dependencies = [
 [[package]]
 name = "ct-common"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=71ef9c23aa063a6e56a2903761e8ae16eda89029#71ef9c23aa063a6e56a2903761e8ae16eda89029"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=edab79464f31fcdecffdbe0be48916d2c30ddc76#edab79464f31fcdecffdbe0be48916d2c30ddc76"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -717,7 +717,7 @@ dependencies = [
 [[package]]
 name = "ct-control-plane"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=71ef9c23aa063a6e56a2903761e8ae16eda89029#71ef9c23aa063a6e56a2903761e8ae16eda89029"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=edab79464f31fcdecffdbe0be48916d2c30ddc76#edab79464f31fcdecffdbe0be48916d2c30ddc76"
 dependencies = [
  "axum",
  "base64",
@@ -744,7 +744,7 @@ dependencies = [
 [[package]]
 name = "ct-dns"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=71ef9c23aa063a6e56a2903761e8ae16eda89029#71ef9c23aa063a6e56a2903761e8ae16eda89029"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=edab79464f31fcdecffdbe0be48916d2c30ddc76#edab79464f31fcdecffdbe0be48916d2c30ddc76"
 dependencies = [
  "axum",
  "hickory-resolver 0.26.3",
@@ -757,7 +757,7 @@ dependencies = [
 [[package]]
 name = "ct-edge"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=71ef9c23aa063a6e56a2903761e8ae16eda89029#71ef9c23aa063a6e56a2903761e8ae16eda89029"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=edab79464f31fcdecffdbe0be48916d2c30ddc76#edab79464f31fcdecffdbe0be48916d2c30ddc76"
 dependencies = [
  "axum",
  "ct-common",
