@@ -30,7 +30,10 @@
 //!   store of its own. It registers the manifest there, uploads invitations, collects the
 //!   deposited redemption requests, answers each with a grant it signs at that moment (or a
 //!   rejection), and uploads the signed revocation list. The control plane stores bytes; the
-//!   operator key and the journal never leave the provider's host.
+//!   operator key and the journal never leave the provider's host. Every one of these
+//!   requests is signed with the operator key, Ed25519 and ML-DSA-65
+//!   ([`ct_common::ctwrap::request`]); the account's login is sent once, when a channel id is
+//!   registered for the first time, and authenticates nothing by itself.
 //!
 //! A member refuses a revocation list older than [`REVOCATION_MAX_AGE`], so withholding the
 //! current list ends its sessions instead of extending them.
@@ -48,6 +51,8 @@ use ct_common::channel::ChannelId;
 use ct_common::ctwrap::channel_id::{WrapChannelDescriptor, WrapManifest};
 use ct_common::ctwrap::e2e::WindowKemGate;
 use ct_common::ctwrap::grant::SignedChannelGrantV2;
+use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
+use ct_common::ctwrap::request::{Purpose, RequestAuth, AUTH_HEADER, ENDORSE_HEADER};
 use ct_common::ctwrap::invite::{issue_grant, InviteError, JournalEntry, MemoryJournal, RedeemRequest, RedemptionJournal};
 pub use ct_common::ctwrap::revocation::RevocationList;
 use ed25519_dalek::Signer;
@@ -682,14 +687,23 @@ fn rejected(value: &Value) -> PlaneError {
 // ---- an expose that publishes to a control plane -------------------------------------
 
 /// The owner's end of a control plane, for one channel: what an `expose` configured with
-/// `control_plane` uses instead of a store of its own. Every request carries the provider's
-/// login (`ct-agent login`, or `CT_OIDC_TOKEN` / `CT_OIDC_TOKEN_FILE` for a service).
+/// `control_plane` uses instead of a store of its own.
+///
+/// Every request is signed with the channel's operator key: a hybrid signature (Ed25519 and
+/// ML-DSA-65) over method, path, body hash, the time and a fresh nonce. That signature is the
+/// authentication. The provider's login (`ct-agent login`, or `CT_OIDC_TOKEN` /
+/// `CT_OIDC_TOKEN_FILE` for a service) is an RS256 token and is sent in one case only: when
+/// the control plane says it does not know the channel id yet and needs to know which
+/// account to count it against.
 #[derive(Clone)]
 pub struct OwnerClient {
     url: String,
     channel: String,
     http: reqwest::Client,
     token: Arc<tokio::sync::Mutex<Option<(std::time::Instant, String)>>>,
+    signer: Arc<HybridSigningKey>,
+    /// The operator key of another service of the same account ([`ExposeConfig::endorse_with`]).
+    endorser: Option<Arc<HybridSigningKey>>,
 }
 
 /// A redemption request waiting at the control plane.
@@ -702,14 +716,34 @@ pub struct Deposited {
 }
 
 impl OwnerClient {
-    /// A client for `channel` at the control plane `cp_url`.
-    pub fn new(cp_url: &str, channel: &ChannelId) -> Result<Self, String> {
+    /// A client for the channel of `state` at the control plane `cp_url`, signing with the
+    /// channel's operator key.
+    pub fn new(cp_url: &str, state: &ExposeState) -> Result<Self, String> {
+        let endorser = match state.config.endorse_with.as_deref() {
+            None => None,
+            Some(name) => Some(Arc::new(
+                super::state::operator_key_of(name).map_err(|e| format!("endorse_with {name:?}: no such service on this host: {e}"))?,
+            )),
+        };
         Ok(Self {
             url: checked_url(cp_url)?,
-            channel: hex_encode(&channel.0),
+            channel: hex_encode(&state.channel().0),
             http: http_client()?,
             token: Arc::new(tokio::sync::Mutex::new(None)),
+            signer: Arc::new(HybridSigningKey::from_secret_bytes(&state.operator.to_secret_bytes())),
+            endorser,
         })
+    }
+
+    /// The header value that signs one request with `key`.
+    fn signed(key: &HybridSigningKey, purpose: Purpose, method: &reqwest::Method, path: &str, body: &[u8]) -> Result<String, PlaneError> {
+        use rand::RngCore;
+        let (mut nonce, mut randomness) = ([0u8; 16], [0u8; 32]);
+        OsRng.fill_bytes(&mut nonce);
+        OsRng.fill_bytes(&mut randomness);
+        RequestAuth::sign(key, purpose, method.as_str(), path, body, now_unix(), nonce, randomness)
+            .map(|auth| auth.to_header())
+            .map_err(|e| PlaneError::Unreachable(e.to_string()))
     }
 
     /// The bearer token: the provider's login, looked at again every 30 s so that a renewed
@@ -728,18 +762,37 @@ impl OwnerClient {
         Ok(token)
     }
 
-    async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Vec<u8>, PlaneError> {
-        let token = self.bearer().await?;
-        let mut request = self.http.request(method, format!("{}{path}", self.url)).bearer_auth(token);
-        if let Some(body) = body {
-            request = request.json(&body);
+    /// One signed request. With `login`, the account's token and, if configured, the
+    /// endorsement of another service go along: only [`OwnerClient::register`] asks for that.
+    async fn send_as(&self, method: reqwest::Method, path: &str, body: Option<&Value>, login: bool) -> Result<Vec<u8>, PlaneError> {
+        // The signature covers the exact bytes that are sent.
+        let bytes = match body {
+            Some(body) => serde_json::to_vec(body).map_err(|e| PlaneError::Unreachable(e.to_string()))?,
+            None => Vec::new(),
+        };
+        let mut request = self
+            .http
+            .request(method.clone(), format!("{}{path}", self.url))
+            .header(AUTH_HEADER, Self::signed(&self.signer, Purpose::Request, &method, path, &bytes)?);
+        if login {
+            request = request.bearer_auth(self.bearer().await?);
+            if let Some(endorser) = &self.endorser {
+                request = request.header(ENDORSE_HEADER, Self::signed(endorser, Purpose::Endorsement, &method, path, &bytes)?);
+            }
+        }
+        if body.is_some() {
+            request = request.header(reqwest::header::CONTENT_TYPE, "application/json").body(bytes);
         }
         let result = finish(request.send().await).await;
-        if matches!(result, Err(PlaneError::Refused(401, _))) {
+        if login && matches!(result, Err(PlaneError::Refused(401, _))) {
             // The token was refused: do not keep presenting it for another 30 s.
             *self.token.lock().await = None;
         }
         result.map(|(_, body)| body)
+    }
+
+    async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Vec<u8>, PlaneError> {
+        self.send_as(method, path, body.as_ref(), false).await
     }
 
     fn channel_path(&self, rest: &str) -> String {
@@ -747,8 +800,29 @@ impl OwnerClient {
     }
 
     /// Register the channel with its signed manifest, or store a manifest with a later serial.
+    ///
+    /// A channel id the control plane knows takes the signature alone. For one it does not
+    /// know it answers 401 and wants to hear which account the channel belongs to: only then
+    /// is the login sent, together with the endorsement if one is configured.
     pub async fn register(&self, manifest: &[u8]) -> Result<(), PlaneError> {
-        self.send(reqwest::Method::POST, OWNER_BASE, Some(json!({ "manifest": hex_encode(manifest) }))).await.map(|_| ())
+        let body = json!({ "manifest": hex_encode(manifest) });
+        match self.send_as(reqwest::Method::POST, OWNER_BASE, Some(&body), false).await {
+            Err(PlaneError::Refused(401, _)) => {
+                self.send_as(reqwest::Method::POST, OWNER_BASE, Some(&body), true).await.map(|_| ())
+            }
+            other => other.map(|_| ()),
+        }
+    }
+
+    /// A pass that opens this service's page in the provider's signed-in browser: the link
+    /// to open, and the unix time until which it can be handed in.
+    pub async fn portal_pass(&self) -> Result<(String, u64), PlaneError> {
+        let value = answer(&self.send(reqwest::Method::POST, &self.channel_path("portal-pass"), None).await?)?;
+        let pass = value.get("pass").and_then(Value::as_str).filter(|p| p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'));
+        match (pass, value.get("expires_at").and_then(Value::as_u64)) {
+            (Some(pass), Some(expires_at)) => Ok((format!("{}/portal/services/unlock?pass={pass}", self.url), expires_at)),
+            _ => Err(PlaneError::Unreachable("the answer carries no pass".to_string())),
+        }
     }
 
     /// Store a member: its grant and the holder's attestation of its Noise key.

@@ -61,6 +61,12 @@ impl Node {
         let mut env: HashMap<String, String> = HashMap::new();
         env.insert("CT_MESH_E2E".into(), mesh.into());
         env.insert("CT_TUNNEL_E2E".into(), tunnel.into());
+        // A transition needs its end: these nodes are in the middle of one that ends tomorrow.
+        for (mode, until) in [(mesh, "CT_MESH_E2E_UNTIL"), (tunnel, "CT_TUNNEL_E2E_UNTIL")] {
+            if mode == "pq-accept" || mode == "pq-prefer" {
+                env.insert(until.into(), tomorrow());
+            }
+        }
         env.insert("CT_MESH_PQ_KEY".into(), self.key_path());
         env.insert("CT_MESH_PQ_PEERS".into(), peers_path.to_str().unwrap().into());
         for (k, v) in extra {
@@ -72,9 +78,102 @@ impl Node {
     }
 }
 
+/// Unix seconds one day from now, as a deadline value.
+fn tomorrow() -> String {
+    (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400).to_string()
+}
+
+/// The lookup of a test environment. A transition mode gets the deadline it needs (tomorrow)
+/// unless the pairs say one themselves.
 fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    let mut map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    for (mode, until) in [("CT_MESH_E2E", "CT_MESH_E2E_UNTIL"), ("CT_TUNNEL_E2E", "CT_TUNNEL_E2E_UNTIL")] {
+        if matches!(map.get(mode).map(String::as_str), Some("pq-accept" | "pq-prefer")) && !map.contains_key(until) {
+            map.insert(until.to_string(), tomorrow());
+        }
+    }
+    move |k| map.get(k).cloned()
+}
+
+fn bare_lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     move |k| map.get(k).cloned()
+}
+
+/// Decision 30a: where the profile is configured for a plane, pq-required is what an unset
+/// mode means; the two modes in between need the day they end, and end on it.
+#[test]
+fn pq_required_is_the_default_of_a_configured_plane_and_a_transition_has_an_end() {
+    let (node, peer) = (Node::new(), Node::new());
+    let key = node.key_path();
+    let peers_path = node.dir.path().join("peers-default");
+    std::fs::write(&peers_path, format!("{}\n", peer.descriptor().encode())).unwrap();
+    let peers = peers_path.to_str().unwrap();
+
+    // Peers pinned, no mode: channel sessions are pq-required; tunnels, with no client pinned
+    // and no mode, stay classic.
+    let s = MeshPqSettings::from_lookup(bare_lookup(&[("CT_MESH_PQ_KEY", &key), ("CT_MESH_PQ_PEERS", peers)])).unwrap().unwrap();
+    assert_eq!((s.mesh_mode(), s.tunnel_mode()), (MeshE2eMode::PqRequired, MeshE2eMode::Classic));
+    assert!(s.mesh.is_default());
+    assert_eq!(s.status()["channel_sessions"]["text"], "pq-required (default)");
+    assert_eq!(s.status()["channel_sessions"]["answers_classic"], false);
+    assert!(s.warnings().is_empty());
+    // A peer that is not pinned gets no session, and no classic one instead.
+    assert_eq!(s.channel_pq(&node.noise_public).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(s.channel_pq(&peer.noise_public).unwrap().unwrap().mode, MeshE2eMode::PqRequired);
+    // Clients pinned, no mode: tunnels are pq-required.
+    let s = MeshPqSettings::from_lookup(bare_lookup(&[("CT_MESH_PQ_KEY", &key), ("CT_TUNNEL_PQ_CLIENTS", peers)])).unwrap().unwrap();
+    assert_eq!((s.mesh_mode(), s.tunnel_mode()), (MeshE2eMode::Classic, MeshE2eMode::PqRequired));
+    // Classic on a configured plane only by name.
+    assert!(MeshPqSettings::from_lookup(bare_lookup(&[("CT_MESH_E2E", "classic"), ("CT_MESH_PQ_KEY", &key), ("CT_MESH_PQ_PEERS", peers)]))
+        .unwrap()
+        .is_none());
+
+    // A transition without its end does not start, on either plane.
+    for (mode_var, until_var) in [("CT_MESH_E2E", "CT_MESH_E2E_UNTIL"), ("CT_TUNNEL_E2E", "CT_TUNNEL_E2E_UNTIL")] {
+        for mode in ["pq-accept", "pq-prefer"] {
+            let base = [(mode_var, mode), ("CT_MESH_PQ_KEY", key.as_str()), ("CT_MESH_PQ_PEERS", peers)];
+            let err = MeshPqSettings::from_lookup(bare_lookup(&base)).unwrap_err();
+            assert!(err.contains(&format!("{until_var}=YYYY-MM-DD")), "{err}");
+            let mut far = base.to_vec();
+            far.push((until_var, "2999-01-01"));
+            assert!(MeshPqSettings::from_lookup(bare_lookup(&far)).unwrap_err().contains("at most 90 days"));
+        }
+        let fixed = [(mode_var, "pq-required"), (until_var, "2999-01-01"), ("CT_MESH_PQ_KEY", key.as_str()), ("CT_MESH_PQ_PEERS", peers)];
+        assert!(MeshPqSettings::from_lookup(bare_lookup(&fixed)).unwrap_err().contains("only the transitions"));
+    }
+
+    // In the transition: the configured mode, a warning at start and in the status.
+    const START: u64 = 1_800_000_000;
+    const END: &str = "1800086400"; // one day later
+    let env = [
+        ("CT_MESH_E2E", "pq-accept"),
+        ("CT_MESH_E2E_UNTIL", END),
+        ("CT_TUNNEL_E2E", "pq-prefer"),
+        ("CT_TUNNEL_E2E_UNTIL", END),
+        ("CT_MESH_PQ_KEY", key.as_str()),
+        ("CT_MESH_PQ_PEERS", peers),
+    ];
+    let during = MeshPqSettings::from_lookup_at(bare_lookup(&env), || START).unwrap().unwrap();
+    assert_eq!((during.mesh_mode(), during.tunnel_mode()), (MeshE2eMode::PqAccept, MeshE2eMode::PqPrefer));
+    let warnings = during.warnings();
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].contains("WARNING: channel sessions: pq-accept (TRANSITION until 2027-01-16, 1 days left"), "{warnings:?}");
+    let status = during.status();
+    assert_eq!(status["channel_sessions"]["transition"], true);
+    assert_eq!(status["channel_sessions"]["until"], 1_800_086_400u64);
+    assert_eq!(status["channel_sessions"]["remaining_secs"], 86_400);
+    assert_eq!(status["channel_sessions"]["answers_classic"], true);
+    assert!(during.channel_pq(&node.noise_public).unwrap().is_none(), "pq-accept: an unpinned peer stays classic");
+
+    // From the end on: pq-required, with the configuration unchanged.
+    let after = MeshPqSettings::from_lookup_at(bare_lookup(&env), || START + 86_400).unwrap().unwrap();
+    assert_eq!((after.mesh_mode(), after.tunnel_mode()), (MeshE2eMode::PqRequired, MeshE2eMode::PqRequired));
+    assert_eq!(after.status()["channel_sessions"]["answers_classic"], false);
+    assert_eq!(after.status()["tunnels"]["effective"], "pq-required");
+    assert!(after.status()["channel_sessions"]["text"].as_str().unwrap().contains("transition ended 2027-01-16"));
+    assert_eq!(after.channel_pq(&node.noise_public).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied, "and no classic session for an unpinned peer");
+    assert_eq!(after.channel_pq(&peer.noise_public).unwrap().unwrap().mode, MeshE2eMode::PqRequired);
 }
 
 #[test]

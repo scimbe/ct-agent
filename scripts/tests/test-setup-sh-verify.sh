@@ -48,8 +48,9 @@ make_mirror() {
 run_install() {
   local mirror="$1"; shift
   dir="$(mktemp -d)"
+  # CLASSIC=1 (the default here): the mirror is a release from before the hybrid signature.
   out=$(cd "$dir" && env -i PATH="$PATH" HOME="$dir" CT_RELEASE_BASE="file://$mirror" \
-    CT_AGENT_RELEASE_PUBKEY="$RELEASE_KEY" "$@" bash "$SETUP_SH" --client-only 2>&1 </dev/null)
+    CT_AGENT_RELEASE_PUBKEY="$RELEASE_KEY" CT_AGENT_ALLOW_CLASSIC_RELEASE="${CLASSIC-1}" "$@" bash "$SETUP_SH" --client-only 2>&1 </dev/null)
   rc=$?
 }
 
@@ -102,6 +103,87 @@ expect_refused "a release without a .sha256 is refused" "no $asset.sha256"
 
 run_install "$m/forged" CT_AGENT_UPDATE_SKIP_VERIFY=1
 expect_installed "CT_AGENT_UPDATE_SKIP_VERIFY=1 skips only the signature" evil
+
+# ---- The hybrid manifest (order 30d): required, and checked by the script's own verifier.
+CLASSIC=0 run_install "$m/good"
+expect_refused "a release without a hybrid manifest is refused (no fallback to the classic checks)" "publishes no release-manifest.hybrid"
+
+# v0.8.1 has no hybrid manifest and stays installable: by the digests the script pins.
+eval "$(sed -n '/^PRE_HYBRID_SHA256="/,/^}/p' "$SETUP_SH")"
+pre() { pre_hybrid_digest "$@"; }
+if pre ct-agent-linux-x86_64 75b2d323b3c433a2b7eff9ae2c5017776eaeb9f40db9de88ed9a9ab9b0dbd88a \
+   && ! pre ct-agent-linux-x86_64 "$(sha "$m/good/$asset")" \
+   && ! pre ct-agent-linux-aarch64 75b2d323b3c433a2b7eff9ae2c5017776eaeb9f40db9de88ed9a9ab9b0dbd88a \
+   && ! pre ct-agent-linux-x86_64 ""; then
+  echo "ok: without a hybrid manifest only the pinned v0.8.1 file of that very asset passes"
+else
+  echo "FAIL: the pinned v0.8.1 digests do not decide as they should" >&2; fail=1
+fi
+
+# Fixtures: manifests under throwaway hybrid keys (scripts/tests/fixtures/release-hybrid).
+FIX="$ROOT/scripts/tests/fixtures/release-hybrid"
+HYBRID_KEY="$(tr -d '\n' < "$FIX/pinned/pubkey.hex")"
+add_hybrid() { cp "$FIX/$2/release-manifest.hybrid" "$FIX/$2/release-manifest.hybrid.sig" "$1/"; } # <mirror> <pinned|other>
+hybrid_install() { CLASSIC=0 run_install "$1" CT_AGENT_RELEASE_HYBRID_PUBKEY="$HYBRID_KEY" "${@:2}"; }
+
+make_mirror "$m/hybrid" good "$keys/release.pem"; add_hybrid "$m/hybrid" pinned
+hybrid_install "$m/hybrid"
+expect_installed "a release with a hybrid manifest of the pinned key installs" good
+printf '%s' "$out" | grep -qF "by this script's own verifier" || { echo "FAIL: not checked by the script's verifier: $out" >&2; fail=1; }
+
+# The download vouches for itself: a "binary" that answers every question with success,
+# under a hybrid manifest of the attacker's key, with a checksum and an Ed25519 signature
+# that are right (the attacker model: Ed25519 and the download's TLS are broken).
+make_mirror "$m/selfsigned" good "$keys/release.pem"
+printf '#!/bin/sh\nexit 0\n' > "$m/selfsigned/$asset"
+(cd "$m/selfsigned" && { sha256sum "$asset" 2>/dev/null || shasum -a 256 "$asset"; } > "$asset.sha256")
+printf '{"assets":{"%s":"%s"},"created_at":1,"schema":1,"tag":"v9.9.9"}' "$asset" "$(sha "$m/selfsigned/$asset")" > "$m/selfsigned/release-manifest.json"
+openssl pkeyutl -sign -inkey "$keys/release.pem" -rawin -in "$m/selfsigned/release-manifest.json" -out "$m/selfsigned/sig.bin"
+openssl base64 -A -in "$m/selfsigned/sig.bin" > "$m/selfsigned/release-manifest.sig"; rm -f "$m/selfsigned/sig.bin"
+add_hybrid "$m/selfsigned" other
+hybrid_install "$m/selfsigned"
+expect_refused "a binary that vouches for itself under another key's hybrid manifest is refused" "hybrid release signature does not verify"
+# Control: the same mirror is in order for someone who pins that other key.
+CLASSIC=0 run_install "$m/selfsigned" CT_AGENT_RELEASE_HYBRID_PUBKEY="$(tr -d '\n' < "$FIX/other/pubkey.hex")"
+[ "$rc" -eq 0 ] && echo "ok: control: that mirror installs under the key that signed it" || { echo "FAIL: control: $out" >&2; fail=1; }
+
+make_mirror "$m/hybrid-changed" good "$keys/release.pem"; add_hybrid "$m/hybrid-changed" pinned
+sed 's/^issued .*/issued 1/' "$FIX/pinned/release-manifest.hybrid" > "$m/hybrid-changed/release-manifest.hybrid"
+hybrid_install "$m/hybrid-changed"
+expect_refused "a hybrid manifest changed after signing is refused" "hybrid release signature does not verify"
+
+make_mirror "$m/hybrid-nosig" good "$keys/release.pem"; add_hybrid "$m/hybrid-nosig" pinned
+rm -f "$m/hybrid-nosig/release-manifest.hybrid.sig"
+hybrid_install "$m/hybrid-nosig"
+expect_refused "a hybrid manifest without its signature is refused" "without its signature"
+
+make_mirror "$m/hybrid-other-file" evil "$keys/release.pem"; add_hybrid "$m/hybrid-other-file" pinned
+hybrid_install "$m/hybrid-other-file"
+expect_refused "another binary under a genuine hybrid manifest is refused" "does not list $asset with this size and digest"
+
+# No checker on this machine (macOS without Python, for one): refused, not "checksum only".
+hybrid_install "$m/hybrid" CT_AGENT_PYTHON=/nonexistent/python3
+expect_refused "without a Python 3 the install is refused" "cannot check the hybrid release signature"
+
+# The Ed25519 check skipped (what a machine without OpenSSL 3 does): the hybrid one decides.
+hybrid_install "$m/selfsigned" CT_AGENT_UPDATE_SKIP_VERIFY=1
+expect_refused "with the Ed25519 check skipped the hybrid signature still decides" "hybrid release signature does not verify"
+hybrid_install "$m/hybrid" CT_AGENT_UPDATE_SKIP_VERIFY=1
+expect_installed "with the Ed25519 check skipped a release of the pinned hybrid key installs" good
+
+# An installed ct-agent as the checker (CT_AGENT_BIN: a built ct-agent).
+agent="${CT_AGENT_BIN:-}"
+if [ -n "$agent" ] && [ -x "$agent" ]; then
+  CLASSIC=0 run_install "$m/hybrid" CT_AGENT_VERIFIER="$agent"
+  expect_refused "an installed ct-agent checks against the key it pins" "hybrid release signature does not verify"
+  hybrid_install "$m/hybrid" CT_AGENT_VERIFIER="$agent"
+  expect_installed "an installed ct-agent as the checker, told this mirror's key" good
+else
+  echo "note: CT_AGENT_BIN not set: the cases with an installed ct-agent as the checker did not run"
+fi
+
+# The verifier itself, against the fixtures and (with CT_AGENT_BIN) against the product's signer.
+bash "$ROOT/scripts/tests/test-release-verify.sh" || fail=1
 
 # docker/verify-release.sh makes the same checks inside the image build.
 VERIFY="$ROOT/docker/verify-release.sh"

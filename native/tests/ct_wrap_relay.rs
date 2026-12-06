@@ -12,7 +12,9 @@
 //! - with no direct path the session runs through the edge relay, admitted there on the
 //!   members' grants v2, and is the same end-to-end session;
 //! - a revocation on the provider's host ends the member's session and its process (exit
-//!   77) within the deadline, and reaches the control plane's revocation list for the edge.
+//!   77) within the deadline, and reaches the control plane's revocation list for the edge;
+//! - the control plane takes the provider's requests on the operator key's hybrid signature
+//!   and a login alone reaches nothing there (decision 30).
 
 #![cfg(unix)]
 
@@ -393,4 +395,122 @@ fn an_invitation_is_uploaded_again_after_a_server_error_before_its_code_is_print
     let out = run(tmp2.path(), &["expose", "invite", "dead"]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not at"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// One HTTP request to the control plane with exactly these headers; status and body.
+fn http(rt: &tokio::runtime::Runtime, method: &str, url: &str, headers: &[(&str, String)], body: Option<&str>) -> (u16, String) {
+    rt.block_on(async {
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
+        let mut request = client.request(method.parse().unwrap(), url);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        if let Some(body) = body {
+            request = request.header("content-type", "application/json").body(body.to_string());
+        }
+        let response = request.send().await.expect("the control plane answers");
+        (response.status().as_u16(), response.text().await.unwrap_or_default())
+    })
+}
+
+fn channel_of(state: &Path, name: &str) -> String {
+    ok(state, &["expose", "show", name]).lines().find_map(|l| l.strip_prefix("channel ")).expect("channel line").trim().to_string()
+}
+
+/// Decision 30 with the real binary against the control plane's own routers: the provider's
+/// requests are authenticated by the operator key's hybrid signature; the account's login is
+/// used once and opens nothing by itself.
+#[test]
+fn the_control_plane_takes_the_operators_signature_and_a_login_alone_reaches_nothing() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    // The control plane alone (no edge: `testbed` installs process-wide edge state that
+    // belongs to the relay test).
+    let (cp_url, channels) = rt.block_on(async {
+        let channels = Arc::new(SqliteChannelStore::open_in_memory().expect("store"));
+        let verifier = Arc::new(OidcVerifier::from_hs_secret(REALM_SECRET, ISSUER));
+        let app = ct_control_plane::wrap::wrap_owner_router(
+            channels.clone(),
+            OidcVerifierHandle::new(Some(verifier)),
+            Arc::from(&b"portal-session-key"[..]),
+            Arc::new(SqliteLedger::open_in_memory().expect("ledger")),
+            None,
+        )
+        .merge(ct_control_plane::wrap::wrap_public_router(channels.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let cp_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (cp_url, channels)
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path();
+    let service = shouting_service();
+    let listen = format!("127.0.0.1:{}", free_tcp());
+    let init = |name: &str, extra: &[&str]| {
+        let target = format!("{name}=127.0.0.1:{service}");
+        let mut args = vec!["expose", "init", name, "--listen", &listen, "--advertise", &listen, "--control-plane", &cp_url, "--service", &target];
+        args.extend_from_slice(extra);
+        ok(state, &args);
+    };
+    // Without a login in the environment: what a service sends once its channel is registered.
+    let without_login = |args: &[&str]| {
+        let mut c = agent(state, args);
+        c.env_remove("CT_OIDC_TOKEN").env("HOME", state).env("XDG_CONFIG_HOME", state.join("no-config"));
+        c.output().expect("ct-agent runs")
+    };
+
+    // The first service of the account: the login says whose it is, the operator key signs.
+    init("first", &[]);
+    let out = without_login(&["expose", "invite", "first"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is not at"), "no login, no first registration:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(channels.wrap_channels_owned_by("alice").unwrap().len(), 0);
+    let out = run(state, &["expose", "invite", "first"]);
+    assert!(out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("is not at"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(channels.wrap_channels_owned_by("alice").unwrap().len(), 1);
+    let first = channel_of(state, "first");
+
+    // From now on the same command needs no login at all.
+    let out = without_login(&["expose", "invite", "first"]);
+    assert!(out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("is not at"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // A login alone -- a token the verifier accepts, as an attacker who can forge the
+    // identity provider's RS256 signature would hold -- reads and writes nothing.
+    let login = [("authorization", format!("Bearer {}", token("alice")))];
+    for (method, path, body) in [
+        ("GET", format!("/me/wrap/channels/{first}/members"), None),
+        ("GET", format!("/me/wrap/channels/{first}/redemptions"), None),
+        ("GET", "/me/wrap/channels".to_string(), None),
+        ("POST", format!("/me/wrap/channels/{first}/members/{}/revoke", "ab".repeat(32)), None),
+        ("POST", format!("/me/wrap/channels/{first}/revocations"), Some(r#"{"revocations":"00"}"#)),
+        ("POST", format!("/me/wrap/channels/{first}/invitations"), Some(r#"{"invitation":"00"}"#)),
+        ("POST", format!("/me/wrap/channels/{first}/portal-pass"), None),
+    ] {
+        let (status, text) = http(&rt, method, &format!("{cp_url}{path}"), &login, body);
+        assert_eq!(status, 401, "{method} {path}: {text}");
+        assert!(text.contains("a login alone is not accepted"), "{text}");
+    }
+
+    // A second service has an operator key of its own. The account's login does not add it...
+    init("second", &[]);
+    let out = run(state, &["expose", "invite", "second"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(stderr.contains("needs an endorsement") && stderr.contains("--endorse-with"), "the refusal says what to do:\n{stderr}");
+    assert_eq!(channels.wrap_channels_owned_by("alice").unwrap().len(), 1);
+    // ...the endorsement of the first service does.
+    let target = format!("second=127.0.0.1:{service}");
+    ok(state, &["expose", "reconfigure", "second", "--listen", &listen, "--advertise", &listen, "--control-plane", &cp_url, "--service", &target, "--endorse-with", "first"]);
+    let out = run(state, &["expose", "invite", "second"]);
+    assert!(out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("is not at"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(channels.wrap_channels_owned_by("alice").unwrap().len(), 2);
+    // An endorsement by a service that is not on this host is said plainly.
+    init("third", &["--endorse-with", "nowhere"]);
+    let out = run(state, &["expose", "invite", "third"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no such service on this host"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // The portal pass: handed out for the operator's signature, a link into the portal.
+    let out = without_login(&["expose", "portal-pass", "first"]);
+    let link = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(link.starts_with(&format!("{cp_url}/portal/services/unlock?pass=p.{first}.")), "{link}");
 }

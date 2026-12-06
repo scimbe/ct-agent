@@ -104,6 +104,13 @@ pub fn expose_dir(name: &str) -> io::Result<PathBuf> {
     named(name, "expose")
 }
 
+/// The operator key of the `expose` named `name`: what endorses another service's first
+/// registration ([`ExposeConfig::endorse_with`]).
+pub fn operator_key_of(name: &str) -> io::Result<HybridSigningKey> {
+    let dir = expose_dir(name)?;
+    Ok(HybridSigningKey::from_secret_bytes(&*read_exact_file::<64>(&dir.join("operator.key"))?))
+}
+
 /// The directory of the joined channel named `name`.
 pub fn join_dir(name: &str) -> io::Result<PathBuf> {
     named(name, "join")
@@ -474,6 +481,13 @@ pub struct ExposeConfig {
     /// leave there. The operator key and the journal stay on this host either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_plane: Option<String>,
+    /// Name of another `expose` service on this host whose operator key endorses this one's
+    /// first registration at the control plane. An account that already has a service takes
+    /// a service with a new operator key only with such an endorsement: the account's login
+    /// alone (an RS256 token) does not add one. Not needed for the first service of an
+    /// account, and not part of the manifest or the channel id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endorse_with: Option<String>,
     /// Edge relays, `host:port` of an edge's channel relay listener: where this `expose` and a
     /// member meet when the member cannot dial an `advertise` address. The session through
     /// a relay is the same end-to-end session; the edge forwards its ciphertext.

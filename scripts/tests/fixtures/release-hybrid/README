@@ -1,0 +1,5 @@
+Release manifests under hybrid signatures (Ed25519 and ML-DSA-65) of two throwaway keys, made
+with `ct-agent release-manifest keygen` and `sign --version 9.9.9`; the secret halves were
+deleted. pinned/: every asset is the text "#!/bin/sh\necho good\n". other/: every asset is
+"#!/bin/sh\nexit 0\n", a download that vouches for itself. Used by
+scripts/tests/test-release-verify.sh and test-setup-sh-verify.sh.

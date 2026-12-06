@@ -45,13 +45,14 @@ USAGE:
     ct-agent expose init <name> --config wrap.toml
     ct-agent expose init <name> --listen IP:PORT --advertise HOST:PORT --service NAME=[udp:]HOST:PORT[@PORT]...
                                 [--plane-listen IP:PORT] [--plane-url URL] [--confirm]
-                                [--control-plane URL] [--edge HOST:PORT]... [--edge-ca FILE]...
+                                [--control-plane URL [--endorse-with NAME]] [--edge HOST:PORT]... [--edge-ca FILE]...
                                 [--allow-remote] [--accept-loopback-trust]
     ct-agent expose reconfigure <name> (--config wrap.toml | the options of init)
     ct-agent expose run <name> [--observe] [--rekey-drain-max-secs N] [--rekey-drain-max-bytes N]
     ct-agent expose show <name>
     ct-agent expose status [<name>] [--json]
     ct-agent expose invite <name> [--label TEXT] [--valid 24h] [--grant-valid 90d]
+    ct-agent expose portal-pass <name>
     ct-agent expose members <name> [--json]
     ct-agent expose confirm <name> <id>
     ct-agent expose revoke <name> <id|label>
@@ -91,10 +92,18 @@ USAGE:
                  values in effect and where each came from.
 
     --control-plane URL   A control plane stores and serves the channel's public bytes; this
-                 expose runs no byte store of its own, publishes there with the provider's
-                 login (`ct-agent login`, or CT_OIDC_TOKEN_FILE) and signs every grant
+                 expose runs no byte store of its own, publishes there and signs every grant
                  itself when a member's request arrives there. The operator key and the
-                 journal stay on this host.
+                 journal stay on this host. Every request to the control plane is signed
+                 with the operator key (Ed25519 and ML-DSA-65). The provider's login
+                 (`ct-agent login`, or CT_OIDC_TOKEN_FILE) is needed once, when the service
+                 is registered, and opens nothing by itself.
+    --endorse-with NAME   Another service of this host that is registered under the same
+                 account. An account that has a service takes one with a new operator key
+                 only with the endorsement of an existing one; the first service of an
+                 account needs none.
+    portal-pass <name>    Prints a link that opens this service's page in the browser that is
+                 signed in to the portal. A sign-in alone shows no service there.
     --edge HOST:PORT      An edge relay (the channel relay listener of an edge of that control
                  plane). Members that cannot dial --advertise meet this expose there; the
                  session stays end-to-end, the edge forwards ciphertext. With --edge,
@@ -293,8 +302,8 @@ fn parse_service(text: &str) -> Result<ServiceConfig, String> {
 }
 
 const CONFIG_FLAGS: [&str; 5] = ["confirm", "allow-remote", "accept-loopback-trust", "web-script-cookies", "web-forwarded-for"];
-const CONFIG_VALUES: [&str; 19] = [
-    "config", "listen", "advertise", "service", "plane-listen", "plane-url", "control-plane", "edge", "edge-ca",
+const CONFIG_VALUES: [&str; 20] = [
+    "config", "listen", "advertise", "service", "plane-listen", "plane-url", "control-plane", "edge", "edge-ca", "endorse-with",
     "web", "web-listen", "web-origin", "web-bundle", "web-signed-by", "web-tls-cert", "web-tls-key", "web-grant-valid",
     "web-host", "web-max-body",
 ];
@@ -500,6 +509,7 @@ fn config_from(args: &Args) -> Result<ExposeConfig, (i32, String)> {
             plane_listen: None,
             plane_url: None,
             control_plane: None,
+            endorse_with: None,
             edges: Vec::new(),
             edge_cas: Vec::new(),
             confirm: false,
@@ -528,6 +538,12 @@ fn config_from(args: &Args) -> Result<ExposeConfig, (i32, String)> {
     }
     if let Some(u) = args.one("control-plane")? {
         config.control_plane = Some(u.trim_end_matches('/').to_string());
+    }
+    if let Some(name) = args.one("endorse-with")? {
+        config.endorse_with = Some(name.to_string());
+    }
+    if config.endorse_with.is_some() && config.control_plane.is_none() {
+        return Err(usage("--endorse-with is about the registration at a control plane; it needs --control-plane URL"));
     }
     config.edges.extend(args.all("edge").iter().cloned());
     for path in args.all("edge-ca") {
@@ -711,6 +727,7 @@ pub async fn expose_command(args: &[String]) -> i32 {
         "show" => expose_show(rest),
         "status" => expose_status(rest),
         "invite" => expose_invite(rest).await,
+        "portal-pass" => expose_portal_pass(rest).await,
         target if quick_target(target).is_some() => expose_quick(args).await,
         // `expose --web HOST:PORT ...`: the one-command form for a web application.
         option if option.starts_with("--") && args.iter().any(|a| a == "--web") => expose_quick(args).await,
@@ -1179,7 +1196,7 @@ async fn new_invitation(state: &ExposeState, label: &str, valid: u64, grant_vali
     if let Some(cp) = &state.config.control_plane {
         // The control plane must have the channel and the invitation before the code is of
         // any use. Both requests are idempotent; a running `expose` sends the same ones.
-        let owner = plane::OwnerClient::new(cp, &state.channel()).map_err(usage)?;
+        let owner = plane::OwnerClient::new(cp, state).map_err(usage)?;
         let manifest = state.manifest_bytes().map_err(state_err)?;
         let signed = invitation.signed.encode();
         // A control plane that is restarting or momentarily busy answers within seconds: the
@@ -1222,6 +1239,26 @@ async fn expose_invite(args: &[String]) -> Outcome {
     let grant_valid = parse_span(args.one("grant-valid")?.unwrap_or("90d")).map_err(usage)?;
     let code = new_invitation(&state, args.one("label")?.unwrap_or(""), valid, grant_valid).await?;
     println!("{code}");
+    Ok(())
+}
+
+/// `expose portal-pass`: a link that opens this service's page in the provider's signed-in
+/// browser. The control plane hands the pass out for a request signed with the operator key;
+/// a sign-in to the portal alone shows no service.
+async fn expose_portal_pass(args: &[String]) -> Outcome {
+    let args = Args::parse(args, &[], &[])?;
+    let dir = state::expose_dir(args.name("expose portal-pass")?).map_err(state_err)?;
+    let state = ExposeState::load(&dir).map_err(state_err)?;
+    let Some(cp) = &state.config.control_plane else {
+        return Err(usage("this service has no control plane (it serves its channel itself), so there is no portal page for it"));
+    };
+    let owner = plane::OwnerClient::new(cp, &state).map_err(usage)?;
+    let (link, expires_at) = owner.portal_pass().await.map_err(plane_err)?;
+    println!("{link}");
+    eprintln!(
+        "Open this link in the browser that is signed in to the portal, within {} minutes. It opens this one service's page there for 8 hours.",
+        expires_at.saturating_sub(now_unix()).div_ceil(60)
+    );
     Ok(())
 }
 

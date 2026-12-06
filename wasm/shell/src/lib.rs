@@ -131,6 +131,7 @@ pub struct Asset {
 #[derive(Debug, Clone)]
 pub struct Bundle {
     build: String,
+    manifest: Vec<u8>,
     manifest_sha256: String,
     files: BTreeMap<&'static str, Asset>,
 }
@@ -225,13 +226,19 @@ impl Bundle {
             }
             files.insert(name, Asset { bytes, content_type: content_type(name), sha256: found });
         }
-        Ok(Bundle { build, manifest_sha256: sha256_hex(manifest), files })
+        Ok(Bundle { build, manifest: manifest.to_vec(), manifest_sha256: sha256_hex(manifest), files })
     }
 
     /// The build id: the hash of the bundle's inputs, the value to compare with a published
     /// build.
     pub fn build_id(&self) -> &str {
         &self.build
+    }
+
+    /// The manifest bytes: what the operator's shell statement signs
+    /// ([`ct_common::ctwrap::shell::sign_shell`]) and what `manifest.json` delivers.
+    pub fn manifest(&self) -> &[u8] {
+        &self.manifest
     }
 
     /// SHA-256 of the manifest bytes.
@@ -337,11 +344,20 @@ const WORKER_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eva
 pub struct Delivery {
     bundle: Bundle,
     settings: Settings,
+    statement: Option<Vec<u8>>,
 }
 
 impl Delivery {
     pub fn new(bundle: Bundle, settings: Settings) -> Delivery {
-        Delivery { bundle, settings }
+        Delivery { bundle, settings, statement: None }
+    }
+
+    /// The operator's statement about this bundle ([`ct_common::ctwrap::shell::sign_shell`]
+    /// over [`Bundle::manifest`]), delivered as `shell.sig`. A browser starts nothing without
+    /// it: the shell and the worker verify it against the channel id of the invite code.
+    pub fn with_statement(mut self, statement: Vec<u8>) -> Delivery {
+        self.statement = Some(statement);
+        self
     }
 
     pub fn bundle(&self) -> &Bundle {
@@ -461,6 +477,20 @@ impl Delivery {
                     return match ct_common::hex::decode_32(hex).filter(|_| is_hex64(hex)) {
                         Some(seed_commit) => Outcome::Provider(ProviderCall::Invitation { seed_commit }),
                         None => self.text(404, "ct-wrap: not found\n"),
+                    };
+                }
+                if get && !self.settings.kill && (name == "manifest.json" || name == "shell.sig") {
+                    // Never from a cache: the pair is what the shell and the worker compare
+                    // the running code with.
+                    let (body, content_type) = match name {
+                        "manifest.json" => (Some(self.bundle.manifest.clone()), "application/json"),
+                        _ => (self.statement.clone(), "application/octet-stream"),
+                    };
+                    return match body {
+                        Some(body) => {
+                            Outcome::Response(Response { status: 200, headers: self.common(content_type, "no-store"), body })
+                        }
+                        None => self.text(404, "ct-wrap: the provider made no statement about this shell\n"),
                     };
                 }
                 match self.bundle.asset(name).filter(|_| get && !self.settings.kill) {
@@ -611,7 +641,20 @@ mod tests {
         assert_eq!(control["build"], "ab".repeat(32));
         assert_eq!(control["scriptCookies"], false, "script-visible cookies are off unless the provider asks");
 
-        assert_eq!(response(d.respond("GET", "/.ct-wrap/manifest.json", false)).status, 404);
+        // The manifest and the operator's statement about it: what a browser checks the
+        // delivered code against. Never cached; without a statement there is none to deliver.
+        let manifest = response(d.respond("GET", "/.ct-wrap/manifest.json", false));
+        assert_eq!((manifest.status, manifest.header("cache-control")), (200, Some("no-store")));
+        assert_eq!(manifest.body, d.bundle().manifest());
+        assert_eq!(response(d.respond("GET", "/.ct-wrap/shell.sig", false)).status, 404);
+        let signed = d.clone().with_statement(b"statement".to_vec());
+        let statement = response(signed.respond("GET", "/.ct-wrap/shell.sig", false));
+        assert_eq!((statement.status, statement.header("cache-control")), (200, Some("no-store")));
+        assert_eq!(statement.body, b"statement");
+        let mut off = signed.clone();
+        off.set_settings(Settings { kill: true, ..signed.settings().clone() });
+        assert_eq!(response(off.respond("GET", "/.ct-wrap/shell.sig", false)).status, 404, "switched off: nothing of the shell");
+        assert_eq!(response(off.respond("GET", "/.ct-wrap/manifest.json", false)).status, 404);
         assert_eq!(response(d.respond("GET", "/.ct-wrap/../etc/passwd", false)).status, 404);
         assert_eq!(response(d.respond("POST", "/.ct-wrap/sw.js", false)).status, 405);
     }
