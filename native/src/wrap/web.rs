@@ -158,13 +158,10 @@ fn tls_acceptor(web: &WebConfig) -> Result<Option<tokio_rustls::TlsAcceptor>, We
         .next()
         .ok_or_else(|| WebError::Config(format!("web: {key_path}: no PKCS#8 private key (BEGIN PRIVATE KEY) in this PEM file")))?;
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(key));
-    let mut config = rustls::ServerConfig::builder_with_provider(ct_common::tls_provider::provider_hybrid_required())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| WebError::Config(format!("web: TLS: {e}")))?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
+    // The provider lock (gate G10): this module builds no TLS configuration of its own. The
+    // one for a listener that requires the hybrid group comes from ct-common.
+    let config = ct_common::tls_provider::tls_server_config_hybrid_required(chain, key, &[b"http/1.1"])
         .map_err(|e| WebError::Config(format!("web: certificate and key: {e}")))?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Some(tokio_rustls::TlsAcceptor::from(Arc::new(config))))
 }
 
