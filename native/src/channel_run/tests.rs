@@ -6419,7 +6419,9 @@ async fn build_upgrade_candidate_takes_part_only_with_a_known_reflexive_and_bind
     let addr: SocketAddr = "203.0.113.7:4433".parse().unwrap();
     let upgrade = build_upgrade_candidate(Some(addr), None).expect("candidate built");
     let bound = upgrade.listener().local_addr().expect("endpoint is actually bound");
-    assert_eq!(bound.ip(), std::net::Ipv4Addr::UNSPECIFIED, "binds 0.0.0.0, not the offered address");
+    // ct-common binds the dialer dual-stack since CADS-Tunnel#1114 (`::`, or 0.0.0.0 on a host
+    // without IPv6); either way it is the unspecified address, never the offered one.
+    assert!(bound.ip().is_unspecified(), "binds the unspecified address, not the offered one: {bound}");
     assert_ne!(bound.port(), 0, "the ephemeral port was actually assigned by the OS");
 }
 

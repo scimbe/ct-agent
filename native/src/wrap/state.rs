@@ -1,0 +1,1203 @@
+//! What ct-wrap keeps on disk.
+//!
+//! `expose` (`<state>/wrap/expose/<name>/`): the operator key and the three handshake keys,
+//! the certificate of its listener, the configuration, the signed manifest and the redemption
+//! journal. `wrap` (`<state>/wrap/join/<name>/`): the member's keys, the channel it joined,
+//! the pinned manifest and the grant. Every secret is a file of mode 0600 in a directory of
+//! mode 0700; nothing here is ever sent anywhere.
+//!
+//! The journal is the one file two processes write: the running `expose` (a redemption) and a
+//! command beside it (`invite`, `revoke`, `confirm`). Both take the directory's lock, read
+//! what the other appended, and append one line that is on disk before the call returns. The
+//! one-time property of an invitation is exactly that write.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ct_common::channel::ChannelId;
+use ct_common::ctwrap::channel_id::{
+    edge_ca_list_hash, ManifestBody, ManifestPin, PolicyFlags, ServiceProto, WrapChannelDescriptor, WrapManifest,
+    WrapService,
+};
+use ct_common::ctwrap::e2e::SUITE_ID_E2E1;
+use ct_common::ctwrap::grant::{GrantAny, SignedChannelGrantV2};
+use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
+use ct_common::ctwrap::invite::{JournalEntry, JournalError, RedeemKey, RedemptionJournal};
+use ct_common::ctwrap::mlkem::{MlKemKeypair, MlKemPublicKey, MLKEM768_SEED_LEN};
+use ed25519_dalek::SigningKey;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use super::fwd::Limits;
+use super::fwd_wire::{valid_service_name, Proto};
+use super::policy::{service_target, ServiceTarget, TargetPolicy};
+use crate::codec::{hex_decode, hex_encode, now_unix};
+use crate::secret_file::{create_private_dir_all, sync_parent_dir, write_durable, write_private};
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// Decode hex of any length.
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    s.as_bytes().chunks(2).map(|p| Some(digit(p[0])? << 4 | digit(p[1])?)).collect()
+}
+
+/// `<state dir>/wrap`.
+pub fn root() -> io::Result<PathBuf> {
+    crate::events::state_dir()
+        .map(|d| d.join("wrap"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no state directory: set CT_AGENT_STATE_DIR or HOME"))
+}
+
+/// The directory of the `expose` named `name`.
+pub fn expose_dir(name: &str) -> io::Result<PathBuf> {
+    named(name, "expose")
+}
+
+/// The directory of the joined channel named `name`.
+pub fn join_dir(name: &str) -> io::Result<PathBuf> {
+    named(name, "join")
+}
+
+fn named(name: &str, kind: &str) -> io::Result<PathBuf> {
+    if !valid_service_name(name) {
+        return Err(invalid(format!("{name:?} is not a valid name (a-z, 0-9, '-', at most 63 characters)")));
+    }
+    Ok(root()?.join(kind).join(name))
+}
+
+/// The names under `<state>/wrap/<kind>`, sorted.
+pub fn list(kind: &str) -> Vec<String> {
+    let Ok(root) = root() else { return Vec::new() };
+    let mut names: Vec<String> = fs::read_dir(root.join(kind))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| valid_service_name(n))
+        .collect();
+    names.sort();
+    names
+}
+
+fn read_exact_file<const N: usize>(path: &Path) -> io::Result<Zeroizing<[u8; N]>> {
+    let bytes = Zeroizing::new(fs::read(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?);
+    let mut out = Zeroizing::new([0u8; N]);
+    if bytes.len() != N {
+        return Err(invalid(format!("{}: {} bytes, expected {N}", path.display(), bytes.len())));
+    }
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+// ---- the directory lock ---------------------------------------------------------------
+
+/// Exclusive lock on a state directory, held while a process reads and extends the journal.
+pub struct DirLock {
+    #[allow(dead_code)]
+    file: File,
+    /// Where no advisory lock exists, the lock is a file that exists while it is held.
+    #[allow(dead_code)]
+    held: Option<PathBuf>,
+}
+
+/// Take the lock of `dir`, waiting for another holder.
+#[cfg(unix)]
+pub fn lock(dir: &Path) -> io::Result<DirLock> {
+    use std::os::unix::io::AsRawFd;
+    let file = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
+    // SAFETY: `flock` on a descriptor this function owns; no memory is involved. The kernel
+    // releases the lock when the descriptor is closed, also when the holder dies.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(DirLock { file, held: None })
+}
+
+/// Take the lock of `dir`, waiting for another holder. Without `flock` the lock is a file
+/// created exclusively and removed on release; one left behind by a holder that died is
+/// taken over after a minute (a holder keeps it for milliseconds).
+#[cfg(not(unix))]
+pub fn lock(dir: &Path) -> io::Result<DirLock> {
+    let path = dir.join("lock.held");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match OpenOptions::new().create_new(true).write(true).open(&path) {
+            Ok(file) => return Ok(DirLock { file, held: Some(path) }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let stale = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(60));
+                if stale {
+                    let _ = fs::remove_file(&path);
+                } else if std::time::Instant::now() > deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{} is held by another process", path.display())));
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        if let Some(path) = self.held.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+// ---- configuration --------------------------------------------------------------------
+
+/// One service of a `wrap.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceConfig {
+    /// Name members ask for.
+    pub name: String,
+    /// `tcp` (default) or `udp`.
+    #[serde(default = "default_proto")]
+    pub proto: String,
+    /// `host:port` of the service.
+    pub target: String,
+    /// The local port `wrap` offers by default; the target's port if absent.
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+fn default_proto() -> String {
+    "tcp".to_string()
+}
+
+/// The `[limits]` table of a `wrap.toml`. Absent values are the defaults of [`Limits`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsConfig {
+    /// Streams and flows of one member at a time.
+    #[serde(default)]
+    pub max_streams: Option<usize>,
+    /// Receive window per stream, KiB.
+    #[serde(default)]
+    pub window_kib: Option<u32>,
+    /// Seconds to wait for the service to accept a connection.
+    #[serde(default)]
+    pub dial_timeout_secs: Option<u64>,
+    /// Seconds without a byte after which a TCP stream is closed; 0 or absent: never.
+    #[serde(default)]
+    pub stream_idle_secs: Option<u64>,
+    /// Seconds without a datagram after which a UDP flow is forgotten.
+    #[serde(default)]
+    pub udp_idle_secs: Option<u64>,
+    /// Keepalive interval of a session, seconds; 0 switches it off.
+    #[serde(default)]
+    pub keepalive_secs: Option<u64>,
+}
+
+impl LimitsConfig {
+    /// The limits this table describes.
+    pub fn limits(&self) -> Result<Limits, String> {
+        let d = Limits::default();
+        let limits = Limits {
+            max_streams: self.max_streams.unwrap_or(d.max_streams),
+            window: match self.window_kib {
+                Some(k) => k.checked_mul(1024).ok_or("window_kib is too large")?,
+                None => d.window,
+            },
+            dial_timeout: self.dial_timeout_secs.map(Duration::from_secs).unwrap_or(d.dial_timeout),
+            stream_idle: match self.stream_idle_secs {
+                Some(0) | None => None,
+                Some(s) => Some(Duration::from_secs(s)),
+            },
+            udp_idle: self.udp_idle_secs.map(Duration::from_secs).unwrap_or(d.udp_idle),
+            keepalive: self.keepalive_secs.map(Duration::from_secs).unwrap_or(d.keepalive),
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+}
+
+/// A `wrap.toml`: everything an `expose` is configured with.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExposeConfig {
+    /// Address the session listener binds (UDP, QUIC), `ip:port`.
+    pub listen: String,
+    /// Addresses members reach that listener at, `host:port`. They go into the manifest.
+    pub advertise: Vec<String>,
+    /// Address the byte store binds (TCP, HTTP); the listener's address if absent.
+    #[serde(default)]
+    pub plane_listen: Option<String>,
+    /// URL members reach the byte store at; `http://<first advertise>` if absent.
+    #[serde(default)]
+    pub plane_url: Option<String>,
+    /// Whether a redemption waits for `expose confirm`. Part of the channel id.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Whether a service may be on another host than this one.
+    #[serde(default)]
+    pub allow_remote: bool,
+    /// Whether the warning about loopback-trusting services was accepted.
+    #[serde(default)]
+    pub accept_loopback_trust: bool,
+    /// Limits.
+    #[serde(default)]
+    pub limits: LimitsConfig,
+    /// Services.
+    #[serde(default, rename = "service")]
+    pub services: Vec<ServiceConfig>,
+}
+
+impl ExposeConfig {
+    /// Parse a `wrap.toml`.
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|e| format!("wrap.toml: {e}"))
+    }
+
+    /// The target policy.
+    pub fn policy(&self) -> TargetPolicy {
+        TargetPolicy { allow_remote: self.allow_remote }
+    }
+
+    /// The services, checked against the policy.
+    pub fn targets(&self) -> Result<Vec<ServiceTarget>, String> {
+        if self.services.is_empty() {
+            return Err("no service configured".to_string());
+        }
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for s in &self.services {
+            let proto = match s.proto.as_str() {
+                "tcp" => Proto::Tcp,
+                "udp" => Proto::Udp,
+                other => return Err(format!("service {}: proto must be tcp or udp, not {other:?}", s.name)),
+            };
+            if !seen.insert(s.name.clone()) {
+                return Err(format!("service {}: named twice", s.name));
+            }
+            out.push(service_target(&s.name, proto, &s.target, self.policy())?);
+        }
+        Ok(out)
+    }
+
+    /// Check everything that can be checked without touching the network.
+    pub fn validate(&self) -> Result<(), String> {
+        self.listen.parse::<std::net::SocketAddr>().map_err(|e| format!("listen {:?}: {e}", self.listen))?;
+        if let Some(p) = &self.plane_listen {
+            p.parse::<std::net::SocketAddr>().map_err(|e| format!("plane_listen {p:?}: {e}"))?;
+        }
+        if self.advertise.is_empty() {
+            return Err("advertise: at least one host:port members can reach".to_string());
+        }
+        for a in &self.advertise {
+            super::policy::parse_host_port(a).map_err(|e| format!("advertise {a:?}: {e}"))?;
+        }
+        let url = self.plane_url();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(format!("plane_url {url:?}: must start with http:// or https://"));
+        }
+        self.limits.limits()?;
+        self.targets().map(|_| ())
+    }
+
+    /// The URL of the byte store.
+    pub fn plane_url(&self) -> String {
+        match &self.plane_url {
+            Some(u) => u.trim_end_matches('/').to_string(),
+            None => format!("http://{}", self.advertise.first().map(String::as_str).unwrap_or("")),
+        }
+    }
+
+    /// The manifest's service list.
+    fn manifest_services(&self) -> Result<Vec<WrapService>, String> {
+        let targets = self.targets()?;
+        Ok(self
+            .services
+            .iter()
+            .zip(targets)
+            .map(|(s, t)| WrapService {
+                name: s.name.clone(),
+                proto: if t.proto == Proto::Udp { ServiceProto::Udp } else { ServiceProto::Tcp },
+                port: s.port.unwrap_or(t.port),
+            })
+            .collect())
+    }
+}
+
+// ---- expose ---------------------------------------------------------------------------
+
+/// The keys and files of one `expose`.
+pub struct ExposeState {
+    /// Its directory.
+    pub dir: PathBuf,
+    /// Configuration.
+    pub config: ExposeConfig,
+    /// Operator key (hybrid): signs grants, invitations and the manifest.
+    pub operator: HybridSigningKey,
+    /// Holder key (Ed25519).
+    pub holder: SigningKey,
+    /// Noise static key (X25519), private half.
+    pub noise_private: Zeroizing<[u8; 32]>,
+    /// Noise static key, public half.
+    pub noise_public: [u8; 32],
+    /// Static ML-KEM-768 key.
+    pub mlkem: MlKemKeypair,
+    /// The channel's salt.
+    pub salt: [u8; 32],
+    /// Whether the channel id commits to member confirmation.
+    pub confirm: bool,
+    /// The listener's certificate (DER): the one "edge CA" of a directly reached channel.
+    pub tls_cert: Vec<u8>,
+    /// The listener's private key (PKCS#8 DER).
+    pub tls_key: Zeroizing<Vec<u8>>,
+}
+
+impl ExposeState {
+    /// Create the keys of a new `expose` in `dir`. Refuses a directory that already has some.
+    pub fn create(dir: &Path, config: ExposeConfig) -> io::Result<Self> {
+        config.validate().map_err(invalid)?;
+        if dir.join("operator.key").exists() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already holds a channel", dir.display())));
+        }
+        create_private_dir_all(dir)?;
+        let operator = HybridSigningKey::generate(&mut OsRng);
+        write_private(&dir.join("operator.key"), &operator.to_secret_bytes()[..])?;
+        let mut holder = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *holder);
+        write_private(&dir.join("holder.key"), &holder[..])?;
+        let state = Self::fresh_handshake_keys(dir, config, operator, SigningKey::from_bytes(&holder))?;
+        state.publish(1)?;
+        Ok(state)
+    }
+
+    /// New Noise, ML-KEM and listener keys and a new salt: a new channel id under the same
+    /// operator. Used by `create` and by `rotate`.
+    fn fresh_handshake_keys(dir: &Path, config: ExposeConfig, operator: HybridSigningKey, holder: SigningKey) -> io::Result<Self> {
+        let noise = ct_common::noise::generate_static_keypair();
+        write_private(&dir.join("noise.key"), &noise.private)?;
+        let mut seed = Zeroizing::new([0u8; MLKEM768_SEED_LEN]);
+        OsRng.fill_bytes(&mut *seed);
+        write_private(&dir.join("mlkem.seed"), &seed[..])?;
+        let mut salt = [0u8; 32];
+        OsRng.fill_bytes(&mut salt);
+        write_durable(&dir.join("salt"), &salt)?;
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).map_err(io::Error::other)?;
+        let tls_cert = certified.cert.der().to_vec();
+        let tls_key = Zeroizing::new(certified.key_pair.serialize_der());
+        write_durable(&dir.join("listener.cert"), &tls_cert)?;
+        write_private(&dir.join("listener.key"), &tls_key)?;
+        write_durable(&dir.join("confirm"), if config.confirm { b"1" } else { b"0" })?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            confirm: config.confirm,
+            config,
+            operator,
+            holder,
+            noise_private: Zeroizing::new(noise.private),
+            noise_public: noise.public,
+            mlkem: MlKemKeypair::from_seed(&seed),
+            salt,
+            tls_cert,
+            tls_key,
+        })
+    }
+
+    /// Load an `expose` from `dir`.
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        let config: ExposeConfig = serde_json::from_slice(
+            &fs::read(dir.join("config.json")).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?,
+        )
+        .map_err(|e| invalid(format!("config.json: {e}")))?;
+        let operator = HybridSigningKey::from_secret_bytes(&*read_exact_file::<64>(&dir.join("operator.key"))?);
+        let holder = SigningKey::from_bytes(&*read_exact_file::<32>(&dir.join("holder.key"))?);
+        let noise_private = read_exact_file::<32>(&dir.join("noise.key"))?;
+        let noise_public = x25519_public(&noise_private);
+        let mlkem = MlKemKeypair::from_seed(&*read_exact_file::<MLKEM768_SEED_LEN>(&dir.join("mlkem.seed"))?);
+        let salt = *read_exact_file::<32>(&dir.join("salt"))?;
+        let confirm = fs::read(dir.join("confirm"))? == b"1";
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            config,
+            operator,
+            holder,
+            noise_private,
+            noise_public,
+            mlkem,
+            salt,
+            confirm,
+            tls_cert: fs::read(dir.join("listener.cert"))?,
+            tls_key: Zeroizing::new(fs::read(dir.join("listener.key"))?),
+        })
+    }
+
+    /// What the channel id commits to.
+    pub fn descriptor(&self) -> WrapChannelDescriptor {
+        WrapChannelDescriptor {
+            operator: self.operator.public().clone(),
+            suite: SUITE_ID_E2E1,
+            policy: PolicyFlags::legacy_forward(self.confirm),
+            holder: self.holder.verifying_key().to_bytes(),
+            noise: self.noise_public,
+            mlkem: self.mlkem.public().clone(),
+            edge_ca_hash: edge_ca_list_hash(std::slice::from_ref(&self.tls_cert)),
+            salt: self.salt,
+        }
+    }
+
+    /// The channel id.
+    pub fn channel(&self) -> ChannelId {
+        self.descriptor().channel_id()
+    }
+
+    /// Sign and store the manifest with `serial`, and store the configuration it describes.
+    fn publish(&self, serial: u64) -> io::Result<()> {
+        let body = ManifestBody {
+            serial,
+            issued_at: now_unix(),
+            cp_url: self.config.plane_url(),
+            edges: self.config.advertise.clone(),
+            edge_cas: vec![self.tls_cert.clone()],
+            services: self.config.manifest_services().map_err(invalid)?,
+        };
+        let manifest = WrapManifest::sign(self.descriptor(), body, &self.operator, &mut OsRng)
+            .map_err(|e| invalid(format!("manifest: {e}")))?;
+        write_durable(&self.dir.join("config.json"), &serde_json::to_vec_pretty(&self.config).map_err(io::Error::other)?)?;
+        write_durable(&self.dir.join("manifest.bin"), &manifest.encode())
+    }
+
+    /// The signed manifest as stored.
+    pub fn manifest_bytes(&self) -> io::Result<Vec<u8>> {
+        fs::read(self.dir.join("manifest.bin"))
+    }
+
+    /// Replace the configuration (services, addresses, limits) and publish a manifest with the
+    /// next serial. The channel id does not change; `confirm` cannot.
+    pub fn reconfigure(&mut self, config: ExposeConfig) -> io::Result<u64> {
+        config.validate().map_err(invalid)?;
+        if config.confirm != self.confirm {
+            return Err(invalid("confirm is part of the channel id and cannot change; use `expose rotate`"));
+        }
+        let current = WrapManifest::decode(&self.manifest_bytes()?).map_err(|e| invalid(format!("manifest.bin: {e}")))?;
+        let serial = current.body.serial.checked_add(1).ok_or_else(|| invalid("manifest serial exhausted"))?;
+        self.config = config;
+        self.publish(serial)?;
+        Ok(serial)
+    }
+
+    /// Replace the handshake keys: a new channel id. The journal moves aside, so every grant
+    /// and every open invitation of the old channel is gone with it. Returns the old id.
+    pub fn rotate(self) -> io::Result<(ChannelId, Self)> {
+        let old = self.channel();
+        let dir = self.dir.clone();
+        let _lock = lock(&dir)?;
+        let retired = dir.join(format!("retired-{}", hex_encode(&old.0[..8])));
+        create_private_dir_all(&retired)?;
+        for f in ["journal.jsonl", "manifest.bin"] {
+            if dir.join(f).exists() {
+                fs::rename(dir.join(f), retired.join(f))?;
+            }
+        }
+        let _ = fs::remove_dir_all(dir.join("invitations"));
+        let mut config = self.config.clone();
+        config.confirm = self.confirm;
+        let new = Self::fresh_handshake_keys(&dir, config, self.operator, self.holder)?;
+        new.publish(1)?;
+        Ok((old, new))
+    }
+
+    /// This side's own grant: what the initiator checks the accepting side against.
+    pub fn own_grant(&self, expires_at: u64) -> io::Result<SignedChannelGrantV2> {
+        use ct_common::channel::{ChannelGrant, Direction, Rights};
+        use ct_common::ctwrap::grant::ChannelGrantV2;
+        let grant = ChannelGrantV2 {
+            base: ChannelGrant {
+                channel: self.channel(),
+                holder: self.holder.verifying_key().to_bytes(),
+                direction: Direction::Accept,
+                rights: Rights::ReadWrite,
+                delegable: false,
+                expires_at,
+            },
+            noise_pubkey: self.noise_public,
+            holder_mlkem: self.mlkem.public().clone(),
+        };
+        SignedChannelGrantV2::sign(grant, &self.operator, &mut OsRng).map_err(|e| invalid(format!("own grant: {e}")))
+    }
+}
+
+/// The X25519 public key of a private key.
+pub fn x25519_public(private: &[u8; 32]) -> [u8; 32] {
+    x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*private)).to_bytes()
+}
+
+// ---- the journal ----------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum Record {
+    Issued { commit: String, key: String, at: u64 },
+    Label { commit: String, label: String },
+    Pending { commit: String, request: String, at: u64 },
+    Redeemed { commit: String, holder: String, noise: String, mlkem: String, grant: String, at: u64 },
+    InviteRevoked { commit: String, at: u64 },
+    GrantRevoked { digest: String, at: u64 },
+}
+
+/// One member, as `expose members` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// Seed commitment of the invitation: the member's id on this host.
+    pub commit: [u8; 32],
+    /// The provider's label.
+    pub label: String,
+    /// `invited`, `pending`, `member`, `revoked` or `withdrawn`.
+    pub state: &'static str,
+    /// Holder key, once redeemed or pending.
+    pub holder: Option<[u8; 32]>,
+    /// Digest of the grant, once issued.
+    pub digest: Option<[u8; 32]>,
+    /// Expiry of the grant, once issued.
+    pub expires_at: Option<u64>,
+}
+
+/// The durable journal of invitations, redemptions and revocations.
+pub struct Journal {
+    path: PathBuf,
+    /// Length of the file up to the last complete line that was read.
+    good_len: u64,
+    entries: HashMap<[u8; 32], JournalEntry>,
+    labels: HashMap<[u8; 32], String>,
+    pending: BTreeMap<[u8; 32], Vec<u8>>,
+    revoked: BTreeSet<[u8; 32]>,
+    order: Vec<[u8; 32]>,
+}
+
+impl Journal {
+    /// Open (and read) the journal in `dir`. A missing file is an empty journal.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let mut j = Self {
+            path: dir.join("journal.jsonl"),
+            good_len: 0,
+            entries: HashMap::new(),
+            labels: HashMap::new(),
+            pending: BTreeMap::new(),
+            revoked: BTreeSet::new(),
+            order: Vec::new(),
+        };
+        j.reload()?;
+        Ok(j)
+    }
+
+    /// Read what was appended since the last read. Returns whether anything was.
+    pub fn reload(&mut self) -> io::Result<bool> {
+        let mut file = match File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Moved aside by a rotation: start over.
+                let had = self.good_len > 0;
+                if had {
+                    *self = Self { path: self.path.clone(), good_len: 0, entries: HashMap::new(), labels: HashMap::new(), pending: BTreeMap::new(), revoked: BTreeSet::new(), order: Vec::new() };
+                }
+                return Ok(had);
+            }
+            Err(e) => return Err(e),
+        };
+        let len = file.metadata()?.len();
+        if len < self.good_len {
+            // Replaced by a shorter file (rotation and a new first record): read it afresh.
+            *self = Self { path: self.path.clone(), good_len: 0, entries: HashMap::new(), labels: HashMap::new(), pending: BTreeMap::new(), revoked: BTreeSet::new(), order: Vec::new() };
+        }
+        if len == self.good_len {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(self.good_len))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        let mut consumed = 0usize;
+        let mut changed = false;
+        // Only complete lines count: a line without its newline is a write that a crash cut
+        // short, and the grant it would have recorded was never handed out.
+        while let Some(nl) = tail[consumed..].iter().position(|b| *b == b'\n') {
+            let line = &tail[consumed..consumed + nl];
+            consumed += nl + 1;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let record: Record = serde_json::from_slice(line).map_err(|e| invalid(format!("{}: {e}", self.path.display())))?;
+            self.apply(record)?;
+            changed = true;
+        }
+        self.good_len += consumed as u64;
+        Ok(changed)
+    }
+
+    fn apply(&mut self, record: Record) -> io::Result<()> {
+        let id = |s: &str| hex_decode::<32>(s).ok_or_else(|| invalid("journal: malformed id"));
+        match record {
+            Record::Issued { commit, key, .. } => {
+                let c = id(&commit)?;
+                if !self.entries.contains_key(&c) {
+                    self.order.push(c);
+                }
+                self.entries.insert(c, JournalEntry::Issued { redeem_key: RedeemKey::from_bytes(id(&key)?) });
+            }
+            Record::Label { commit, label } => {
+                self.labels.insert(id(&commit)?, label);
+            }
+            Record::Pending { commit, request, .. } => {
+                self.pending.insert(id(&commit)?, unhex(&request).ok_or_else(|| invalid("journal: malformed request"))?);
+            }
+            Record::Redeemed { commit, holder, noise, mlkem, grant, .. } => {
+                let c = id(&commit)?;
+                let Some(entry) = self.entries.get(&c) else { return Err(invalid("journal: redemption of an unknown invitation")) };
+                let holder_mlkem = MlKemPublicKey::from_bytes(&unhex(&mlkem).ok_or_else(|| invalid("journal: malformed key"))?)
+                    .map_err(|e| invalid(format!("journal: {e}")))?;
+                self.pending.remove(&c);
+                self.entries.insert(
+                    c,
+                    JournalEntry::Redeemed {
+                        redeem_key: entry.redeem_key().clone(),
+                        holder: id(&holder)?,
+                        noise_pubkey: id(&noise)?,
+                        holder_mlkem,
+                        grant: unhex(&grant).ok_or_else(|| invalid("journal: malformed grant"))?,
+                    },
+                );
+            }
+            Record::InviteRevoked { commit, .. } => {
+                let c = id(&commit)?;
+                if let Some(entry) = self.entries.get(&c) {
+                    let redeem_key = entry.redeem_key().clone();
+                    self.pending.remove(&c);
+                    self.entries.insert(c, JournalEntry::Revoked { redeem_key });
+                }
+            }
+            Record::GrantRevoked { digest, .. } => {
+                self.revoked.insert(id(&digest)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Append one record: on disk before this returns.
+    fn append(&mut self, record: Record) -> io::Result<()> {
+        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        line.push(b'\n');
+        let created = !self.path.exists();
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&self.path)?;
+        // Cut off a line a crash left unfinished, then write behind the last complete one.
+        if file.metadata()?.len() != self.good_len {
+            file.set_len(self.good_len)?;
+        }
+        file.seek(SeekFrom::Start(self.good_len))?;
+        file.write_all(&line)?;
+        file.sync_all()?;
+        if created {
+            sync_parent_dir(&self.path)?;
+        }
+        self.good_len += line.len() as u64;
+        self.apply(record)
+    }
+
+    /// Attach the provider's label to an invitation.
+    pub fn set_label(&mut self, commit: &[u8; 32], label: &str) -> io::Result<()> {
+        self.append(Record::Label { commit: hex_encode(commit), label: label.to_string() })
+    }
+
+    /// Keep a redemption request that waits for the provider's confirmation.
+    pub fn record_pending(&mut self, commit: &[u8; 32], request: &[u8]) -> io::Result<()> {
+        if self.pending.get(commit).is_some_and(|r| r == request) {
+            return Ok(());
+        }
+        self.append(Record::Pending { commit: hex_encode(commit), request: hex_encode(request), at: now_unix() })
+    }
+
+    /// The request waiting for confirmation under `commit`.
+    pub fn pending(&self, commit: &[u8; 32]) -> Option<&[u8]> {
+        self.pending.get(commit).map(Vec::as_slice)
+    }
+
+    /// Revoke a grant by its digest.
+    pub fn revoke_grant(&mut self, digest: &[u8; 32]) -> io::Result<()> {
+        if self.revoked.contains(digest) {
+            return Ok(());
+        }
+        self.append(Record::GrantRevoked { digest: hex_encode(digest), at: now_unix() })
+    }
+
+    /// Whether the grant with `digest` is revoked.
+    pub fn is_revoked(&self, digest: &[u8; 32]) -> bool {
+        self.revoked.contains(digest)
+    }
+
+    /// Every revoked digest, sorted.
+    pub fn revoked(&self) -> Vec<[u8; 32]> {
+        self.revoked.iter().copied().collect()
+    }
+
+    /// The stored grant of the invitation `commit`, if it was redeemed.
+    pub fn grant(&self, commit: &[u8; 32]) -> Option<&[u8]> {
+        match self.entries.get(commit) {
+            Some(JournalEntry::Redeemed { grant, .. }) => Some(grant),
+            _ => None,
+        }
+    }
+
+    /// Every invitation and member, in the order they were issued.
+    pub fn members(&self) -> Vec<Member> {
+        self.order
+            .iter()
+            .filter_map(|c| {
+                let entry = self.entries.get(c)?;
+                let label = self.labels.get(c).cloned().unwrap_or_default();
+                Some(match entry {
+                    JournalEntry::Issued { .. } => match self.pending.get(c) {
+                        Some(request) => Member {
+                            commit: *c,
+                            label,
+                            state: "pending",
+                            holder: ct_common::ctwrap::invite::RedeemRequest::decode(request).ok().map(|r| r.holder),
+                            digest: None,
+                            expires_at: None,
+                        },
+                        None => Member { commit: *c, label, state: "invited", holder: None, digest: None, expires_at: None },
+                    },
+                    JournalEntry::Revoked { .. } => {
+                        Member { commit: *c, label, state: "withdrawn", holder: None, digest: None, expires_at: None }
+                    }
+                    JournalEntry::Redeemed { holder, grant, .. } => {
+                        let any = GrantAny::decode(grant).ok();
+                        let digest = any.as_ref().map(GrantAny::digest);
+                        Member {
+                            commit: *c,
+                            label,
+                            state: if digest.is_some_and(|d| self.revoked.contains(&d)) { "revoked" } else { "member" },
+                            holder: Some(*holder),
+                            digest,
+                            expires_at: any.as_ref().map(|g| g.claims().expires_at),
+                        }
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// The one entry whose id (hex of the commitment) starts with `prefix`.
+    pub fn find(&self, prefix: &str) -> Result<Member, String> {
+        let prefix = prefix.to_ascii_lowercase();
+        let mut hits: Vec<Member> = self
+            .members()
+            .into_iter()
+            .filter(|m| hex_encode(&m.commit).starts_with(&prefix) || (!m.label.is_empty() && m.label == prefix))
+            .collect();
+        match hits.len() {
+            0 => Err(format!("no invitation or member matches {prefix:?}")),
+            1 => Ok(hits.remove(0)),
+            n => Err(format!("{prefix:?} matches {n} entries; give more of the id")),
+        }
+    }
+}
+
+impl RedemptionJournal for Journal {
+    fn lookup(&self, seed_commit: &[u8; 32]) -> Option<JournalEntry> {
+        self.entries.get(seed_commit).cloned()
+    }
+
+    fn record_issued(&mut self, seed_commit: &[u8; 32], redeem_key: &RedeemKey) -> Result<(), JournalError> {
+        if self.entries.contains_key(seed_commit) {
+            return Err(JournalError);
+        }
+        self.append(Record::Issued { commit: hex_encode(seed_commit), key: hex_encode(redeem_key.as_bytes()), at: now_unix() })
+            .map_err(|_| JournalError)
+    }
+
+    fn record_redeemed(
+        &mut self,
+        seed_commit: &[u8; 32],
+        holder: &[u8; 32],
+        noise_pubkey: &[u8; 32],
+        holder_mlkem: &MlKemPublicKey,
+        grant: &[u8],
+    ) -> Result<(), JournalError> {
+        if !matches!(self.entries.get(seed_commit), Some(JournalEntry::Issued { .. })) {
+            return Err(JournalError);
+        }
+        self.append(Record::Redeemed {
+            commit: hex_encode(seed_commit),
+            holder: hex_encode(holder),
+            noise: hex_encode(noise_pubkey),
+            mlkem: hex_encode(holder_mlkem.as_bytes()),
+            grant: hex_encode(grant),
+            at: now_unix(),
+        })
+        .map_err(|_| JournalError)
+    }
+
+    fn record_revoked(&mut self, seed_commit: &[u8; 32]) -> Result<(), JournalError> {
+        if !matches!(self.entries.get(seed_commit), Some(JournalEntry::Issued { .. })) {
+            return Err(JournalError);
+        }
+        self.append(Record::InviteRevoked { commit: hex_encode(seed_commit), at: now_unix() }).map_err(|_| JournalError)
+    }
+}
+
+// ---- wrap -----------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct JoinFile {
+    channel: String,
+    cp_url: String,
+    #[serde(default)]
+    pin_serial: Option<u64>,
+    #[serde(default)]
+    pin_digest: Option<String>,
+}
+
+/// The keys and files of one joined channel.
+pub struct JoinState {
+    /// Its directory.
+    pub dir: PathBuf,
+    /// The channel.
+    pub channel: ChannelId,
+    /// The byte store's URL, from the invite code.
+    pub cp_url: String,
+    /// Holder key (Ed25519).
+    pub holder: SigningKey,
+    /// Noise static key, private half.
+    pub noise_private: Zeroizing<[u8; 32]>,
+    /// Noise static key, public half.
+    pub noise_public: [u8; 32],
+    /// Static ML-KEM-768 key.
+    pub mlkem: MlKemKeypair,
+    /// The pinned manifest: its serial never goes backwards.
+    pub pin: Option<ManifestPin>,
+}
+
+impl JoinState {
+    /// Create the member's keys for `channel` in `dir`.
+    pub fn create(dir: &Path, channel: ChannelId, cp_url: &str) -> io::Result<Self> {
+        if dir.join("join.json").exists() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already holds a joined channel", dir.display())));
+        }
+        create_private_dir_all(dir)?;
+        let mut holder = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *holder);
+        write_private(&dir.join("holder.key"), &holder[..])?;
+        let noise = ct_common::noise::generate_static_keypair();
+        write_private(&dir.join("noise.key"), &noise.private)?;
+        let mut seed = Zeroizing::new([0u8; MLKEM768_SEED_LEN]);
+        OsRng.fill_bytes(&mut *seed);
+        write_private(&dir.join("mlkem.seed"), &seed[..])?;
+        let state = Self {
+            dir: dir.to_path_buf(),
+            channel,
+            cp_url: cp_url.trim_end_matches('/').to_string(),
+            holder: SigningKey::from_bytes(&holder),
+            noise_private: Zeroizing::new(noise.private),
+            noise_public: noise.public,
+            mlkem: MlKemKeypair::from_seed(&seed),
+            pin: None,
+        };
+        state.save()?;
+        Ok(state)
+    }
+
+    fn save(&self) -> io::Result<()> {
+        let file = JoinFile {
+            channel: hex_encode(&self.channel.0),
+            cp_url: self.cp_url.clone(),
+            pin_serial: self.pin.map(|p| p.serial),
+            pin_digest: self.pin.map(|p| hex_encode(&p.digest)),
+        };
+        write_durable(&self.dir.join("join.json"), &serde_json::to_vec_pretty(&file).map_err(io::Error::other)?)
+    }
+
+    /// Load a joined channel from `dir`.
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        let file: JoinFile = serde_json::from_slice(
+            &fs::read(dir.join("join.json")).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?,
+        )
+        .map_err(|e| invalid(format!("join.json: {e}")))?;
+        let channel = ChannelId(hex_decode::<32>(&file.channel).ok_or_else(|| invalid("join.json: channel"))?);
+        let pin = match (file.pin_serial, file.pin_digest.as_deref().and_then(hex_decode::<32>)) {
+            (Some(serial), Some(digest)) => Some(ManifestPin { channel, serial, digest }),
+            _ => None,
+        };
+        let noise_private = read_exact_file::<32>(&dir.join("noise.key"))?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            channel,
+            cp_url: file.cp_url,
+            holder: SigningKey::from_bytes(&*read_exact_file::<32>(&dir.join("holder.key"))?),
+            noise_public: x25519_public(&noise_private),
+            noise_private,
+            mlkem: MlKemKeypair::from_seed(&*read_exact_file::<MLKEM768_SEED_LEN>(&dir.join("mlkem.seed"))?),
+            pin,
+        })
+    }
+
+    /// Verify `bytes` as this channel's manifest against the pin, and move the pin forward.
+    pub fn accept_manifest(&mut self, bytes: &[u8]) -> Result<WrapManifest, String> {
+        let manifest = WrapManifest::decode(bytes).map_err(|e| format!("manifest: {e}"))?;
+        let pin = manifest.verify(&self.channel, self.pin.as_ref()).map_err(|e| format!("manifest: {e}"))?;
+        if self.pin != Some(pin) {
+            self.pin = Some(pin);
+            write_durable(&self.dir.join("manifest.bin"), bytes).map_err(|e| format!("manifest.bin: {e}"))?;
+            self.save().map_err(|e| format!("join.json: {e}"))?;
+        }
+        Ok(manifest)
+    }
+
+    /// The manifest as last accepted.
+    pub fn stored_manifest(&self) -> Option<WrapManifest> {
+        WrapManifest::decode(&fs::read(self.dir.join("manifest.bin")).ok()?).ok()
+    }
+
+    /// Keep the invite code until the grant is here (it is the right to redeem).
+    pub fn store_code(&self, code: &str) -> io::Result<()> {
+        write_private(&self.dir.join("invite.code"), code.as_bytes())
+    }
+
+    /// The invite code, while the redemption is not finished.
+    pub fn code(&self) -> Option<Zeroizing<String>> {
+        fs::read_to_string(self.dir.join("invite.code")).ok().map(Zeroizing::new)
+    }
+
+    /// Store the grant and forget the invite code.
+    pub fn store_grant(&self, grant: &[u8]) -> io::Result<()> {
+        write_private(&self.dir.join("grant.bin"), grant)?;
+        match fs::remove_file(self.dir.join("invite.code")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// The grant, once redeemed.
+    pub fn grant(&self) -> Option<Vec<u8>> {
+        fs::read(self.dir.join("grant.bin")).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ct_common::channel::{Direction, Rights};
+    use ct_common::ctwrap::invite::{create_invitation, issue_grant, InviteError, RedeemRequest};
+
+    fn config() -> ExposeConfig {
+        ExposeConfig::from_toml(
+            r#"
+            listen = "127.0.0.1:7443"
+            advertise = ["127.0.0.1:7443"]
+            [limits]
+            max_streams = 32
+            keepalive_secs = 5
+            [[service]]
+            name = "db"
+            target = "127.0.0.1:5432"
+            [[service]]
+            name = "dns"
+            proto = "udp"
+            target = "127.0.0.1:5353"
+            port = 53
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_wrap_toml_is_parsed_strictly() {
+        let c = config();
+        assert_eq!(c.services.len(), 2);
+        assert_eq!(c.limits.limits().unwrap().max_streams, 32);
+        assert_eq!(c.plane_url(), "http://127.0.0.1:7443");
+        c.validate().unwrap();
+        assert!(ExposeConfig::from_toml("listen = \"x\"\nadvertise=[]\nsurprise = 1").is_err(), "unknown key");
+        let mut remote = config();
+        remote.services[0].target = "10.0.0.5:5432".into();
+        assert!(remote.validate().unwrap_err().contains("allow"), "another host needs allow_remote");
+        remote.allow_remote = true;
+        remote.validate().unwrap();
+        let mut meta = config();
+        meta.allow_remote = true;
+        meta.services[0].target = "169.254.169.254:80".into();
+        assert!(meta.validate().is_err(), "the metadata address is refused even with allow_remote");
+        let mut twice = config();
+        twice.services[1].name = "db".into();
+        assert!(twice.validate().unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn an_expose_survives_a_reload_with_the_same_channel_id_and_a_rotation_changes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("x");
+        let created = ExposeState::create(&dir, config()).unwrap();
+        let id = created.channel();
+        let loaded = ExposeState::load(&dir).unwrap();
+        assert_eq!(loaded.channel(), id);
+        let manifest = WrapManifest::decode(&loaded.manifest_bytes().unwrap()).unwrap();
+        let pin = manifest.verify(&id, None).unwrap();
+        assert_eq!(pin.serial, 1);
+        assert_eq!(manifest.body.services[1].port, 53);
+        assert!(ExposeState::create(&dir, config()).is_err(), "never overwrite keys");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in ["operator.key", "holder.key", "noise.key", "mlkem.seed", "listener.key"] {
+                assert_eq!(fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777, 0o600, "{f}");
+            }
+        }
+        // A new configuration: next serial, same id; the old pin refuses nothing newer.
+        let mut loaded = loaded;
+        let mut c2 = config();
+        c2.services.pop();
+        assert_eq!(loaded.reconfigure(c2).unwrap(), 2);
+        let m2 = WrapManifest::decode(&loaded.manifest_bytes().unwrap()).unwrap();
+        assert_eq!(m2.verify(&id, Some(&pin)).unwrap().serial, 2);
+        assert!(manifest.verify(&id, Some(&m2.verify(&id, None).unwrap())).is_err(), "no way back to serial 1");
+        let mut c3 = config();
+        c3.confirm = true;
+        assert!(loaded.reconfigure(c3).is_err());
+        let (old, new) = loaded.rotate().unwrap();
+        assert_eq!(old, id);
+        assert_ne!(new.channel(), id);
+        assert_eq!(ExposeState::load(&dir).unwrap().channel(), new.channel());
+    }
+
+    fn invite(state: &ExposeState, journal: &mut Journal) -> ct_common::ctwrap::invite::IssuedInvitation {
+        let now = now_unix();
+        let inv = create_invitation(
+            &state.operator,
+            &state.descriptor(),
+            Direction::Initiate,
+            Rights::ReadWrite,
+            now + 600,
+            now + 86_400,
+            "http://127.0.0.1:7443",
+            &mut OsRng,
+        )
+        .unwrap();
+        journal.record_issued(&inv.signed.invitation.seed_commit, &inv.redeem_key).unwrap();
+        inv
+    }
+
+    #[test]
+    fn the_journal_makes_a_redemption_one_time_across_processes_and_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("x");
+        let state = ExposeState::create(&dir, config()).unwrap();
+        let d = state.descriptor();
+        let mut a = Journal::open(&dir).unwrap();
+        let inv = invite(&state, &mut a);
+        let commit = inv.signed.invitation.seed_commit;
+        a.set_label(&commit, "alice").unwrap();
+        // A second process sees the invitation after a reload.
+        let mut b = Journal::open(&dir).unwrap();
+        assert!(matches!(b.lookup(&commit), Some(JournalEntry::Issued { .. })));
+        assert_eq!(b.members()[0].state, "invited");
+        let member = JoinState::create(&tmp.path().join("m1"), d.channel_id(), "http://127.0.0.1:7443").unwrap();
+        let request =
+            RedeemRequest::build(&inv.code, &inv.signed, &d, &member.holder, &member.noise_public, member.mlkem.public(), now_unix())
+                .unwrap();
+        let issued = issue_grant(&state.operator, &d, &request, &mut b, now_unix(), &mut OsRng).unwrap();
+        assert!(!issued.replayed);
+        // The first process learns of it, and a restart does too.
+        assert!(a.reload().unwrap());
+        assert_eq!(a.grant(&commit).unwrap(), issued.grant.encode());
+        let mut c = Journal::open(&dir).unwrap();
+        assert_eq!(c.members()[0].state, "member");
+        assert_eq!(c.members()[0].label, "alice");
+        // The same request again: the same grant, marked as a replay.
+        let again = issue_grant(&state.operator, &d, &request, &mut c, now_unix(), &mut OsRng).unwrap();
+        assert!(again.replayed);
+        assert_eq!(again.grant.encode(), issued.grant.encode());
+        // Another member with the same code: refused.
+        let thief = JoinState::create(&tmp.path().join("m2"), d.channel_id(), "http://127.0.0.1:7443").unwrap();
+        let stolen =
+            RedeemRequest::build(&inv.code, &inv.signed, &d, &thief.holder, &thief.noise_public, thief.mlkem.public(), now_unix())
+                .unwrap();
+        assert_eq!(issue_grant(&state.operator, &d, &stolen, &mut c, now_unix(), &mut OsRng), Err(InviteError::AlreadyRedeemed));
+        // Revocation is durable and visible to the other process.
+        let digest = issued.grant.digest();
+        c.revoke_grant(&digest).unwrap();
+        assert!(a.reload().unwrap());
+        assert!(a.is_revoked(&digest));
+        assert_eq!(a.members()[0].state, "revoked");
+        assert_eq!(a.find("alice").unwrap().commit, commit);
+    }
+
+    #[test]
+    fn a_line_cut_short_by_a_crash_is_ignored_and_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("x");
+        let state = ExposeState::create(&dir, config()).unwrap();
+        let mut j = Journal::open(&dir).unwrap();
+        let first = invite(&state, &mut j);
+        let path = dir.join("journal.jsonl");
+        let intact = fs::read(&path).unwrap();
+        // A crash in the middle of the next append.
+        let mut torn = intact.clone();
+        torn.extend_from_slice(b"{\"t\":\"redeemed\",\"commit\":\"ab");
+        fs::write(&path, &torn).unwrap();
+        let mut j = Journal::open(&dir).unwrap();
+        assert!(matches!(j.lookup(&first.signed.invitation.seed_commit), Some(JournalEntry::Issued { .. })));
+        let second = invite(&state, &mut j);
+        let reread = Journal::open(&dir).unwrap();
+        assert_eq!(reread.members().len(), 2);
+        assert!(reread.lookup(&second.signed.invitation.seed_commit).is_some());
+        assert!(fs::read(&path).unwrap().starts_with(&intact));
+        assert!(!String::from_utf8(fs::read(&path).unwrap()).unwrap().contains("\"ab{"));
+    }
+
+    #[test]
+    fn a_member_pins_the_manifest_and_refuses_an_older_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("x");
+        let mut state = ExposeState::create(&dir, config()).unwrap();
+        let m1 = state.manifest_bytes().unwrap();
+        let mut member = JoinState::create(&tmp.path().join("m"), state.channel(), "http://127.0.0.1:7443/").unwrap();
+        assert_eq!(member.cp_url, "http://127.0.0.1:7443");
+        member.accept_manifest(&m1).unwrap();
+        state.reconfigure(config()).unwrap();
+        let m2 = state.manifest_bytes().unwrap();
+        let mut reloaded = JoinState::load(&member.dir).unwrap();
+        assert_eq!(reloaded.pin.unwrap().serial, 1);
+        reloaded.accept_manifest(&m2).unwrap();
+        let mut again = JoinState::load(&member.dir).unwrap();
+        assert!(again.accept_manifest(&m1).is_err(), "the pinned serial never goes backwards");
+        // Another channel's manifest is not this channel's.
+        let other = ExposeState::create(&tmp.path().join("y"), config()).unwrap();
+        assert!(again.accept_manifest(&other.manifest_bytes().unwrap()).is_err());
+        again.store_code("ctw1-secret").unwrap();
+        assert!(again.code().is_some());
+        again.store_grant(b"grant").unwrap();
+        assert!(again.code().is_none(), "the code is forgotten once the grant is here");
+        assert_eq!(again.grant().unwrap(), b"grant");
+    }
+}

@@ -166,10 +166,31 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
 /// a stream handler that closed its stdin, a closed stdout -- ends only the inbound direction,
 /// while the outbound one may still be delivering what the local side produces; cutting that after
 /// the grace would truncate a response the peer is still receiving.
+///
+/// The pump of ct-common since CADS-Tunnel#1126 ends the whole session as soon as a write to the
+/// local side fails (`try_join!`). To keep the behaviour described above, this wrapper takes the
+/// first write error out of the pump's sight: it is kept in `write_failed`, every later write is
+/// accepted and dropped, and [`run_channel_session_on_stream`] reports the kept error once the
+/// session has ended. The peer's bytes after the failure are read and dropped instead of left
+/// unread, which is the only difference to the pump before that change.
 struct LocalFailSignal<P> {
     inner: P,
     /// Taken on the first read error; the session runner holds the receiver.
     failed: Option<tokio::sync::oneshot::Sender<io::Error>>,
+    /// The first local write error, shared with the session runner.
+    write_failed: std::sync::Arc<std::sync::Mutex<Option<io::Error>>>,
+}
+
+impl<P> LocalFailSignal<P> {
+    fn write_has_failed(&self) -> bool {
+        self.write_failed.lock().map(|g| g.is_some()).unwrap_or(true)
+    }
+
+    fn keep_write_error(&self, e: io::Error) {
+        if let Ok(mut slot) = self.write_failed.lock() {
+            slot.get_or_insert(e);
+        }
+    }
 }
 
 impl<P: AsyncRead + Unpin> AsyncRead for LocalFailSignal<P> {
@@ -185,15 +206,37 @@ impl<P: AsyncRead + Unpin> AsyncRead for LocalFailSignal<P> {
     }
 }
 
-// Writes pass through unreported (see the type's doc).
+// A write error is not reported through the signal (see the type's doc). It is kept, and the
+// writes after it are dropped, so that the pump keeps delivering what the local side produces.
 impl<P: AsyncWrite + Unpin> AsyncWrite for LocalFailSignal<P> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        if self.write_has_failed() {
+            return Poll::Ready(Ok(buf.len()));
+        }
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Err(e)) => {
+                self.keep_write_error(e);
+                Poll::Ready(Ok(buf.len()))
+            }
+            other => other,
+        }
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        if self.write_has_failed() {
+            return Poll::Ready(Ok(()));
+        }
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Err(e)) => {
+                self.keep_write_error(e);
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_has_failed() {
+            return Poll::Ready(Ok(()));
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -415,7 +458,8 @@ where
     // initiator's reconnect after the PEER's grant end, or a serve slot. The signal exists for a
     // session that runs inside a grant-end record (forward, one-shot and serve sessions).
     let (failed_tx, mut failed_rx) = tokio::sync::oneshot::channel();
-    let local = LocalFailSignal { inner: local, failed: Some(failed_tx) };
+    let write_failed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let local = LocalFailSignal { inner: local, failed: Some(failed_tx), write_failed: write_failed.clone() };
     let grant_end = super::peer_grant::current_grant_end_record();
     let grant_end_signal = async {
         match &grant_end {
@@ -454,6 +498,17 @@ where
         }
     };
     drop(ticker);
+    // The pump of ct-common since CADS-Tunnel#1126 returns at once when reading the local side
+    // fails, where it used to wait for the peer. This side of the session is then over just as
+    // in the branch above, so the peer gets the short drain and not the 30 s of a clean end: it
+    // may be the silent peer of ct-agent#314.
+    let gave_up = gave_up || (pumped.is_err() && failed_rx.try_recv().is_ok());
+    // A local write error the wrapper kept back from the pump is this session's result once the
+    // pump itself ended cleanly (see `LocalFailSignal`).
+    let pumped = match (pumped, write_failed.lock().ok().and_then(|mut slot| slot.take())) {
+        (Ok(()), Some(write_error)) => Err(write_error),
+        (pumped, _) => pumped,
+    };
     let drain = if gave_up { LOCAL_FAILURE_DRAIN } else { RELAY_DRAIN_TIMEOUT };
     graceful_stream_drain(&mut send, &mut recv, drain).await;
     eprintln!("{}", traffic_status_line());
