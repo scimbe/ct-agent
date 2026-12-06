@@ -49,7 +49,7 @@ impl DirectUpgrade {
     /// the name lookup of a `host:port` override included.
     pub(crate) async fn own_reflexive(&self, relay: SocketAddr, timeout: std::time::Duration) -> Option<SocketAddr> {
         let started = tokio::time::Instant::now();
-        let edge_w = match tokio::time::timeout(timeout, self.query_target(relay)).await {
+        let targets = match tokio::time::timeout(timeout, self.query_targets(relay)).await {
             Ok(Ok(a)) => a,
             Ok(Err(e)) => {
                 eprintln!("ct-agent channel: #104 upgrade — CT_CHANNEL_REFLEXIVE_EDGE unusable ({e}) — nothing to offer, staying on relay (#296)");
@@ -62,41 +62,64 @@ impl DirectUpgrade {
                 return None;
             }
         };
-        let found = whoami_via(&self.endpoint, edge_w, timeout.saturating_sub(started.elapsed())).await;
+        let found = self.own_reflexive_among(&targets, timeout.saturating_sub(started.elapsed())).await;
         if found.is_none() {
+            let asked = targets.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
             eprintln!(
-                "ct-agent channel: #104 upgrade — no 'W' answer from {edge_w} within {timeout:?} — nothing to offer, staying on relay (#296)"
+                "ct-agent channel: #104 upgrade — no 'W' answer from {asked} within {timeout:?} — nothing to offer, staying on relay (#296)"
             );
         }
         found
     }
 
-    /// #296: where to ask. `CT_CHANNEL_REFLEXIVE_EDGE` as an `ip:port` is taken as it is; a
-    /// `host:port` is looked up on tokio's blocking pool, not with std's lookup: this runs while
-    /// the relay session pumps, in the same task, and a slow resolver would otherwise hold this
-    /// worker thread and that pump for as long as it takes. Of the answers it takes one of the
-    /// endpoint's own family -- the shared endpoint is bound on `0.0.0.0` and cannot send to an
-    /// IPv6 address, and resolvers commonly list `::1`/AAAA first. Unset: the relay leg's host on
-    /// the `'W'` port ([`reflexive_query_addr`], no lookup).
-    async fn query_target(&self, relay: SocketAddr) -> Result<SocketAddr, String> {
+    /// Ask the `'W'` echo at each of `targets` in turn, through this endpoint, until one
+    /// answers. `timeout` bounds all of it: each address gets an equal share of what is left
+    /// when its turn comes, so one that never answers cannot use up the others' time.
+    ///
+    /// Why in turn and not "the one of the endpoint's family": the shared endpoint is bound
+    /// dual-stack (`[::]`, CADS-Tunnel#1114) wherever the host allows it, and its family then
+    /// says nothing about which of a name's addresses carries the echo. Picking the IPv6 answer
+    /// for a name with an AAAA and an A record left a member whose edge answers `'W'` on IPv4
+    /// only without a reflexive address, and so on the relay for good.
+    pub(crate) async fn own_reflexive_among(&self, targets: &[SocketAddr], timeout: std::time::Duration) -> Option<SocketAddr> {
+        let started = tokio::time::Instant::now();
+        for (i, target) in targets.iter().enumerate() {
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return None;
+            }
+            let share = left / u32::try_from(targets.len() - i).unwrap_or(u32::MAX);
+            if let Some(found) = whoami_via(&self.endpoint, *target, share).await {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// #296: where to ask, in the order to try. `CT_CHANNEL_REFLEXIVE_EDGE` as an `ip:port` is
+    /// taken as it is; a `host:port` is looked up on tokio's blocking pool, not with std's
+    /// lookup: this runs while the relay session pumps, in the same task, and a slow resolver
+    /// would otherwise hold this worker thread and that pump for as long as it takes. Its
+    /// answers are ordered by [`reflexive_candidates`]. Unset: the relay leg's host on the
+    /// `'W'` port ([`reflexive_query_addr`], no lookup).
+    async fn query_targets(&self, relay: SocketAddr) -> Result<Vec<SocketAddr>, String> {
         let raw = match self.reflexive_edge.as_deref().map(str::trim) {
             Some(s) if !s.is_empty() => s,
-            _ => return reflexive_query_addr(relay, None),
+            _ => return reflexive_query_addr(relay, None).map(|a| vec![a]),
         };
         if let Ok(literal) = raw.parse::<SocketAddr>() {
-            return Ok(literal);
+            return Ok(vec![literal]);
         }
-        let v4 = self.endpoint.local_addr().map(|a| a.is_ipv4()).unwrap_or(true);
         let found: Vec<SocketAddr> = tokio::net::lookup_host(raw)
             .await
             .map_err(|e| format!("{raw:?} is not an IP:port and did not resolve as host:port: {e}"))?
             .collect();
-        found
-            .iter()
-            .find(|a| a.is_ipv4() == v4)
-            .or_else(|| found.first())
-            .copied()
-            .ok_or_else(|| format!("{raw:?} resolved to no addresses"))
+        let local_v4 = self.endpoint.local_addr().map(|a| a.is_ipv4()).unwrap_or(false);
+        let ordered = reflexive_candidates(&found, local_v4);
+        if ordered.is_empty() {
+            return Err(format!("{raw:?} resolved to no address this endpoint can reach"));
+        }
+        Ok(ordered)
     }
 
     /// #296: the Offer: [`Self::own_reflexive`] as ONE `ip:port`, only when global-unicast
@@ -114,6 +137,31 @@ impl DirectUpgrade {
         }
         Some(reflexive.to_string())
     }
+}
+
+/// At most this many addresses of a `CT_CHANNEL_REFLEXIVE_EDGE` host name are asked.
+pub(crate) const REFLEXIVE_CANDIDATES_MAX: usize = 4;
+
+/// Which of a host name's addresses the `'W'` query tries, and in which order. Pure.
+///
+/// An endpoint bound on `0.0.0.0` (`local_v4`: a host without IPv6, where the dual-stack bind
+/// fell back) can only send to IPv4, so only those are kept. An endpoint bound on `[::]` may
+/// reach both families or, where the platform gives no dual-stack socket, IPv6 alone -- its
+/// address does not say which. So both are kept, IPv4 first: the edge's `'W'` echo has always
+/// answered on IPv4, the address learned is offered to a peer that dials it over IPv4 in the
+/// common (NAT) case, and resolvers commonly list `::1`/AAAA first. Within a family the
+/// resolver's order stands.
+pub(crate) fn reflexive_candidates(found: &[SocketAddr], local_v4: bool) -> Vec<SocketAddr> {
+    let v4 = found.iter().filter(|a| a.is_ipv4());
+    let v6 = found.iter().filter(|a| a.is_ipv6() && !local_v4);
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for a in v4.chain(v6) {
+        if !out.contains(a) {
+            out.push(*a);
+        }
+    }
+    out.truncate(REFLEXIVE_CANDIDATES_MAX);
+    out
 }
 
 /// #104: decide whether this member runs the in-band upgradable relay session at all, and if

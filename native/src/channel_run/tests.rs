@@ -7286,10 +7286,12 @@ async fn relay_only_members_without_dcutr_pair_on_the_relay_port_and_stay_on_the
 #[tokio::test]
 async fn own_reflexive_looks_up_a_host_name_override_in_the_endpoints_family_296() {
     // #296 review: CT_CHANNEL_REFLEXIVE_EDGE may be a host name. It is looked up while the relay
-    // session pumps, so on tokio's pool instead of with std's blocking lookup, and of its answers
-    // the one the shared endpoint can reach: that endpoint is bound on 0.0.0.0, and resolvers
-    // commonly list ::1 / AAAA first. "localhost" names both families; the 'W' echo listens on
-    // 127.0.0.1 only.
+    // session pumps, so on tokio's pool instead of with std's blocking lookup, and its answers
+    // are asked in turn, IPv4 first. "localhost" names both families on many hosts (::1 listed
+    // first); the 'W' echo listens on IPv4 only. The shared endpoint is bound dual-stack on
+    // [::] since CADS-Tunnel#1114 (it was 0.0.0.0 when this test was written), so "the answer
+    // of the endpoint's own family" is ::1 there, where nothing listens: this test was red on
+    // every host whose resolver gives both, and stays as the end-to-end half of the two below.
     let (edge, _) = build_server_endpoint_with_cert().expect("whoami edge");
     let edge_port = edge.local_addr().unwrap().port();
     let edge_task = tokio::spawn(serve_one_whoami_echo(edge));
@@ -7304,6 +7306,60 @@ async fn own_reflexive_looks_up_a_host_name_override_in_the_endpoints_family_296
         "the host name led to the IPv4 echo, which reported the listening socket's own port"
     );
     edge_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn own_reflexive_reaches_an_ipv4_only_echo_behind_a_name_with_both_families_296() {
+    // The same as above without depending on what this host's resolver says about
+    // "localhost": the answers a dual-stack name gives, AAAA first, as a resolver lists them.
+    // Nothing listens on [::1]; the echo is on 127.0.0.1. Whatever the endpoint is bound on,
+    // the IPv4 echo must be found, within the one timeout.
+    let (edge, _) = build_server_endpoint_with_cert().expect("whoami edge");
+    let edge_port = edge.local_addr().unwrap().port();
+    let edge_task = tokio::spawn(serve_one_whoami_echo(edge));
+    let upgrade = build_upgrade_candidate(Some("203.0.113.7:4433".parse().unwrap()), None).expect("takes part");
+    let resolved: Vec<SocketAddr> =
+        vec![format!("[::1]:{edge_port}").parse().unwrap(), format!("127.0.0.1:{edge_port}").parse().unwrap()];
+    let local_v4 = upgrade.listener().local_addr().unwrap().is_ipv4();
+    let targets = reflexive_candidates(&resolved, local_v4);
+    assert_eq!(targets.first(), Some(&resolved[1]), "IPv4 is asked first");
+    let seen = upgrade.own_reflexive_among(&targets, Duration::from_secs(3)).await;
+    assert_eq!(seen.map(|a| a.port()), Some(upgrade.listener().local_addr().unwrap().port()));
+    edge_task.await.unwrap();
+
+    // And when the first address in the list is one nobody answers on, the next one still
+    // gets its share of the time: the echo is found although [::1] is asked first.
+    let (edge, _) = build_server_endpoint_with_cert().expect("whoami edge");
+    let edge_port = edge.local_addr().unwrap().port();
+    let edge_task = tokio::spawn(serve_one_whoami_echo(edge));
+    let dead_first: Vec<SocketAddr> =
+        vec![format!("[::1]:{edge_port}").parse().unwrap(), format!("127.0.0.1:{edge_port}").parse().unwrap()];
+    let started = std::time::Instant::now();
+    let seen = upgrade.own_reflexive_among(&dead_first, Duration::from_secs(4)).await;
+    assert_eq!(seen.map(|a| a.port()), Some(upgrade.listener().local_addr().unwrap().port()), "the second address answered");
+    assert!(started.elapsed() < Duration::from_secs(4), "inside the one timeout: {:?}", started.elapsed());
+    edge_task.await.unwrap();
+}
+
+#[test]
+fn reflexive_candidates_are_ipv4_first_and_only_what_the_endpoint_can_send_to_296() {
+    let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+    let both = [a("[2001:db8::1]:4433"), a("192.0.2.1:4433"), a("[2001:db8::2]:4433"), a("192.0.2.2:4433")];
+    // Bound on [::]: both families, IPv4 first, the resolver's order within a family.
+    assert_eq!(
+        reflexive_candidates(&both, false),
+        vec![a("192.0.2.1:4433"), a("192.0.2.2:4433"), a("[2001:db8::1]:4433"), a("[2001:db8::2]:4433")]
+    );
+    // Bound on 0.0.0.0: an IPv6 address cannot be sent to at all.
+    assert_eq!(reflexive_candidates(&both, true), vec![a("192.0.2.1:4433"), a("192.0.2.2:4433")]);
+    assert!(reflexive_candidates(&[a("[2001:db8::1]:4433")], true).is_empty());
+    // A name with only AAAA records is asked over IPv6.
+    assert_eq!(reflexive_candidates(&[a("[2001:db8::1]:4433")], false), vec![a("[2001:db8::1]:4433")]);
+    // Duplicates collapse, and the list is bounded.
+    let many: Vec<SocketAddr> = (1..=9).map(|i| a(&format!("192.0.2.{i}:4433"))).chain([a("192.0.2.1:4433")]).collect();
+    let got = reflexive_candidates(&many, false);
+    assert_eq!(got.len(), REFLEXIVE_CANDIDATES_MAX);
+    assert_eq!(got[0], a("192.0.2.1:4433"));
 }
 
 #[test]
