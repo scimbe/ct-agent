@@ -488,7 +488,9 @@ jobs:
           # again when the draft is published.
           CREATE=(); EDIT=()
           if [ "$CANDIDATE" = "true" ]; then
-            CREATE=(--prerelease --latest=false --title "$RELEASE_TAG (candidate, installed only when named)")
+            # The notes of a candidate open with what it is; the generated list follows.
+            NOTE="**Pre-release (Vorabversion): not for production.** A candidate for testing; it is installed only when named (\`setup.sh --client-only --version $RELEASE_TAG\`, \`ct-agent update --version $RELEASE_TAG\`) and never becomes the latest release. Its cryptography has not been reviewed independently."
+            CREATE=(--prerelease --latest=false --title "$RELEASE_TAG (candidate, installed only when named)" --notes "$NOTE")
             EDIT=(--prerelease --latest=false)
           elif [ "$CANDIDATE" != "false" ]; then
             echo "::error::cannot tell whether $RELEASE_TAG is a candidate ('$CANDIDATE')"; exit 1
