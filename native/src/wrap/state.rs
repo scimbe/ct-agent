@@ -243,6 +243,9 @@ pub struct ExposeConfig {
     /// Address the session listener binds (UDP, QUIC), `ip:port`.
     pub listen: String,
     /// Addresses members reach that listener at, `host:port`. They go into the manifest.
+    /// May be empty when the channel has an edge relay ([`ExposeConfig::edges`]): a provider
+    /// behind NAT has no address a member could dial.
+    #[serde(default)]
     pub advertise: Vec<String>,
     /// Address the byte store binds (TCP, HTTP); the listener's address if absent.
     #[serde(default)]
@@ -250,6 +253,21 @@ pub struct ExposeConfig {
     /// URL members reach the byte store at; `http://<first advertise>` if absent.
     #[serde(default)]
     pub plane_url: Option<String>,
+    /// URL of a control plane that stores and serves the channel's public bytes (manifest,
+    /// invitations, redemption requests, grants, the revocation list). With it this `expose`
+    /// runs no byte store of its own: it publishes there and answers the requests members
+    /// leave there. The operator key and the journal stay on this host either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_plane: Option<String>,
+    /// Edge relays, `host:port` of an edge's channel relay listener: where this `expose` and a
+    /// member meet when the member cannot dial an `advertise` address. The session through
+    /// a relay is the same end-to-end session; the edge forwards its ciphertext.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<String>,
+    /// The CA certificates (DER, hex) the edge relays' certificates are issued under. Part of
+    /// the channel id: fixed when the channel is created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_cas: Vec<String>,
     /// Whether a redemption waits for `expose confirm`. Part of the channel id.
     #[serde(default)]
     pub confirm: bool,
@@ -305,26 +323,64 @@ impl ExposeConfig {
         if let Some(p) = &self.plane_listen {
             p.parse::<std::net::SocketAddr>().map_err(|e| format!("plane_listen {p:?}: {e}"))?;
         }
-        if self.advertise.is_empty() {
-            return Err("advertise: at least one host:port members can reach".to_string());
+        if self.advertise.is_empty() && self.edges.is_empty() {
+            return Err("advertise: at least one host:port members can reach, or an edge relay (edges)".to_string());
         }
         for a in &self.advertise {
             super::policy::parse_host_port(a).map_err(|e| format!("advertise {a:?}: {e}"))?;
         }
+        for e in &self.edges {
+            super::policy::parse_host_port(e).map_err(|err| format!("edges {e:?}: {err}"))?;
+        }
+        if !self.edges.is_empty() {
+            // An edge admits a member of this profile only if its control plane has the
+            // channel and the member's grant: without publishing there, no relay.
+            if self.control_plane.is_none() {
+                return Err("edges: an edge relay needs control_plane, the control plane that edge asks about the channel".to_string());
+            }
+            if self.edge_cas.is_empty() {
+                return Err("edges: an edge relay needs edge_cas, the CA its certificate is pinned to".to_string());
+            }
+        }
+        self.edge_ca_ders()?;
+        if let Some(cp) = &self.control_plane {
+            if !(cp.starts_with("http://") || cp.starts_with("https://")) {
+                return Err(format!("control_plane {cp:?}: must start with http:// or https://"));
+            }
+            if self.plane_url.is_some() || self.plane_listen.is_some() {
+                return Err("control_plane replaces the byte store of this expose: plane_url and plane_listen cannot be set with it".to_string());
+            }
+        }
         let url = self.plane_url();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err(format!("plane_url {url:?}: must start with http:// or https://"));
+        if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() <= "https://".len() {
+            return Err(format!("plane_url {url:?}: must be an http:// or https:// URL"));
         }
         self.limits.limits()?;
         self.targets().map(|_| ())
     }
 
-    /// The URL of the byte store.
+    /// The URL of the byte store: the control plane if one is configured, else this
+    /// `expose` itself.
     pub fn plane_url(&self) -> String {
-        match &self.plane_url {
-            Some(u) => u.trim_end_matches('/').to_string(),
-            None => format!("http://{}", self.advertise.first().map(String::as_str).unwrap_or("")),
+        match (&self.control_plane, &self.plane_url) {
+            (Some(cp), _) => cp.trim_end_matches('/').to_string(),
+            (None, Some(u)) => u.trim_end_matches('/').to_string(),
+            (None, None) => format!("http://{}", self.advertise.first().map(String::as_str).unwrap_or("")),
         }
+    }
+
+    /// The edge CA certificates, decoded.
+    pub fn edge_ca_ders(&self) -> Result<Vec<Vec<u8>>, String> {
+        self.edge_cas
+            .iter()
+            .map(|c| unhex(c).filter(|d| !d.is_empty()).ok_or_else(|| "edge_cas: every entry is a DER certificate in hex".to_string()))
+            .collect()
+    }
+
+    /// The manifest's edge list: the directly reachable addresses first, then the relays.
+    fn manifest_edges(&self) -> Vec<String> {
+        let relays = self.edges.iter().map(|e| format!("{}{e}", ct_common::ctwrap::channel_id::EDGE_RELAY_SCHEME));
+        self.advertise.iter().cloned().chain(relays).collect()
     }
 
     /// The manifest's service list.
@@ -369,6 +425,9 @@ pub struct ExposeState {
     pub tls_cert: Vec<u8>,
     /// The listener's private key (PKCS#8 DER).
     pub tls_key: Zeroizing<Vec<u8>>,
+    /// The CA certificates (DER) of the channel's edge relays, as fixed at creation. With
+    /// the listener's certificate they are the CA list the channel id commits to.
+    pub edge_cas: Vec<Vec<u8>>,
 }
 
 impl ExposeState {
@@ -406,6 +465,14 @@ impl ExposeState {
         write_durable(&dir.join("listener.cert"), &tls_cert)?;
         write_private(&dir.join("listener.key"), &tls_key)?;
         write_durable(&dir.join("confirm"), if config.confirm { b"1" } else { b"0" })?;
+        let edge_cas = config.edge_ca_ders().map_err(invalid)?;
+        // Written only for a channel that has some: a channel without an edge keeps exactly
+        // the files it had before relays existed.
+        if edge_cas.is_empty() {
+            let _ = fs::remove_file(dir.join("edge-cas"));
+        } else {
+            write_durable(&dir.join("edge-cas"), config.edge_cas.join("\n").as_bytes())?;
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
             confirm: config.confirm,
@@ -418,6 +485,7 @@ impl ExposeState {
             salt,
             tls_cert,
             tls_key,
+            edge_cas,
         })
     }
 
@@ -434,6 +502,14 @@ impl ExposeState {
         let mlkem = MlKemKeypair::from_seed(&*read_exact_file::<MLKEM768_SEED_LEN>(&dir.join("mlkem.seed"))?);
         let salt = *read_exact_file::<32>(&dir.join("salt"))?;
         let confirm = fs::read(dir.join("confirm"))? == b"1";
+        let edge_cas = match fs::read_to_string(dir.join("edge-cas")) {
+            Ok(text) => text
+                .lines()
+                .map(|l| unhex(l.trim()).filter(|d| !d.is_empty()).ok_or_else(|| invalid("edge-cas: not hex")))
+                .collect::<io::Result<Vec<_>>>()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         Ok(Self {
             dir: dir.to_path_buf(),
             config,
@@ -446,6 +522,7 @@ impl ExposeState {
             confirm,
             tls_cert: fs::read(dir.join("listener.cert"))?,
             tls_key: Zeroizing::new(fs::read(dir.join("listener.key"))?),
+            edge_cas,
         })
     }
 
@@ -458,9 +535,15 @@ impl ExposeState {
             holder: self.holder.verifying_key().to_bytes(),
             noise: self.noise_public,
             mlkem: self.mlkem.public().clone(),
-            edge_ca_hash: edge_ca_list_hash(std::slice::from_ref(&self.tls_cert)),
+            edge_ca_hash: edge_ca_list_hash(&self.ca_list()),
             salt: self.salt,
         }
+    }
+
+    /// The CA list the channel id commits to: the certificate of this side's own listener
+    /// (what a member pins on the direct path), then the CAs of the edge relays.
+    pub fn ca_list(&self) -> Vec<Vec<u8>> {
+        std::iter::once(self.tls_cert.clone()).chain(self.edge_cas.iter().cloned()).collect()
     }
 
     /// The channel id.
@@ -474,8 +557,8 @@ impl ExposeState {
             serial,
             issued_at: now_unix(),
             cp_url: self.config.plane_url(),
-            edges: self.config.advertise.clone(),
-            edge_cas: vec![self.tls_cert.clone()],
+            edges: self.config.manifest_edges(),
+            edge_cas: self.ca_list(),
             services: self.config.manifest_services().map_err(invalid)?,
         };
         let manifest = WrapManifest::sign(self.descriptor(), body, &self.operator, &mut OsRng)
@@ -495,6 +578,11 @@ impl ExposeState {
         config.validate().map_err(invalid)?;
         if config.confirm != self.confirm {
             return Err(invalid("confirm is part of the channel id and cannot change; use `expose rotate`"));
+        }
+        if config.edge_ca_ders().map_err(invalid)? != self.edge_cas {
+            return Err(invalid(
+                "the edge CA list is part of the channel id and cannot change; create a new channel for another edge CA",
+            ));
         }
         let current = WrapManifest::decode(&self.manifest_bytes()?).map_err(|e| invalid(format!("manifest.bin: {e}")))?;
         let serial = current.body.serial.checked_add(1).ok_or_else(|| invalid("manifest serial exhausted"))?;

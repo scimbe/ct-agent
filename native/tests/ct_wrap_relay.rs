@@ -1,0 +1,326 @@
+//! One command on each side, through a control plane and an edge relay: `ct-agent expose
+//! <HOST:PORT>` on a provider that offers no reachable address, `ct-agent wrap <code>` on
+//! the member. The two real binaries, a state directory each; the control plane is
+//! `ct_control_plane`'s own routers and the relay is `ct_edge`'s own admission and splice,
+//! both in this process on loopback.
+//!
+//! What this holds in place (gates G9, G13, G18):
+//!
+//! - `expose` and `wrap` speak the control plane's contract: the channel is registered, the
+//!   invitation uploaded, the redemption deposited there and answered by `expose` with a
+//!   grant it signs itself, the revocation list uploaded;
+//! - with no direct path the session runs through the edge relay, admitted there on the
+//!   members' grants v2, and is the same end-to-end session;
+//! - a revocation on the provider's host ends the member's session and its process (exit
+//!   77) within the deadline, and reaches the control plane's revocation list for the edge.
+
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use ct_common::channel::ChannelId;
+use ct_control_plane::oidc::{OidcVerifier, OidcVerifierHandle};
+use ct_control_plane::storage::{SqliteChannelStore, SqliteLedger, SqliteTopologyStore};
+use ct_edge::channel_authorize::ChannelAuthorizer;
+use ct_edge::serve::ChannelMemberResolver;
+use sha2::{Digest, Sha256};
+
+const BIN: &str = env!("CARGO_BIN_EXE_ct-agent");
+const ADMIN: [u8; 32] = [0x7a; 32];
+const REALM_SECRET: &[u8] = b"ct-wrap-relay-test-realm";
+const ISSUER: &str = "https://idp.test/realms/ct";
+
+struct Kill(Child);
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    block[..key.len()].copy_from_slice(key);
+    let pad = |x: u8| block.iter().map(|b| b ^ x).collect::<Vec<u8>>();
+    let inner = Sha256::new().chain_update(pad(0x36)).chain_update(message).finalize();
+    Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize().into()
+}
+
+/// An access token of the test realm for `subject`: HS256, as the control plane's verifier
+/// for local set-ups takes it.
+fn token(subject: &str) -> String {
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
+    let head = b64(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let claims = b64(format!(r#"{{"sub":"{subject}","iss":"{ISSUER}","exp":{exp}}}"#).as_bytes());
+    let signature = b64(&hmac_sha256(REALM_SECRET, format!("{head}.{claims}").as_bytes()));
+    format!("{head}.{claims}.{signature}")
+}
+
+fn agent(state: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(BIN);
+    c.args(args)
+        .env("CT_AGENT_STATE_DIR", state)
+        .env("CT_OIDC_TOKEN", token("alice"))
+        .env_remove("RUST_LOG")
+        .env_remove("CT_WRAP_CONTROL_PLANE")
+        .env_remove("CT_WRAP_EDGE")
+        .env_remove("CT_WRAP_EDGE_CA")
+        .stdin(Stdio::null());
+    c
+}
+
+fn run(state: &Path, args: &[&str]) -> Output {
+    agent(state, args).output().expect("ct-agent runs")
+}
+
+fn ok(state: &Path, args: &[&str]) -> String {
+    let out = run(state, args);
+    assert!(out.status.success(), "ct-agent {args:?}: {}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn free_tcp() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn wait_for_port(port: u16, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("{what} never listened on {port}");
+}
+
+/// A service that answers every connection with what it received, upper-cased.
+fn shouting_service() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { return };
+            std::thread::spawn(move || {
+                let mut all = Vec::new();
+                let _ = s.read_to_end(&mut all);
+                let _ = s.write_all(&all.to_ascii_uppercase());
+            });
+        }
+    });
+    port
+}
+
+fn exchange(port: u16, payload: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut c = TcpStream::connect(("127.0.0.1", port))?;
+    c.set_read_timeout(Some(Duration::from_secs(20)))?;
+    c.write_all(payload)?;
+    c.shutdown(std::net::Shutdown::Write)?;
+    let mut got = Vec::new();
+    c.read_to_end(&mut got)?;
+    Ok(got)
+}
+
+/// The control plane (owner routes, public routes, the edge's authorize routes) and an edge
+/// relay that asks it, on loopback. Returns the control plane's URL, the relay's address,
+/// its certificate (DER) and the control plane's channel store.
+fn testbed(rt: &tokio::runtime::Runtime) -> (String, std::net::SocketAddr, Vec<u8>, Arc<SqliteChannelStore>) {
+    rt.block_on(async {
+        let channels = Arc::new(SqliteChannelStore::open_in_memory().expect("store"));
+        let topologies = Arc::new(SqliteTopologyStore::open_in_memory().expect("topologies"));
+        let verifier = Arc::new(OidcVerifier::from_hs_secret(REALM_SECRET, ISSUER));
+        let app = ct_control_plane::wrap::wrap_owner_router(
+            channels.clone(),
+            OidcVerifierHandle::new(Some(verifier)),
+            Arc::from(&b"portal-session-key"[..]),
+            Arc::new(SqliteLedger::open_in_memory().expect("ledger")),
+            None,
+        )
+        .merge(ct_control_plane::wrap::wrap_public_router(channels.clone()))
+        .merge(ct_control_plane::service::internal_channel_authorize_router(channels.clone(), topologies, ADMIN));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let cp_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // The edge's side: the revocation source and the member authorizer `run_edge` sets
+        // up, and a relay listener with the edge's own admission and splice behind it.
+        ct_edge::grant_revocation::install_control_plane(&cp_url, &ADMIN);
+        let authorizer = Arc::new(ChannelAuthorizer::new(&cp_url, &ADMIN));
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("relay certificate");
+        let cert = certified.cert.der().to_vec();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            certified.key_pair.serialize_der(),
+        ));
+        let config = ct_common::tls_provider::quic_server_config(vec![rustls::pki_types::CertificateDer::from(cert.clone())], key)
+            .expect("relay TLS");
+        let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).expect("relay endpoint");
+        let relay = endpoint.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                let authorizer = authorizer.clone();
+                let authorize = move |c: ChannelId, h: [u8; 32]| {
+                    let authorizer = authorizer.clone();
+                    async move { authorizer.resolve_member(c, h).await }
+                };
+                if let Err(e) = ct_edge::channel_broker::broker_channel_relay(&endpoint, now, authorize).await {
+                    eprintln!("relay: a pairing ended: {e}");
+                }
+            }
+        });
+        (cp_url, relay, cert, channels)
+    })
+}
+
+#[test]
+fn one_command_per_side_through_a_control_plane_and_an_edge_relay() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let (cp_url, relay, relay_cert, channels) = testbed(&rt);
+    let tmp = tempfile::tempdir().unwrap();
+    let (provider, member) = (tmp.path().join("provider"), tmp.path().join("member"));
+    let ca = tmp.path().join("edge-ca.der");
+    std::fs::write(&ca, &relay_cert).unwrap();
+    let service = shouting_service();
+    let relay = relay.to_string();
+
+    // ---- the provider: one command. No --listen, no --advertise: nothing a member could dial.
+    let mut expose = agent(
+        &provider,
+        &["expose", &format!("127.0.0.1:{service}"), "--name", "shout", "--control-plane", &cp_url, "--edge", &relay, "--edge-ca", ca.to_str().unwrap()],
+    );
+    expose.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut expose = Kill(expose.spawn().expect("expose starts"));
+    let mut stdout = BufReader::new(expose.0.stdout.take().unwrap());
+    let stderr = expose.0.stderr.take().unwrap();
+    let log = Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = log.clone();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            sink.lock().unwrap().push_str(&format!("{line}\n"));
+        }
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = stdout.read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let code = rx.recv_timeout(Duration::from_secs(40)).unwrap_or_default().trim().to_string();
+    assert!(!code.is_empty(), "expose printed no invite code; its log:\n{}", log.lock().unwrap());
+
+    // The control plane has the channel, with relay entries only and the relay's CA pinned.
+    let shown = ok(&provider, &["expose", "show", "shout"]);
+    let channel_hex = shown.lines().find_map(|l| l.strip_prefix("channel ")).expect("channel line").trim().to_string();
+    let mut channel = [0u8; 32];
+    for (i, byte) in channel.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&channel_hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    let channel = ChannelId(channel);
+    let stored = channels
+        .wrap_channel(&channel)
+        .unwrap()
+        .unwrap_or_else(|| panic!("the channel is not registered at the control plane; expose log:\n{}", log.lock().unwrap()));
+    let manifest = ct_common::ctwrap::channel_id::WrapManifest::decode(&stored.manifest).unwrap();
+    assert_eq!(manifest.body.edges, vec![format!("relay://{relay}")], "no direct address is published");
+    assert_eq!(manifest.body.cp_url, cp_url, "members are sent to the control plane, not to the provider");
+    assert!(manifest.body.edge_cas.contains(&relay_cert), "the relay's CA is in the pinned list");
+
+    // ---- the member: one command.
+    let port = free_tcp();
+    let mut wrap = agent(&member, &["wrap", &code, "--name", "shout", "--map", &format!("shout={port}")]);
+    wrap.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut wrap = Kill(wrap.spawn().expect("wrap starts"));
+    wait_for_port(port, "wrap");
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let answer = loop {
+        match exchange(port, b"through the relay") {
+            Ok(a) if !a.is_empty() => break a,
+            _ if Instant::now() > deadline => panic!("no answer through the channel; expose log:\n{}", log.lock().unwrap()),
+            _ => std::thread::sleep(Duration::from_millis(200)),
+        }
+    };
+    assert_eq!(answer, b"THROUGH THE RELAY");
+    // `status` is what the running process wrote last; it writes every two seconds.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let status: serde_json::Value = serde_json::from_str(&ok(&member, &["wrap", "status", "shout", "--json"])).unwrap();
+        if status[0]["running"]["link"]["state"] == "connected" || Instant::now() > deadline {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let link = &status[0]["running"]["link"];
+    assert_eq!(link["state"], "connected", "{status}");
+    assert_eq!(link["path"], "relay", "the session runs through the edge relay: {status}");
+    assert_eq!(link["detail"], relay, "and the hop of the member ends at the relay");
+    assert_eq!(link["hop_key_exchange"], "X25519MLKEM768");
+
+    // The grant was signed on the provider's host and is what the control plane stores.
+    let members: serde_json::Value = serde_json::from_str(&ok(&provider, &["expose", "members", "shout", "--json"])).unwrap();
+    let entry = members.as_array().unwrap().iter().find(|m| m["state"] == "member").expect("one member").clone();
+    let digest_hex = entry["grant"].as_str().unwrap().to_string();
+    let mut digest = [0u8; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digest_hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    let at_cp = channels.wrap_members(&channel, "alice").unwrap().unwrap();
+    assert!(at_cp.iter().any(|m| m.grant_digest == Some(digest)), "the control plane has the member with the grant expose signed");
+    assert!(!channels.is_grant_revoked(&channel, &digest).unwrap());
+
+    // ---- revocation on the provider's host: the session and the member's process end.
+    let revoked_at = Instant::now();
+    ok(&provider, &["expose", "revoke", "shout", entry["id"].as_str().unwrap()]);
+    let exit = loop {
+        if let Some(status) = wrap.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(revoked_at.elapsed() < Duration::from_secs(10), "wrap still runs 10 s after the revocation");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let took = revoked_at.elapsed();
+    let mut wrap_log = String::new();
+    let _ = wrap.0.stderr.take().unwrap().read_to_string(&mut wrap_log);
+    assert_eq!(exit.code(), Some(77), "exit code of a revoked member; its log:\n{wrap_log}");
+    eprintln!("revocation: wrap ended {took:?} after `expose revoke`");
+    // The list reached the control plane: its edge's sweep asks for exactly this digest, and
+    // a new join of this member is refused there.
+    assert!(channels.is_grant_revoked(&channel, &digest).unwrap(), "the control plane's revocation list has the grant");
+    let again = run(&member, &["wrap", "run", "shout", "--map", &format!("shout={port}")]);
+    assert_eq!(again.status.code(), Some(77), "{}", String::from_utf8_lossy(&again.stderr));
+}
+
+#[test]
+fn help_is_help_on_every_subcommand_and_a_bare_service_needs_a_place_to_be_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        &["expose", "run", "--help"][..],
+        &["expose", "init", "x", "--help"],
+        &["expose", "invite", "-h"],
+        &["wrap", "run", "--help"],
+        &["wrap", "join", "--help"],
+        &["wrap", "status", "-h"],
+    ] {
+        let out = run(tmp.path(), args);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("USAGE:"), "{args:?}: {} {}", out.status, String::from_utf8_lossy(&out.stderr));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("unknown option"), "{args:?}");
+    }
+    assert!(!tmp.path().join("wrap").exists(), "asking for help creates no state");
+    // The one-command form without any way for a member to find the channel: a usage error
+    // that names the two ways, and no keys on disk.
+    let out = run(tmp.path(), &["expose", "127.0.0.1:5432"]);
+    assert_eq!(out.status.code(), Some(64));
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("--control-plane") && text.contains("--advertise"), "{text}");
+    assert!(!tmp.path().join("wrap").exists());
+}

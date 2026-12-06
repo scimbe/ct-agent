@@ -1,6 +1,14 @@
 //! The session between `wrap` and `expose`: one QUIC connection to a pinned certificate, one
 //! `ct-e2e/1` handshake on its one stream, the forward engine inside.
 //!
+//! The stream runs straight from `wrap` to the listener of `expose` (*direct*), or through
+//! an edge relay both sides dial (*relay*): each presents its grant v2 to the edge (join
+//! v2), the edge pairs the two and forwards the bytes of the stream. The session is the same
+//! one either way and is end-to-end: the edge sees the handshake messages and ciphertext,
+//! holds no key of the session, and what it could do to it is what any network could. A
+//! provider behind NAT needs no reachable address for this; it keeps one leg parked at the
+//! relay ([`relay_accept_loop`]) and parks the next one the moment a member is paired to it.
+//!
 //! Order on the accepting side, and nothing may move ahead of its place in it: rate limit by
 //! source address, then the handshake, in which the member's grant v2 must authorize exactly
 //! the key the handshake proves and must not be revoked, then the initiator's key
@@ -37,7 +45,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ct_common::ctwrap::channel_id::WrapChannelDescriptor;
+use ct_common::channel::CHANNEL_ENDPOINT_RELAY_ONLY;
+use ct_common::channel_wire::{ChannelJoinOutcome, PHASE_MARKER_RELAY};
+use ct_common::ctwrap::channel_id::{EdgeEntry, WrapChannelDescriptor};
+use ct_common::ctwrap::join::{present_wrap_join_quic, WrapJoinRequest};
 use ct_common::ctwrap::e2e::{e2e_initiate, e2e_respond, Admission, Authorized, E2eError, Established, GateKey, RekeyPolicy, SUITE_NAME};
 use ct_common::ctwrap::grant::{authorize_handshake_peer, verify_grant_for_wrap_channel, SignedChannelGrantV2};
 use quinn::VarInt;
@@ -77,6 +88,14 @@ const HOP_MAX_IDLE: Duration = Duration::from_secs(30);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long `wrap` tries the direct path alone before it also asks the relay. Whichever path
+/// is up first carries the session.
+const DIRECT_HEAD_START: Duration = Duration::from_secs(2);
+/// After the edge paired a parked leg, the member's stream must arrive within this.
+const RELAY_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest pause between two attempts of `expose` to park a leg at a relay that refuses or
+/// cannot be reached.
+const RELAY_RETRY_MAX: Duration = Duration::from_secs(15);
 const MAX_CONNECTIONS: usize = 4096;
 
 /// The timing rules of a session. The defaults are the product's; tests shorten them.
@@ -158,8 +177,47 @@ impl Carrier {
         Self { send, recv, conn, remote, path: "direct" }
     }
 
+    /// A stream an edge relay splices to the other side, on the connection to that edge.
+    pub(crate) fn relayed(conn: quinn::Connection, send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
+        let remote = conn.remote_address();
+        Self { send, recv, conn, remote, path: "relay" }
+    }
+
     fn close(&self, code: u32, why: &[u8]) {
         self.conn.close(VarInt::from_u32(code), why);
+    }
+}
+
+/// The join v2 this side presents to an edge relay: its grant, the channel's descriptor, and
+/// no address (the relay carries the bytes; nobody dials anybody).
+fn relay_join(descriptor: &WrapChannelDescriptor, grant: &[u8]) -> Result<WrapJoinRequest, String> {
+    let grant = SignedChannelGrantV2::decode(grant).map_err(|e| format!("own grant: {e}"))?;
+    Ok(WrapJoinRequest { grant, descriptor: descriptor.clone(), endpoint: CHANNEL_ENDPOINT_RELAY_ONLY.to_string() })
+}
+
+/// Dial the edge relay `relay` (`host:port`), pinned to one of `cas`, hybrid key exchange only.
+async fn dial_relay(relay: &str, cas: &[Vec<u8>]) -> Result<quinn::Connection, String> {
+    let addrs = tokio::net::lookup_host(relay).await.map_err(|e| format!("{relay}: {e}"))?.collect::<Vec<_>>();
+    let mut last = format!("{relay}: the name has no address");
+    for addr in addrs {
+        // The CA list of a channel is its own listener's certificate followed by the CAs of
+        // its relays (`ExposeState::ca_list`), so a relay's CA is found from the end. Every
+        // entry is tried either way; the order only saves a refused handshake.
+        for ca in cas.iter().rev() {
+            match tokio::time::timeout(DIAL_TIMEOUT, dial_hop(addr, CertificateDer::from(ca.clone()))).await {
+                Ok(Ok(conn)) => return Ok(conn),
+                Ok(Err(e)) => last = format!("{addr}: {e}"),
+                Err(_) => last = format!("{addr}: no answer within {DIAL_TIMEOUT:?}"),
+            }
+        }
+    }
+    Err(last)
+}
+
+fn refusal_text(category: Option<String>) -> String {
+    match category {
+        Some(c) => format!("the edge refused the join ({c})"),
+        None => "the edge refused the join".to_string(),
     }
 }
 
@@ -238,8 +296,9 @@ impl Resolver for ExposeResolver {
 pub struct Running {
     /// Address of the session listener (UDP).
     pub quic: SocketAddr,
-    /// Address of the byte store (TCP).
-    pub plane: SocketAddr,
+    /// Address of the byte store (TCP), if this `expose` runs one (it does not when a control
+    /// plane serves the channel).
+    pub plane: Option<SocketAddr>,
     endpoint: quinn::Endpoint,
     tasks: Vec<TaskGuard<()>>,
 }
@@ -285,26 +344,71 @@ pub async fn start_expose(shared: Arc<Shared>, tuning: Tuning, shutdown: watch::
     });
     let endpoint = server_endpoint(&shared, listen).map_err(|e| io::Error::new(e.kind(), format!("session listener {listen}: {e}")))?;
     let quic = endpoint.local_addr()?;
-    let http = tokio::net::TcpListener::bind(plane_listen)
-        .await
-        .map_err(|e| io::Error::new(e.kind(), format!("byte store listener {plane_listen}: {e}")))?;
-    let plane_addr = http.local_addr()?;
-
     let mut tasks = Vec::new();
-    let app = plane::router(shared.clone());
-    let mut http_shutdown = shutdown.clone();
-    tasks.push(TaskGuard::spawn(async move {
-        let stop = async move {
-            while !*http_shutdown.borrow_and_update() {
-                if http_shutdown.changed().await.is_err() {
-                    std::future::pending::<()>().await;
+    let plane_addr = match &config.control_plane {
+        None => {
+            let http = tokio::net::TcpListener::bind(plane_listen)
+                .await
+                .map_err(|e| io::Error::new(e.kind(), format!("byte store listener {plane_listen}: {e}")))?;
+            let plane_addr = http.local_addr()?;
+            let app = plane::router(shared.clone());
+            let mut http_shutdown = shutdown.clone();
+            tasks.push(TaskGuard::spawn(async move {
+                let stop = async move {
+                    while !*http_shutdown.borrow_and_update() {
+                        if http_shutdown.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                };
+                if let Err(e) = axum::serve(http, app).with_graceful_shutdown(stop).await {
+                    eprintln!("ct-agent expose: byte store listener ended: {e}");
                 }
-            }
-        };
-        if let Err(e) = axum::serve(http, app).with_graceful_shutdown(stop).await {
-            eprintln!("ct-agent expose: byte store listener ended: {e}");
+            }));
+            Some(plane_addr)
         }
-    }));
+        Some(cp) => {
+            // A control plane serves the channel: this side publishes there and answers what
+            // members leave there. No listener of its own for that.
+            let owner = plane::OwnerClient::new(cp, &shared.channel).map_err(io::Error::other)?;
+            let publisher = shared.clone();
+            let cp = cp.clone();
+            tasks.push(TaskGuard::spawn(async move {
+                let mut done = plane::Published::default();
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut failing = String::new();
+                let mut announced = false;
+                let mut revoked = publisher.revocations.subscribe();
+                loop {
+                    // Once a second, and at once when a grant was revoked: members and the
+                    // edge learn of a revocation from the list this round uploads.
+                    tokio::select! {
+                        _ = tick.tick() => {}
+                        _ = revoked.changed() => {}
+                    }
+                    match plane::publish(&publisher, &owner, &mut done).await {
+                        Ok(()) => {
+                            publisher.published_at.store(now_unix(), Ordering::Relaxed);
+                            if !announced || !failing.is_empty() {
+                                eprintln!("ct-agent expose: channel published at {cp}");
+                                announced = true;
+                                failing.clear();
+                            }
+                        }
+                        Err(e) => {
+                            let e = e.to_string();
+                            if e != failing {
+                                eprintln!("ct-agent expose: cannot publish at {cp}: {e}; trying again every second");
+                                failing = e;
+                            }
+                        }
+                    }
+                }
+            }));
+            None
+        }
+    };
     // The journal another process may have extended, and the own grant, which expires.
     let housekeeping = shared.clone();
     tasks.push(TaskGuard::spawn(async move {
@@ -323,6 +427,10 @@ pub async fn start_expose(shared: Arc<Shared>, tuning: Tuning, shutdown: watch::
             }
         }
     }));
+    for relay in config.edges.clone() {
+        let (shared, resolver, limits, shutdown) = (shared.clone(), resolver.clone(), limits.clone(), shutdown.clone());
+        tasks.push(TaskGuard::spawn(relay_accept_loop(shared, relay, resolver, limits, tuning, shutdown)));
+    }
     let accepting = endpoint.clone();
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let mut accept_shutdown = shutdown.clone();
@@ -348,6 +456,100 @@ pub async fn start_expose(shared: Arc<Shared>, tuning: Tuning, shutdown: watch::
         }
     }));
     Ok(Running { quic, plane: plane_addr, endpoint, tasks })
+}
+
+/// What became of one leg parked at a relay.
+enum Parked {
+    /// A member was paired to it; its stream is here. The holder key is the member's, as the
+    /// edge authenticated it, when the edge said so.
+    Paired(Carrier, Option<[u8; 32]>),
+    /// Nobody came within the edge's park time. Not an error: park again.
+    Expired,
+}
+
+/// Park one leg at `relay` and wait for a member.
+async fn park_relay_leg(shared: &Shared, relay: &str) -> Result<Parked, String> {
+    let conn = dial_relay(relay, &shared.state.edge_cas).await?;
+    let request = relay_join(&shared.descriptor, &shared.own_grant())?;
+    match present_wrap_join_quic(&conn, &request, &shared.state.holder, Some(PHASE_MARKER_RELAY)).await {
+        Ok(ChannelJoinOutcome::Admitted { peer_holder, .. }) => {
+            // The edge opens the stream towards this side when the member's first bytes arrive.
+            match tokio::time::timeout(RELAY_STREAM_TIMEOUT, conn.accept_bi()).await {
+                Ok(Ok((send, recv))) => Ok(Parked::Paired(Carrier::relayed(conn, send, recv), peer_holder)),
+                Ok(Err(e)) => Err(format!("paired, but the relay closed before the member's stream: {e}")),
+                Err(_) => {
+                    conn.close(VarInt::from_u32(CLOSE_NORMAL), b"no stream");
+                    Err("paired, but no stream from the member".to_string())
+                }
+            }
+        }
+        Ok(ChannelJoinOutcome::ParkExpired) => {
+            conn.close(VarInt::from_u32(CLOSE_NORMAL), b"park again");
+            Ok(Parked::Expired)
+        }
+        Ok(ChannelJoinOutcome::Refused { category }) => {
+            conn.close(VarInt::from_u32(CLOSE_NORMAL), b"refused");
+            Err(refusal_text(category))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Keep one leg parked at the edge relay `relay` for as long as this `expose` runs. Every
+/// member paired to a leg gets a session of its own on that leg's connection, exactly the
+/// session a directly connected member gets; the next leg is parked at once.
+async fn relay_accept_loop(
+    shared: Arc<Shared>,
+    relay: String,
+    resolver: Arc<dyn Resolver>,
+    limits: Limits,
+    tuning: Tuning,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut pause = Duration::from_millis(500);
+    let mut failing = String::new();
+    let mut announced = false;
+    loop {
+        let parked = tokio::select! {
+            p = park_relay_leg(&shared, &relay) => p,
+            _ = stopped(&mut shutdown) => return,
+        };
+        match parked {
+            Ok(outcome) => {
+                if !announced || !failing.is_empty() {
+                    eprintln!("ct-agent expose: waiting for members at the relay {relay}");
+                    announced = true;
+                    failing.clear();
+                }
+                pause = Duration::from_millis(500);
+                shared.relay_parked_at.store(now_unix(), Ordering::Relaxed);
+                if let Parked::Paired(carrier, peer_holder) = outcome {
+                    // Every relayed member arrives from the edge's address, so the limit in
+                    // front of the handshake counts per member key the edge authenticated.
+                    let gate = match peer_holder {
+                        Some(holder) => GateKey::holder(&holder),
+                        None => source_key(carrier.remote),
+                    };
+                    let source = carrier.remote;
+                    let (shared, resolver, limits, shutdown) = (shared.clone(), resolver.clone(), limits.clone(), shutdown.clone());
+                    tokio::spawn(crate::task_guard::tracked(async move {
+                        serve_session(shared, carrier, source, gate, resolver, limits, tuning, shutdown).await;
+                    }));
+                }
+            }
+            Err(reason) => {
+                if reason != failing {
+                    eprintln!("ct-agent expose: no leg at the relay {relay}: {reason}; trying again");
+                    failing = reason;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(pause) => {}
+                    _ = stopped(&mut shutdown) => return,
+                }
+                pause = (pause * 2).min(RELAY_RETRY_MAX);
+            }
+        }
+    }
 }
 
 fn source_key(addr: SocketAddr) -> GateKey {
@@ -403,15 +605,18 @@ async fn serve_member(
             return;
         }
     };
-    serve_session(shared, carrier, source, resolver, limits, tuning, shutdown).await;
+    serve_session(shared, carrier, source, source_key(source), resolver, limits, tuning, shutdown).await;
 }
 
 /// One session on the accepting side, from the first byte of the handshake to its end, over
-/// whatever path `carrier` is. `source` is who the rate limit counts the handshake against.
+/// whatever path `carrier` is. `gate` is who the rate limit counts the handshake against;
+/// `source` is the address the events name.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_session(
     shared: Arc<Shared>,
     mut carrier: Carrier,
     source: SocketAddr,
+    gate: GateKey,
     resolver: Arc<dyn Resolver>,
     limits: Limits,
     tuning: Tuning,
@@ -428,7 +633,7 @@ pub(crate) async fn serve_session(
             &shared.channel,
             &shared.state.noise_private,
             &shared.state.mlkem,
-            Admission::new(&shared.gate, source_key(source)),
+            Admission::new(&shared.gate, gate),
             |peer_static, payload| match authorize_handshake_peer(&shared.descriptor, payload, peer_static, now_unix()) {
                 Ok(signed) if shared.is_revoked(&signed.digest()) => {
                     why = Some("grant revoked".to_string());
@@ -658,7 +863,7 @@ async fn revocation_list(plane: &PlaneClient, tuning: &Tuning, descriptor: &Wrap
         Ok(Err(e)) => return Err(e.to_string()),
         Err(_) => return Err("byte store unreachable: timeout".to_string()),
     };
-    RevocationList::verify(descriptor, &bytes, now_unix(), tuning.revocation_max_age)
+    RevocationList::verify(descriptor, &bytes, now_unix(), tuning.revocation_max_age.as_secs()).map_err(|e| e.to_string())
 }
 
 fn hop_client_config(anchor: CertificateDer<'static>) -> Result<quinn::ClientConfig, String> {
@@ -695,9 +900,10 @@ impl Client {
         }
     }
 
+    /// Dial the provider's own listener at one of the directly reachable entries of `edges`.
     pub(crate) async fn dial(&self, edges: &[String], cas: &[Vec<u8>]) -> Result<(quinn::Connection, SocketAddr), String> {
-        let mut last = "the manifest names no address".to_string();
-        for edge in edges {
+        let mut last = "the manifest names no address of the provider".to_string();
+        for edge in edges.iter().filter(|e| matches!(EdgeEntry::parse(e), EdgeEntry::Direct(_))) {
             let addrs = match tokio::net::lookup_host(edge.as_str()).await {
                 Ok(a) => a.collect::<Vec<_>>(),
                 Err(e) => {
@@ -720,6 +926,78 @@ impl Client {
             }
         }
         Err(last)
+    }
+
+    /// Meet the provider at one of the relay entries of `edges`: join v2 with this member's
+    /// grant, then the session's stream on the same connection.
+    async fn dial_via_relay(&self, descriptor: &WrapChannelDescriptor, edges: &[String], cas: &[Vec<u8>]) -> Result<Carrier, String> {
+        let request = relay_join(descriptor, &self.grant)?;
+        let mut last = "the manifest names no relay".to_string();
+        for edge in edges {
+            let EdgeEntry::Relay(relay) = EdgeEntry::parse(edge) else { continue };
+            let conn = match dial_relay(relay, cas).await {
+                Ok(c) => c,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            match present_wrap_join_quic(&conn, &request, &self.join.holder, Some(PHASE_MARKER_RELAY)).await {
+                Ok(ChannelJoinOutcome::Admitted { .. }) => match conn.open_bi().await {
+                    Ok((send, recv)) => return Ok(Carrier::relayed(conn, send, recv)),
+                    Err(e) => last = format!("relay {relay}: {e}"),
+                },
+                Ok(ChannelJoinOutcome::ParkExpired) => {
+                    conn.close(VarInt::from_u32(CLOSE_NORMAL), b"nobody there");
+                    last = format!("relay {relay}: the provider is not connected to it");
+                }
+                Ok(ChannelJoinOutcome::Refused { category }) => {
+                    conn.close(VarInt::from_u32(CLOSE_NORMAL), b"refused");
+                    last = format!("relay {relay}: {}", refusal_text(category));
+                }
+                Err(e) => last = format!("relay {relay}: {e}"),
+            }
+        }
+        Err(last)
+    }
+
+    /// A path to the provider with the session's stream open on it. The direct path gets a
+    /// head start; if it is not up by then the relay is asked as well and the first one up
+    /// carries the session.
+    async fn open_path(&self, descriptor: &WrapChannelDescriptor, edges: &[String], cas: &[Vec<u8>]) -> Result<Carrier, String> {
+        let has = |relay: bool| edges.iter().any(|e| matches!(EdgeEntry::parse(e), EdgeEntry::Relay(_)) == relay && !matches!(EdgeEntry::parse(e), EdgeEntry::Unknown(_)));
+        let direct = async {
+            let (conn, _) = self.dial(edges, cas).await?;
+            let (send, recv) = conn.open_bi().await.map_err(|e| format!("transport: {e}"))?;
+            Ok::<_, String>(Carrier::direct(conn, send, recv))
+        };
+        if !has(true) {
+            return direct.await;
+        }
+        if !has(false) {
+            return self.dial_via_relay(descriptor, edges, cas).await;
+        }
+        let relay = async {
+            tokio::time::sleep(DIRECT_HEAD_START).await;
+            self.dial_via_relay(descriptor, edges, cas).await
+        };
+        tokio::pin!(direct, relay);
+        let (mut direct_err, mut relay_err) = (None, None);
+        loop {
+            tokio::select! {
+                d = &mut direct, if direct_err.is_none() => match d {
+                    Ok(carrier) => return Ok(carrier),
+                    Err(e) => direct_err = Some(e),
+                },
+                r = &mut relay, if relay_err.is_none() => match r {
+                    Ok(carrier) => return Ok(carrier),
+                    Err(e) => relay_err = Some(e),
+                },
+            }
+            if let (Some(d), Some(r)) = (&direct_err, &relay_err) {
+                return Err(format!("direct: {d}; {r}"));
+            }
+        }
     }
 
     fn for_sessions(&self) -> Shared2 {
@@ -767,15 +1045,16 @@ impl Client {
         if list.contains(&own_digest) {
             return Err(End::Fatal(EXIT_REFUSED, "this member's grant was revoked".to_string()));
         }
-        let (conn, addr) = match self.dial(&manifest.body.edges, &manifest.body.edge_cas).await {
+        let mut carrier = match self.open_path(&descriptor, &manifest.body.edges, &manifest.body.edge_cas).await {
             Ok(c) => c,
             Err(e) => return Err(End::Retry(format!("cannot reach the provider: {e}"))),
         };
+        let addr = carrier.remote;
+        let conn = carrier.conn.clone();
         let handshake = async {
-            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| format!("transport: {e}"))?;
             let established = e2e_initiate(
-                &mut send,
-                &mut recv,
+                &mut carrier.send,
+                &mut carrier.recv,
                 &self.join.channel,
                 &self.join.noise_private,
                 &self.join.mlkem,
@@ -786,9 +1065,9 @@ impl Client {
             )
             .await
             .map_err(|e| e.to_string())?;
-            Ok::<_, String>((send, recv, established))
+            Ok::<_, String>(established)
         };
-        let (send, recv, established) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+        let established = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
             Ok(Ok(parts)) => parts,
             Ok(Err(reason)) => {
                 self.counters.refused.fetch_add(1, Ordering::Relaxed);
@@ -826,7 +1105,6 @@ impl Client {
                 return Err(End::Retry(reason));
             }
         };
-        let carrier = Carrier::direct(conn, send, recv);
         self.counters.established.fetch_add(1, Ordering::Relaxed);
         self.counters.sessions.fetch_add(1, Ordering::Relaxed);
         events::emit(

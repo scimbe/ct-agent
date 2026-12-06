@@ -35,9 +35,11 @@ ct-agent expose -- offer local TCP/UDP services over an end-to-end encrypted cha
                    (suite ct-e2e/1: X25519 and ML-KEM-768; grants signed with Ed25519 and ML-DSA-65)
 
 USAGE:
+    ct-agent expose <HOST:PORT | PORT> [--name NAME] [the options of init] [--label TEXT] [--observe]
     ct-agent expose init <name> --config wrap.toml
     ct-agent expose init <name> --listen IP:PORT --advertise HOST:PORT --service NAME=[udp:]HOST:PORT[@PORT]...
                                 [--plane-listen IP:PORT] [--plane-url URL] [--confirm]
+                                [--control-plane URL] [--edge HOST:PORT]... [--edge-ca FILE]...
                                 [--allow-remote] [--accept-loopback-trust]
     ct-agent expose reconfigure <name> (--config wrap.toml | the options of init)
     ct-agent expose run <name> [--observe]
@@ -49,11 +51,30 @@ USAGE:
     ct-agent expose rotate <name> --yes
     ct-agent expose remove <name> --yes
 
+    <HOST:PORT>  One command for the provider: create the channel for this one service if it
+                 does not exist yet (name: --name, else s<port>), serve it, and print the
+                 first invite code on standard output. The other side runs
+                 `ct-agent wrap <code>`. Later starts with the same name serve the same
+                 channel. Where members find the channel comes from the options of init or,
+                 if none is given, from CT_WRAP_CONTROL_PLANE, CT_WRAP_EDGE and
+                 CT_WRAP_EDGE_CA (comma separated).
     init         Create the keys of a channel and sign its manifest. The channel id commits
-                 to every key and to --confirm; it never changes until `rotate`.
+                 to every key, to --confirm and to the edge CAs; it never changes until `rotate`.
     run          Serve: the session listener (UDP) and the byte store (TCP) members fetch
                  the manifest, redeem invitations and read the revocation list from.
                  --observe records which services members ask for and opens none.
+
+    --control-plane URL   A control plane stores and serves the channel's public bytes; this
+                 expose runs no byte store of its own, publishes there with the provider's
+                 login (`ct-agent login`, or CT_OIDC_TOKEN_FILE) and signs every grant
+                 itself when a member's request arrives there. The operator key and the
+                 journal stay on this host.
+    --edge HOST:PORT      An edge relay (the channel relay listener of an edge of that control
+                 plane). Members that cannot dial --advertise meet this expose there; the
+                 session stays end-to-end, the edge forwards ciphertext. With --edge,
+                 --listen and --advertise are optional: a provider behind NAT has neither.
+    --edge-ca FILE        The CA certificate (PEM or DER) the relay's certificate is issued
+                 under. Pinned, and part of the channel id.
     invite       Print a one-time invite code. Hand it over out of band together with the
                  fingerprint `show` prints. The grant is signed here, when the code is redeemed.
     confirm      With --confirm at init: issue the grant of a redemption that is waiting.
@@ -77,6 +98,7 @@ pub const WRAP_USAGE: &str = "\
 ct-agent wrap -- reach the services of a channel on local ports
 
 USAGE:
+    ct-agent wrap <invite-code> [--name NAME] [--fingerprint XXXXX-XXXXX-XXXXX-XXXXX] [the options of run]
     ct-agent wrap join <invite-code> [--name NAME] [--fingerprint XXXXX-XXXXX-XXXXX-XXXXX]
     ct-agent wrap run <name> [--map SERVICE=PORT]... [--socks PORT] [--hostname [--alias HOST=SERVICE]...]
     ct-agent wrap install <name> [the options of run] [--no-start]
@@ -85,6 +107,8 @@ USAGE:
     ct-agent wrap doctor <name>
     ct-agent wrap remove <name> --yes
 
+    <code>       One command for the member: `join` with the code, then `run`. Started again
+                 with the same code it runs the channel it joined before.
     join         Redeem an invite code: fetch and pin the channel's manifest, create this
                  member's keys, and get the grant. --fingerprint is compared with the
                  channel id in the code before anything is fetched.
@@ -198,7 +222,32 @@ fn parse_service(text: &str) -> Result<ServiceConfig, String> {
 }
 
 const CONFIG_FLAGS: [&str; 3] = ["confirm", "allow-remote", "accept-loopback-trust"];
-const CONFIG_VALUES: [&str; 6] = ["config", "listen", "advertise", "service", "plane-listen", "plane-url"];
+const CONFIG_VALUES: [&str; 9] =
+    ["config", "listen", "advertise", "service", "plane-listen", "plane-url", "control-plane", "edge", "edge-ca"];
+
+/// A CA certificate file, PEM (the first certificate in it) or DER, as lowercase hex DER.
+fn read_ca(path: &str) -> Result<String, (i32, String)> {
+    let bytes = std::fs::read(path).map_err(|e| usage(format!("--edge-ca {path}: {e}")))?;
+    let der = match std::str::from_utf8(&bytes).ok().and_then(|t| t.split_once("-----BEGIN CERTIFICATE-----")) {
+        Some((_, rest)) => {
+            use base64::Engine;
+            let body: String = rest.split("-----END CERTIFICATE-----").next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .map_err(|_| usage(format!("--edge-ca {path}: the certificate in this PEM file is not base64")))?
+        }
+        None => bytes,
+    };
+    // A DER certificate is a SEQUENCE; anything else here is not one.
+    if der.first() != Some(&0x30) || der.len() < 64 {
+        return Err(usage(format!("--edge-ca {path}: neither a PEM nor a DER certificate")));
+    }
+    Ok(hex_encode(&der))
+}
+
+fn env_list(key: &str) -> Vec<String> {
+    std::env::var(key).ok().map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+}
 
 fn config_from(args: &Args) -> Result<ExposeConfig, (i32, String)> {
     let mut config = match args.one("config")? {
@@ -207,10 +256,19 @@ fn config_from(args: &Args) -> Result<ExposeConfig, (i32, String)> {
             ExposeConfig::from_toml(&text).map_err(usage)?
         }
         None => ExposeConfig {
-            listen: args.one("listen")?.ok_or_else(|| usage("--listen IP:PORT (or --config wrap.toml) is required"))?.to_string(),
+            // A channel that is reached through an edge relay only needs no reachable
+            // listener: it gets one on loopback, on a port nobody is told.
+            listen: match args.one("listen")? {
+                Some(l) => l.to_string(),
+                None if !args.all("edge").is_empty() => "127.0.0.1:0".to_string(),
+                None => return Err(usage("--listen IP:PORT (or --edge HOST:PORT, or --config wrap.toml) is required")),
+            },
             advertise: Vec::new(),
             plane_listen: None,
             plane_url: None,
+            control_plane: None,
+            edges: Vec::new(),
+            edge_cas: Vec::new(),
             confirm: false,
             allow_remote: false,
             accept_loopback_trust: false,
@@ -232,6 +290,16 @@ fn config_from(args: &Args) -> Result<ExposeConfig, (i32, String)> {
     }
     if let Some(u) = args.one("plane-url")? {
         config.plane_url = Some(u.to_string());
+    }
+    if let Some(u) = args.one("control-plane")? {
+        config.control_plane = Some(u.trim_end_matches('/').to_string());
+    }
+    config.edges.extend(args.all("edge").iter().cloned());
+    for path in args.all("edge-ca") {
+        let ca = read_ca(path)?;
+        if !config.edge_cas.contains(&ca) {
+            config.edge_cas.push(ca);
+        }
     }
     config.confirm |= args.flag("confirm");
     config.allow_remote |= args.flag("allow-remote");
@@ -341,8 +409,14 @@ pub async fn expose_command(args: &[String]) -> i32 {
         eprint!("{EXPOSE_USAGE}\n{LICENCE_NOTICE}\n");
         return EXIT_USAGE;
     };
+    // `--help` anywhere is a request for the help text, never an unknown option of a subcommand.
+    let help = args.iter().any(|a| a == "--help" || a == "-h");
     let result = match sub.as_str() {
-        "-h" | "--help" | "help" => {
+        _ if help => {
+            print!("{EXPOSE_USAGE}\n{LICENCE_NOTICE}\n");
+            Ok(())
+        }
+        "help" => {
             print!("{EXPOSE_USAGE}\n{LICENCE_NOTICE}\n");
             Ok(())
         }
@@ -350,7 +424,8 @@ pub async fn expose_command(args: &[String]) -> i32 {
         "reconfigure" => expose_init(rest, true),
         "run" => expose_run(rest).await,
         "show" => expose_show(rest),
-        "invite" => expose_invite(rest),
+        "invite" => expose_invite(rest).await,
+        target if quick_target(target).is_some() => expose_quick(args).await,
         "members" => expose_members(rest),
         "confirm" => expose_confirm(rest),
         "revoke" => expose_revoke(rest),
@@ -375,35 +450,51 @@ fn finish(command: &str, result: Outcome) -> i32 {
 
 fn describe(state: &ExposeState) -> String {
     let channel = state.channel();
-    format!(
-        "channel      {}\nfingerprint  {}\nsuite        ct-e2e/1 (X25519 + ML-KEM-768), grants Ed25519 + ML-DSA-65\nconfirm      {}\nlisten       {} (UDP), members reach it at {}\nbyte store   {}",
+    let reach = if state.config.advertise.is_empty() {
+        "no address is advertised (members come through the relay)".to_string()
+    } else {
+        format!("members reach it at {}", state.config.advertise.join(", "))
+    };
+    let mut text = format!(
+        "channel      {}\nfingerprint  {}\nsuite        ct-e2e/1 (X25519 + ML-KEM-768), grants Ed25519 + ML-DSA-65\nconfirm      {}\nlisten       {} (UDP), {reach}\n{}   {}",
         hex_encode(&channel.0),
         short_fingerprint(&channel),
         if state.confirm { "members wait for `expose confirm`" } else { "off" },
         state.config.listen,
-        state.config.advertise.join(", "),
+        if state.config.control_plane.is_some() { "ctl plane " } else { "byte store" },
         state.config.plane_url(),
-    )
+    );
+    if !state.config.edges.is_empty() {
+        text.push_str(&format!("\nrelay        {} ({} pinned CA)", state.config.edges.join(", "), state.edge_cas.len()));
+    }
+    text
 }
 
 fn expose_init(args: &[String], reconfigure: bool) -> Outcome {
+    println!("{}", init_channel(args, reconfigure)?);
+    Ok(())
+}
+
+/// Create or reconfigure a channel; what there is to say about it afterwards.
+fn init_channel(args: &[String], reconfigure: bool) -> Result<String, (i32, String)> {
     let args = Args::parse(args, &CONFIG_FLAGS, &CONFIG_VALUES)?;
     let name = args.name("expose init")?;
     let dir = state::expose_dir(name).map_err(state_err)?;
     let config = config_from(&args)?;
+    let mut text = String::new();
     let state = if reconfigure {
         let mut state = ExposeState::load(&dir).map_err(state_err)?;
         let serial = state.reconfigure(config).map_err(state_err)?;
-        println!("manifest serial {serial} signed; restart `ct-agent expose run {name}` to serve it");
+        text.push_str(&format!("manifest serial {serial} signed; restart `ct-agent expose run {name}` to serve it\n"));
         state
     } else {
         ExposeState::create(&dir, config).map_err(state_err)?
     };
-    println!("{}", describe(&state));
+    text.push_str(&describe(&state));
     for s in &state.config.services {
-        println!("service      {} ({}) -> {}", s.name, s.proto, s.target);
+        text.push_str(&format!("\nservice      {} ({}) -> {}", s.name, s.proto, s.target));
     }
-    Ok(())
+    Ok(text)
 }
 
 fn expose_show(args: &[String]) -> Outcome {
@@ -420,7 +511,13 @@ fn expose_show(args: &[String]) -> Outcome {
 async fn expose_run(args: &[String]) -> Outcome {
     let args = Args::parse(args, &["observe"], &[])?;
     let name = args.name("expose run")?.to_string();
-    let dir = state::expose_dir(&name).map_err(state_err)?;
+    serve_expose(&name, args.flag("observe"), None).await
+}
+
+/// What `expose run` does. `first_invite`: once the channel is being served, make sure a
+/// first invitation exists and print its code (the one-command form); the label is its label.
+async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>) -> Outcome {
+    let dir = state::expose_dir(name).map_err(state_err)?;
     let state = ExposeState::load(&dir).map_err(state_err)?;
     if let Some(pid) = running_pid(&dir) {
         return Err(usage(format!("{name} is already running (pid {pid})")));
@@ -437,7 +534,6 @@ async fn expose_run(args: &[String]) -> Outcome {
             }
         }
     }
-    let observe = args.flag("observe");
     let shared = Shared::new(state, observe).map_err(state_err)?;
     let (stop, stop_rx) = watch::channel(false);
     let running = session::start_expose(shared.clone(), Tuning::default(), stop_rx)
@@ -445,7 +541,11 @@ async fn expose_run(args: &[String]) -> Outcome {
         .map_err(|e| (EXIT_UNAVAILABLE, e.to_string()))?;
     eprintln!("{LICENCE_NOTICE}");
     eprintln!("ct-agent expose: serving {name}\n{}", describe(&shared.state));
-    eprintln!("ct-agent expose: session listener {} (UDP), byte store {} (TCP){}", running.quic, running.plane, if observe { ", OBSERVE MODE: no service is opened" } else { "" });
+    let store = match running.plane {
+        Some(addr) => format!("byte store {addr} (TCP)"),
+        None => format!("published at {}", shared.state.config.plane_url()),
+    };
+    eprintln!("ct-agent expose: session listener {} (UDP), {store}{}", running.quic, if observe { ", OBSERVE MODE: no service is opened" } else { "" });
     let status_dir = dir.clone();
     let status_shared = shared.clone();
     let (quic, plane_addr) = (running.quic, running.plane);
@@ -458,32 +558,124 @@ async fn expose_run(args: &[String]) -> Outcome {
                 map.insert("pid".into(), std::process::id().into());
                 map.insert("channel".into(), hex_encode(&status_shared.channel.0).into());
                 map.insert("listen".into(), quic.to_string().into());
-                map.insert("byte_store".into(), plane_addr.to_string().into());
+                match plane_addr {
+                    Some(addr) => {
+                        map.insert("byte_store".into(), addr.to_string().into());
+                    }
+                    None => {
+                        map.insert("control_plane".into(), status_shared.state.config.plane_url().into());
+                        map.insert("published_at".into(), status_shared.published_at.load(Ordering::Relaxed).into());
+                    }
+                }
+                if !status_shared.state.config.edges.is_empty() {
+                    map.insert("relays".into(), status_shared.state.config.edges.clone().into());
+                    map.insert("relay_parked_at".into(), status_shared.relay_parked_at.load(Ordering::Relaxed).into());
+                }
                 map.insert("observe".into(), status_shared.observe.into());
                 map.insert("updated".into(), now_unix().into());
             }
             write_status(&status_dir, &value);
         }
     });
-    until_signal().await;
+    let first = async {
+        let Some(label) = first_invite else { return Ok(()) };
+        if Journal::open(&dir).map_err(state_err)?.members().is_empty() {
+            let code = new_invitation(&shared.state, label, 24 * 3600, 90 * 86_400).await?;
+            eprintln!("ct-agent expose: on the other side run:  ct-agent wrap <code>   (fingerprint {})", short_fingerprint(&shared.channel));
+            println!("{code}");
+        } else {
+            eprintln!("ct-agent expose: this channel has members or open invitations already; `ct-agent expose invite {name}` prints a new code");
+        }
+        Ok::<(), (i32, String)>(())
+    };
+    let outcome = tokio::select! {
+        r = first => match r {
+            Ok(()) => {
+                until_signal().await;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        _ = until_signal() => Ok(()),
+    };
     eprintln!("ct-agent expose: stopping");
     let _ = stop.send(true);
     drop(status);
     let _ = tokio::time::timeout(Duration::from_secs(5), running.stop()).await;
     let _ = std::fs::remove_file(dir.join("status.json"));
-    Ok(())
+    outcome
 }
 
-fn expose_invite(args: &[String]) -> Outcome {
-    let args = Args::parse(args, &[], &["label", "valid", "grant-valid"])?;
-    let dir = state::expose_dir(args.name("expose invite")?).map_err(state_err)?;
-    let state = ExposeState::load(&dir).map_err(state_err)?;
-    let valid = parse_span(args.one("valid")?.unwrap_or("24h")).map_err(usage)?;
-    let grant_valid = parse_span(args.one("grant-valid")?.unwrap_or("90d")).map_err(usage)?;
-    let label = args.one("label")?.unwrap_or("");
+/// The service a one-command `expose` names: `PORT` (on this host) or `HOST:PORT`.
+fn quick_target(arg: &str) -> Option<(String, u16)> {
+    if let Ok(port) = arg.parse::<u16>() {
+        return (port != 0).then(|| (format!("127.0.0.1:{port}"), port));
+    }
+    let (_, port) = super::policy::parse_host_port(arg).ok()?;
+    Some((arg.to_string(), port))
+}
+
+/// `ct-agent expose <HOST:PORT>`: create the channel if need be, serve it, print the first
+/// invite code.
+async fn expose_quick(args: &[String]) -> Outcome {
+    let mut values: Vec<&str> = CONFIG_VALUES.to_vec();
+    values.extend(["name", "label"]);
+    let mut flags: Vec<&str> = CONFIG_FLAGS.to_vec();
+    flags.push("observe");
+    let parsed = Args::parse(args, &flags, &values)?;
+    let (target, port) = parsed.positional.first().and_then(|t| quick_target(t)).ok_or_else(|| usage("expose <HOST:PORT>"))?;
+    if parsed.positional.len() > 1 {
+        return Err(usage(format!("expose {target}: one service per command; unexpected {:?}", parsed.positional[1])));
+    }
+    let default_name = format!("s{port}");
+    let name = parsed.one("name")?.unwrap_or(&default_name).to_string();
+    let dir = state::expose_dir(&name).map_err(state_err)?;
+    if dir.join("operator.key").exists() {
+        let state = ExposeState::load(&dir).map_err(state_err)?;
+        if !state.config.services.iter().any(|s| s.target == target) {
+            return Err(usage(format!(
+                "a channel named {name} exists and does not offer {target}; choose another --name, or `ct-agent expose reconfigure {name}`"
+            )));
+        }
+    } else {
+        // The options of init, with the environment standing in for the three that say
+        // where members find the channel.
+        let mut init: Vec<String> = vec![name.clone(), "--service".into(), format!("{name}={target}")];
+        let given = |key: &str| !parsed.all(key).is_empty();
+        for (key, env) in [("control-plane", "CT_WRAP_CONTROL_PLANE"), ("edge", "CT_WRAP_EDGE"), ("edge-ca", "CT_WRAP_EDGE_CA")] {
+            let from: Vec<String> = if given(key) { parsed.all(key).to_vec() } else { env_list(env) };
+            for v in from {
+                init.extend([format!("--{key}"), v]);
+            }
+        }
+        for key in ["config", "listen", "advertise", "plane-listen", "plane-url"] {
+            for v in parsed.all(key) {
+                init.extend([format!("--{key}"), v.clone()]);
+            }
+        }
+        for flag in CONFIG_FLAGS {
+            if parsed.flag(flag) {
+                init.push(format!("--{flag}"));
+            }
+        }
+        if !init.iter().any(|a| a == "--listen" || a == "--edge" || a == "--config") {
+            return Err(usage(format!(
+                "expose {target}: say where members find this channel:\n  --control-plane URL --edge HOST:PORT --edge-ca FILE   through a control plane and its edge relay (works behind NAT)\n  --listen IP:PORT --advertise HOST:PORT                 directly, at an address members can dial\n(or set CT_WRAP_CONTROL_PLANE, CT_WRAP_EDGE and CT_WRAP_EDGE_CA once)"
+            )));
+        }
+        // Standard output of this command carries one thing, the invite code.
+        eprintln!("{}", init_channel(&init, false)?);
+    }
+    serve_expose(&name, parsed.flag("observe"), Some(parsed.one("label")?.unwrap_or(""))).await
+}
+
+/// Create an invitation, record it in the journal, store it for the byte store, and (when a
+/// control plane serves the channel) upload it there before the code is handed to anyone.
+async fn new_invitation(state: &ExposeState, label: &str, valid: u64, grant_valid: u64) -> Result<String, (i32, String)> {
     if label.len() > 64 || label.chars().any(char::is_control) {
         return Err(usage("--label: at most 64 printable characters"));
     }
+    let dir = &state.dir;
     let now = now_unix();
     let invitation = create_invitation(
         &state.operator,
@@ -499,8 +691,8 @@ fn expose_invite(args: &[String]) -> Outcome {
     let commit = invitation.signed.invitation.seed_commit;
     {
         // The journal first: a code that was handed out is one the journal knows.
-        let _lock = state::lock(&dir).map_err(state_err)?;
-        let mut journal = Journal::open(&dir).map_err(state_err)?;
+        let _lock = state::lock(dir).map_err(state_err)?;
+        let mut journal = Journal::open(dir).map_err(state_err)?;
         journal.record_issued(&commit, &invitation.redeem_key).map_err(|_| (EXIT_STATE, "cannot write the journal".to_string()))?;
         if !label.is_empty() {
             journal.set_label(&commit, label).map_err(state_err)?;
@@ -509,10 +701,34 @@ fn expose_invite(args: &[String]) -> Outcome {
         crate::secret_file::create_private_dir_all(&invitations).map_err(state_err)?;
         write_durable(&invitations.join(hex_encode(&commit)), &invitation.signed.encode()).map_err(state_err)?;
     }
+    if let Some(cp) = &state.config.control_plane {
+        // The control plane must have the channel and the invitation before the code is of
+        // any use. Both requests are idempotent; a running `expose` sends the same ones.
+        let owner = plane::OwnerClient::new(cp, &state.channel()).map_err(usage)?;
+        let upload = async {
+            owner.register(&state.manifest_bytes().map_err(|e| PlaneError::Unreachable(e.to_string()))?).await?;
+            owner.put_invitation(&invitation.signed.encode(), Some(label)).await
+        };
+        if let Err(e) = upload.await {
+            eprintln!(
+                "ct-agent expose: the invitation is not at {cp} yet ({e}); a running `expose` uploads it, the code works from then on"
+            );
+        }
+    }
     eprintln!("invitation {} for channel {}", &hex_encode(&commit)[..12], short_fingerprint(&state.channel()));
     eprintln!("redeem within {} s; the grant is then valid for {} days", valid, grant_valid / 86_400);
     eprintln!("hand this code over out of band; it works once:");
-    println!("{}", invitation.code.to_code_string().as_str());
+    Ok(invitation.code.to_code_string().as_str().to_string())
+}
+
+async fn expose_invite(args: &[String]) -> Outcome {
+    let args = Args::parse(args, &[], &["label", "valid", "grant-valid"])?;
+    let dir = state::expose_dir(args.name("expose invite")?).map_err(state_err)?;
+    let state = ExposeState::load(&dir).map_err(state_err)?;
+    let valid = parse_span(args.one("valid")?.unwrap_or("24h")).map_err(usage)?;
+    let grant_valid = parse_span(args.one("grant-valid")?.unwrap_or("90d")).map_err(usage)?;
+    let code = new_invitation(&state, args.one("label")?.unwrap_or(""), valid, grant_valid).await?;
+    println!("{code}");
     Ok(())
 }
 
@@ -660,11 +876,17 @@ pub async fn wrap_command(args: &[String]) -> i32 {
         eprint!("{WRAP_USAGE}\n{LICENCE_NOTICE}\n");
         return EXIT_USAGE;
     };
+    let help = args.iter().any(|a| a == "--help" || a == "-h");
     let result = match sub.as_str() {
-        "-h" | "--help" | "help" => {
+        _ if help => {
             print!("{WRAP_USAGE}\n{LICENCE_NOTICE}\n");
             Ok(())
         }
+        "help" => {
+            print!("{WRAP_USAGE}\n{LICENCE_NOTICE}\n");
+            Ok(())
+        }
+        code if InviteCode::parse(code.trim()).is_ok() => wrap_quick(args).await,
         "join" => wrap_join(rest).await,
         "run" => wrap_run(rest).await,
         "install" | "--install" => wrap_install(rest),
@@ -686,8 +908,13 @@ fn plane_err(e: PlaneError) -> (i32, String) {
     }
 }
 
+/// How long `redeem` waits for the provider's `expose` to answer a request left at a control
+/// plane before it reports that the answer is still open.
+const ANSWER_WAIT: Duration = Duration::from_secs(12);
+
 /// Fetch and pin the manifest, redeem the stored invite code, verify and store the grant.
-/// `Ok(false)` means the provider has to confirm first.
+/// `Ok(false)` means the answer is still open: the provider has to confirm first, or its
+/// `expose` is not running.
 pub(crate) async fn redeem(join: &mut JoinState, plane: &PlaneClient) -> Result<bool, (i32, String)> {
     let manifest = join.accept_manifest(&plane.manifest().await.map_err(plane_err)?).map_err(|e| (EXIT_VERIFY, e))?;
     let descriptor = manifest.descriptor;
@@ -703,7 +930,7 @@ pub(crate) async fn redeem(join: &mut JoinState, plane: &PlaneClient) -> Result<
     // A grant already issued to this member (an answer that got lost): take it. The store
     // hands a grant to whoever asks by commitment, so one issued to another member's keys can
     // come back here; it is of no use to this member and is not this member's answer.
-    let answer = match plane.grant(&commit).await {
+    let answer = match plane.grant(&commit, &holder).await {
         Ok(Redeemed::Grant(g)) if valid(&g).is_ok() => Redeemed::Grant(g),
         _ => {
             let invitation = SignedWrapInvitation::decode(&plane.invitation(&commit).await.map_err(plane_err)?)
@@ -721,6 +948,20 @@ pub(crate) async fn redeem(join: &mut JoinState, plane: &PlaneClient) -> Result<
             plane.redeem(request.encode()).await.map_err(plane_err)?
         }
     };
+    // At a control plane a request waits until the provider's `expose` has collected and
+    // answered it: about a second when it is running. Only a channel whose provider confirms
+    // every member by hand is expected to stay pending.
+    let confirm = descriptor.policy.bits() & ct_common::ctwrap::channel_id::PolicyFlags::CONFIRM_MEMBERS != 0;
+    let mut answer = answer;
+    let deadline = tokio::time::Instant::now() + if confirm { Duration::ZERO } else { ANSWER_WAIT };
+    while answer == Redeemed::Pending && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        answer = match plane.grant(&commit, &holder).await {
+            Ok(a) => a,
+            Err(PlaneError::Unreachable(_)) => Redeemed::Pending,
+            Err(e) => return Err(plane_err(e)),
+        };
+    }
     let Redeemed::Grant(grant) = answer else { return Ok(false) };
     valid(&grant).map_err(|e| (EXIT_VERIFY, format!("the grant that came back is not valid for this member: {e}")))?;
     join.store_grant(&grant).map_err(state_err)?;
@@ -754,7 +995,7 @@ async fn wrap_join(args: &[String]) -> Outcome {
             Ok(())
         }
         Ok(false) => {
-            println!("the provider has to confirm this member (fingerprint {fingerprint}); `ct-agent wrap run {name}` waits for it");
+            println!("the request is with the provider (fingerprint {fingerprint}): it confirms members by hand, or its `expose` is not running right now; `ct-agent wrap run {name}` waits for the answer");
             Ok(())
         }
         Err((code, message)) => {
@@ -768,6 +1009,43 @@ async fn wrap_join(args: &[String]) -> Outcome {
             }
         }
     }
+}
+
+/// `ct-agent wrap <code>`: join with the code unless this code was joined before, then run.
+async fn wrap_quick(args: &[String]) -> Outcome {
+    let mut values: Vec<&str> = RUN_VALUES.to_vec();
+    values.extend(["name", "fingerprint"]);
+    let parsed = Args::parse(args, &RUN_FLAGS, &values)?;
+    let code_text = parsed.positional.first().map(|c| c.trim().to_string()).ok_or_else(|| usage("wrap <invite-code>"))?;
+    let code = InviteCode::parse(&code_text).map_err(|e| usage(format!("invite code: {e}")))?;
+    let default_name = format!("c{}", &hex_encode(&code.channel.0)[..8]);
+    let name = parsed.one("name")?.unwrap_or(&default_name).to_string();
+    let dir = state::join_dir(&name).map_err(state_err)?;
+    match JoinState::load(&dir) {
+        // Joined before: the same channel under this name runs again; another channel under
+        // this name is a mistake the user has to resolve.
+        Ok(existing) if existing.channel == code.channel => {}
+        Ok(_) => return Err(usage(format!("{name} is joined to another channel; choose another --name"))),
+        Err(_) => {
+            let mut join: Vec<String> = vec![code_text.clone(), "--name".into(), name.clone()];
+            if let Some(f) = parsed.one("fingerprint")? {
+                join.extend(["--fingerprint".to_string(), f.to_string()]);
+            }
+            wrap_join(&join).await?;
+        }
+    }
+    let mut run: Vec<String> = vec![name];
+    for key in RUN_VALUES {
+        for v in parsed.all(key) {
+            run.extend([format!("--{key}"), v.clone()]);
+        }
+    }
+    for flag in RUN_FLAGS {
+        if parsed.flag(flag) {
+            run.push(format!("--{flag}"));
+        }
+    }
+    wrap_run(&run).await
 }
 
 fn list_services(join: &JoinState) {
@@ -1117,7 +1395,7 @@ async fn wrap_doctor(args: &[String]) -> Outcome {
         Ok(g) => line(true, "grant valid", format!("{} days left", g.grant.base.expires_at.saturating_sub(now_unix()) / 86_400)),
         Err(e) => line(false, "grant valid", e.to_string()),
     }
-    match plane.revocations().await.map_err(|e| e.to_string()).and_then(|b| RevocationList::verify(&descriptor, &b, now_unix(), plane::REVOCATION_MAX_AGE)) {
+    match plane.revocations().await.map_err(|e| e.to_string()).and_then(|b| RevocationList::verify(&descriptor, &b, now_unix(), plane::REVOCATION_MAX_AGE.as_secs()).map_err(|e| e.to_string())) {
         Ok(list) => {
             let revoked = own.as_ref().is_ok_and(|g| list.contains(&g.digest()));
             line(!revoked, "grant not revoked", format!("list signed {} s ago, {} entries", now_unix().saturating_sub(list.issued_at), list.digests.len()));

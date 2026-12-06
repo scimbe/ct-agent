@@ -51,6 +51,24 @@ jobs:
       - name: Test (-D warnings)
         run: cargo test --locked
 
+      - name: ct-wrap provider lock (gate G10, static part)
+        # One TLS provider (aws-lc-rs with X25519MLKEM768) and nothing built past it: fails
+        # when production sources gain a `with_single_cert`, a ring provider or a provider
+        # installation whose result is dropped (counted against the merge base with main),
+        # when the ct-wrap sources have any of them at all, and when a QUIC endpoint of the
+        # profile is built by anything but ct-common's hybrid-only constructors. The script
+        # is the one in the CADS-Tunnel revision Cargo.lock pins (it moves with ct-common,
+        # there is no second copy here); cargo has that checkout from the build above.
+        run: |
+          root="$(cargo metadata --locked --format-version 1 | python3 -c '
+          import json, os, sys
+          pkgs = [p for p in json.load(sys.stdin)["packages"] if p["name"] == "ct-common"]
+          assert len(pkgs) == 1, f"expected one ct-common, found {len(pkgs)}"
+          print(os.path.dirname(os.path.dirname(os.path.dirname(pkgs[0]["manifest_path"]))))
+          ')"
+          test -f "$root/scripts/ct-wrap-e2e/gates/g10-static.sh"
+          bash "$root/scripts/ct-wrap-e2e/gates/g10-static.sh" "$PWD"
+
       - name: Dependency audit
         run: |
           cargo install cargo-audit --locked || true

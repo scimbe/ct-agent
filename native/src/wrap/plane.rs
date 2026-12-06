@@ -7,143 +7,71 @@
 //! request by a MAC only the provider can check), so the store that passes them along needs
 //! no trust and holds no key.
 //!
-//! This module has both ends of that store's HTTP interface:
+//! There is **one** HTTP contract for that store, the control plane's
+//! (`ct_control_plane::wrap`), and this module has every end of it:
 //!
 //! ```text
-//! GET  /ct-wrap/v1/channels/{channel}/manifest              signed manifest
-//! GET  /ct-wrap/v1/channels/{channel}/invitations/{commit}  signed invitation
-//! POST /ct-wrap/v1/channels/{channel}/redemptions           redeem request -> 200 grant | 202 pending
-//! GET  /ct-wrap/v1/channels/{channel}/grants/{commit}       grant | 202 pending | 404
-//! GET  /ct-wrap/v1/channels/{channel}/revocations           signed revocation list
+//! GET  /wrap/v1/channels/{channel}/manifest                     {manifest, serial}
+//! GET  /wrap/v1/channels/{channel}/invitations/{commit}         {invitation}
+//! POST /wrap/v1/redemptions  {request}                          {status: pending|issued|rejected}
+//! GET  /wrap/v1/channels/{channel}/redemptions/{commit}/{holder} {status, grant?}
+//! GET  /wrap/v1/channels/{channel}/revocations                  {revocations, issued_at}
 //! ```
 //!
-//! `{channel}` and `{commit}` are 64 hex digits, bodies are the binary encodings of
-//! `ct_common::ctwrap`. The serving end here is the one inside a running `expose`
-//! ([`router`]): requests are answered by the process that holds the operator key and the
-//! journal, so a grant is signed at the moment its request arrives and nowhere else.
+//! `{channel}`, `{commit}` and `{holder}` are 64 hex digits; every byte field is the binary
+//! encoding of `ct_common::ctwrap` in lowercase hex inside JSON; a refusal is an HTTP status
+//! with a line of text. Three ends:
 //!
-//! The revocation list is the one object defined here and not in `ct_common`: the digests of
-//! the revoked grants of a channel with the time it was signed, under the operator's hybrid
-//! signature. A member refuses a list older than [`REVOCATION_MAX_AGE`], so withholding the
+//! - [`router`]: the store inside a running `expose` that serves its channel itself. Requests
+//!   are answered by the process that holds the operator key and the journal.
+//! - [`PlaneClient`]: the asking end in `wrap`. It does not know, and does not need to know,
+//!   whether the URL in the invite code is an `expose` or a control plane.
+//! - [`OwnerClient`] and [`publish`]: an `expose` configured with `control_plane` runs no
+//!   store of its own. It registers the manifest there, uploads invitations, collects the
+//!   deposited redemption requests, answers each with a grant it signs at that moment (or a
+//!   rejection), and uploads the signed revocation list. The control plane stores bytes; the
+//!   operator key and the journal never leave the provider's host.
+//!
+//! A member refuses a revocation list older than [`REVOCATION_MAX_AGE`], so withholding the
 //! current list ends its sessions instead of extending them.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Json, Router};
 use ct_common::channel::ChannelId;
-use ct_common::ctwrap::channel_id::WrapChannelDescriptor;
+use ct_common::ctwrap::channel_id::{WrapChannelDescriptor, WrapManifest};
 use ct_common::ctwrap::e2e::WindowKemGate;
-use ct_common::ctwrap::hybrid_sig::{HybridSignature, HybridSigningKey};
+use ct_common::ctwrap::grant::SignedChannelGrantV2;
 use ct_common::ctwrap::invite::{issue_grant, InviteError, JournalEntry, MemoryJournal, RedeemRequest, RedemptionJournal};
+pub use ct_common::ctwrap::revocation::RevocationList;
+use ed25519_dalek::Signer;
 use rand::rngs::OsRng;
+use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use super::fwd::FwdStats;
 use super::state::{lock, unhex, ExposeState, Journal};
 use crate::codec::{hex_decode, hex_encode, now_unix};
 
-/// Path prefix of the interface.
-pub const BASE: &str = "/ct-wrap/v1/channels";
+/// Path prefix of the public routes.
+pub const PUBLIC_BASE: &str = "/wrap/v1";
+/// Path prefix of the owner routes of a control plane.
+pub const OWNER_BASE: &str = "/me/wrap/channels";
 /// Largest body either end accepts.
 pub const MAX_BODY: usize = 256 * 1024;
 /// A member refuses a revocation list signed longer ago than this.
 pub const REVOCATION_MAX_AGE: Duration = Duration::from_secs(30);
 /// How often both sides look at the revocation state again while a session is up.
 pub const REVOCATION_RECHECK: Duration = Duration::from_secs(5);
-
-const REVOCATION_MAGIC: &[u8; 4] = b"CTR1";
-const REVOCATION_DOMAIN: &[u8] = b"ct-wrap-revocations-v1";
-const MAX_REVOCATIONS: usize = 7000;
-
-// ---- the revocation list --------------------------------------------------------------
-
-/// The revoked grants of a channel at one moment.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RevocationList {
-    /// The channel.
-    pub channel: ChannelId,
-    /// When the operator signed it (unix seconds).
-    pub issued_at: u64,
-    /// Digests of the revoked grants, sorted.
-    pub digests: Vec<[u8; 32]>,
-}
-
-impl RevocationList {
-    fn signing_bytes(&self) -> Vec<u8> {
-        let mut m = Vec::with_capacity(44 + 32 * self.digests.len());
-        m.extend_from_slice(&self.channel.0);
-        m.extend_from_slice(&self.issued_at.to_le_bytes());
-        m.extend_from_slice(&(self.digests.len() as u32).to_le_bytes());
-        for d in &self.digests {
-            m.extend_from_slice(d);
-        }
-        m
-    }
-
-    /// `"CTR1" ‖ channel(32) ‖ issued_at(u64 LE) ‖ n(u32 LE) ‖ n × digest(32) ‖ signature`.
-    pub fn sign(&self, operator: &HybridSigningKey) -> Result<Vec<u8>, String> {
-        if self.digests.len() > MAX_REVOCATIONS {
-            return Err(format!("more than {MAX_REVOCATIONS} revoked grants; rotate the channel"));
-        }
-        let body = self.signing_bytes();
-        let signature = operator.sign(REVOCATION_DOMAIN, &body, &mut OsRng).map_err(|e| e.to_string())?;
-        let mut out = REVOCATION_MAGIC.to_vec();
-        out.extend_from_slice(&body);
-        out.extend_from_slice(&signature.encode());
-        Ok(out)
-    }
-
-    /// Decode and verify a list for the channel `descriptor` describes. `now` and `max_age`
-    /// bound its age; a list from the future (beyond a minute of clock difference) is refused
-    /// as well.
-    pub fn verify(descriptor: &WrapChannelDescriptor, bytes: &[u8], now: u64, max_age: Duration) -> Result<Self, String> {
-        let sig_len = HybridSignature::WIRE_LEN;
-        if bytes.len() < 4 + 44 + sig_len || &bytes[..4] != REVOCATION_MAGIC {
-            return Err("revocation list: malformed".to_string());
-        }
-        let (body, sig) = bytes[4..].split_at(bytes.len() - 4 - sig_len);
-        let n = u32::from_le_bytes([body[40], body[41], body[42], body[43]]) as usize;
-        if n > MAX_REVOCATIONS || body.len() != 44 + 32 * n {
-            return Err("revocation list: malformed".to_string());
-        }
-        let signature = HybridSignature::decode(sig).map_err(|e| format!("revocation list: {e}"))?;
-        descriptor.operator.verify(REVOCATION_DOMAIN, body, &signature).map_err(|e| format!("revocation list: {e}"))?;
-        let mut channel = [0u8; 32];
-        channel.copy_from_slice(&body[..32]);
-        if ChannelId(channel) != descriptor.channel_id() {
-            return Err("revocation list: another channel's".to_string());
-        }
-        let mut at = [0u8; 8];
-        at.copy_from_slice(&body[32..40]);
-        let issued_at = u64::from_le_bytes(at);
-        if issued_at.saturating_add(max_age.as_secs()) < now {
-            return Err(format!("revocation list: {} s old, at most {} s allowed", now - issued_at, max_age.as_secs()));
-        }
-        if issued_at > now.saturating_add(60) {
-            return Err("revocation list: signed in the future".to_string());
-        }
-        let digests = body[44..]
-            .chunks_exact(32)
-            .map(|c| {
-                let mut d = [0u8; 32];
-                d.copy_from_slice(c);
-                d
-            })
-            .collect();
-        Ok(Self { channel: ChannelId(channel), issued_at, digests })
-    }
-
-    /// Whether the grant with `digest` is on the list.
-    pub fn contains(&self, digest: &[u8; 32]) -> bool {
-        self.digests.contains(digest)
-    }
-}
+/// How often an `expose` uploads a freshly signed revocation list to its control plane when
+/// nothing changed. A change is uploaded at once.
+pub const REVOCATION_PUBLISH: Duration = Duration::from_secs(3);
 
 // ---- what a running expose shares between its listeners ---------------------------------
 
@@ -182,6 +110,8 @@ pub struct Shared {
     pub revocations: watch::Sender<u64>,
     /// The signed manifest.
     pub manifest: Vec<u8>,
+    /// Its serial.
+    pub manifest_serial: u64,
     /// This side's own grant, re-signed from time to time.
     pub own_grant: RwLock<Vec<u8>>,
     /// Rate limit in front of the KEM: per source address and in total, per 10 s.
@@ -192,6 +122,11 @@ pub struct Shared {
     pub counters: Counters,
     /// `--observe`: record what members ask for, open nothing.
     pub observe: bool,
+    /// Unix time of the last complete round of publishing at the control plane; 0 before the
+    /// first, and always 0 for an `expose` that serves its channel itself.
+    pub published_at: AtomicU64,
+    /// Unix time a leg was last parked at an edge relay (or a member paired to one); 0 if never.
+    pub relay_parked_at: AtomicU64,
     signed_revocations: Mutex<Option<(u64, u64, Vec<u8>)>>,
     redeem_window: Mutex<(u64, u32)>,
 }
@@ -209,6 +144,10 @@ impl Shared {
         let channel = descriptor.channel_id();
         let journal = Journal::open(&state.dir)?;
         let manifest = state.manifest_bytes()?;
+        let manifest_serial = WrapManifest::decode(&manifest)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("manifest.bin: {e}")))?
+            .body
+            .serial;
         let own = state.own_grant(now_unix() + OWN_GRANT_LIFETIME.as_secs())?.encode();
         Ok(Arc::new(Self {
             descriptor,
@@ -216,11 +155,14 @@ impl Shared {
             journal: Mutex::new(journal),
             revocations: watch::channel(0).0,
             manifest,
+            manifest_serial,
             own_grant: RwLock::new(own),
             gate: WindowKemGate::new(HANDSHAKES_PER_SOURCE, HANDSHAKES_TOTAL, kem_window as fn() -> u64),
             stats: Arc::new(FwdStats::default()),
             counters: Counters::default(),
             observe,
+            published_at: AtomicU64::new(0),
+            relay_parked_at: AtomicU64::new(0),
             signed_revocations: Mutex::new(None),
             redeem_window: Mutex::new((0, 0)),
             state,
@@ -274,7 +216,7 @@ impl Shared {
             }
         }
         let list = RevocationList { channel: self.channel, issued_at: now, digests: self.journal().revoked() };
-        let bytes = list.sign(&self.state.operator)?;
+        let bytes = list.sign(&self.state.operator, &mut OsRng).map_err(|e| e.to_string())?;
         *cache = Some((now, generation, bytes.clone()));
         Ok(bytes)
     }
@@ -371,72 +313,108 @@ fn channel_matches(shared: &Shared, channel: &str) -> bool {
     hex_decode::<32>(channel).is_some_and(|c| c == shared.channel.0)
 }
 
-type Reply = (StatusCode, Vec<u8>);
+type Api = Result<Json<Value>, (StatusCode, String)>;
 
-fn not_found() -> Reply {
-    (StatusCode::NOT_FOUND, b"not found".to_vec())
+fn refusal(code: StatusCode, text: &str) -> (StatusCode, String) {
+    (code, text.to_string())
 }
 
-async fn get_manifest(State(shared): State<Arc<Shared>>, Path(channel): Path<String>) -> Reply {
+fn not_found() -> (StatusCode, String) {
+    refusal(StatusCode::NOT_FOUND, "not found")
+}
+
+async fn get_manifest(State(shared): State<Arc<Shared>>, Path(channel): Path<String>) -> Api {
     if !channel_matches(&shared, &channel) {
-        return not_found();
+        return Err(not_found());
     }
-    (StatusCode::OK, shared.manifest.clone())
+    Ok(Json(json!({ "manifest": hex_encode(&shared.manifest), "serial": shared.manifest_serial })))
 }
 
-async fn get_invitation(State(shared): State<Arc<Shared>>, Path((channel, commit)): Path<(String, String)>) -> Reply {
+async fn get_invitation(State(shared): State<Arc<Shared>>, Path((channel, commit)): Path<(String, String)>) -> Api {
     let Some(commit) = hex_decode::<32>(&commit).filter(|_| channel_matches(&shared, &channel)) else {
-        return not_found();
+        return Err(not_found());
     };
     match std::fs::read(shared.state.dir.join("invitations").join(hex_encode(&commit))) {
-        Ok(bytes) => (StatusCode::OK, bytes),
-        Err(_) => not_found(),
+        Ok(bytes) => Ok(Json(json!({ "invitation": hex_encode(&bytes) }))),
+        Err(_) => Err(not_found()),
     }
 }
 
-async fn post_redemption(State(shared): State<Arc<Shared>>, Path(channel): Path<String>, body: Bytes) -> Reply {
-    if !channel_matches(&shared, &channel) {
-        return not_found();
-    }
-    // Two signature checks and an fsync: not on the reactor.
-    tokio::task::spawn_blocking(move || shared.redeem(&body))
-        .await
-        .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, b"internal error".to_vec()))
+#[derive(serde::Deserialize)]
+struct DepositReq {
+    request: String,
 }
 
-async fn get_grant(State(shared): State<Arc<Shared>>, Path((channel, commit)): Path<(String, String)>) -> Reply {
-    let Some(commit) = hex_decode::<32>(&commit).filter(|_| channel_matches(&shared, &channel)) else {
-        return not_found();
+async fn post_redemption(State(shared): State<Arc<Shared>>, Json(req): Json<DepositReq>) -> Api {
+    let Some(body) = unhex(&req.request) else {
+        return Err(refusal(StatusCode::BAD_REQUEST, "malformed request"));
     };
+    // Two signature checks and an fsync: not on the reactor.
+    let (status, answer) = tokio::task::spawn_blocking(move || shared.redeem(&body))
+        .await
+        .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, b"internal error".to_vec()));
+    match status {
+        // The grant itself is fetched from the status route, by commitment and holder, the
+        // same way as from a control plane.
+        StatusCode::OK => Ok(Json(json!({ "status": "issued" }))),
+        StatusCode::ACCEPTED => Ok(Json(json!({ "status": "pending" }))),
+        other => Err((other, String::from_utf8_lossy(&answer).into_owned())),
+    }
+}
+
+async fn get_redemption(
+    State(shared): State<Arc<Shared>>,
+    Path((channel, commit, holder)): Path<(String, String, String)>,
+) -> Api {
+    let (Some(commit), Some(holder)) = (hex_decode::<32>(&commit), hex_decode::<32>(&holder)) else {
+        return Err(not_found());
+    };
+    if !channel_matches(&shared, &channel) {
+        return Err(not_found());
+    }
     let journal = shared.journal();
     if let Some(grant) = journal.grant(&commit) {
-        return (StatusCode::OK, grant.to_vec());
+        // Somebody who knows a commitment but is not the holder it was redeemed for learns
+        // nothing here, not even that it was redeemed.
+        let Ok(signed) = SignedChannelGrantV2::decode(grant) else {
+            return Err(refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal error"));
+        };
+        if signed.grant.base.holder != holder {
+            return Err(not_found());
+        }
+        if journal.is_revoked(&signed.digest()) {
+            return Ok(Json(json!({ "status": "revoked" })));
+        }
+        return Ok(Json(json!({ "status": "issued", "grant": hex_encode(grant) })));
     }
-    if journal.pending(&commit).is_some() {
-        return (StatusCode::ACCEPTED, b"waiting for the provider's confirmation".to_vec());
+    if journal.pending(&commit).and_then(|p| RedeemRequest::decode(p).ok()).is_some_and(|r| r.holder == holder) {
+        return Ok(Json(json!({ "status": "pending" })));
     }
-    not_found()
+    Err(not_found())
 }
 
-async fn get_revocations(State(shared): State<Arc<Shared>>, Path(channel): Path<String>) -> Reply {
+async fn get_revocations(State(shared): State<Arc<Shared>>, Path(channel): Path<String>) -> Api {
     if !channel_matches(&shared, &channel) {
-        return not_found();
+        return Err(not_found());
     }
     match tokio::task::spawn_blocking(move || shared.revocation_list()).await {
-        Ok(Ok(bytes)) => (StatusCode::OK, bytes),
-        _ => (StatusCode::SERVICE_UNAVAILABLE, b"unavailable".to_vec()),
+        Ok(Ok(bytes)) => {
+            let issued_at = bytes.get(36..44).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(u64::from_le_bytes).unwrap_or(0);
+            Ok(Json(json!({ "revocations": hex_encode(&bytes), "issued_at": issued_at })))
+        }
+        _ => Err(refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable")),
     }
 }
 
-/// The byte store of one running `expose`.
+/// The byte store of one running `expose`: the public routes of the contract, for its channel.
 pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
-        .route(&format!("{BASE}/:channel/manifest"), get(get_manifest))
-        .route(&format!("{BASE}/:channel/invitations/:commit"), get(get_invitation))
-        .route(&format!("{BASE}/:channel/redemptions"), post(post_redemption))
-        .route(&format!("{BASE}/:channel/grants/:commit"), get(get_grant))
-        .route(&format!("{BASE}/:channel/revocations"), get(get_revocations))
-        .layer(DefaultBodyLimit::max(16 * 1024))
+        .route(&format!("{PUBLIC_BASE}/channels/:channel/manifest"), get(get_manifest))
+        .route(&format!("{PUBLIC_BASE}/channels/:channel/invitations/:commit"), get(get_invitation))
+        .route(&format!("{PUBLIC_BASE}/redemptions"), post(post_redemption))
+        .route(&format!("{PUBLIC_BASE}/channels/:channel/redemptions/:commit/:holder"), get(get_redemption))
+        .route(&format!("{PUBLIC_BASE}/channels/:channel/revocations"), get(get_revocations))
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(shared)
 }
 
@@ -469,82 +447,367 @@ pub enum Redeemed {
     Pending,
 }
 
+fn http_client() -> Result<reqwest::Client, String> {
+    // The process default must be the provider with this build's key-exchange policy. If
+    // another one got there first, a TLS client built here would silently run on that
+    // one: refuse instead of guessing.
+    if !ct_common::tls_provider::install_default() {
+        return Err("the process-wide TLS provider is not the one of this build (another was installed first); refusing to open a TLS connection on an unknown key-exchange policy".to_string());
+    }
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn checked_url(cp_url: &str) -> Result<String, String> {
+    if !(cp_url.starts_with("http://") || cp_url.starts_with("https://")) {
+        return Err(format!("{cp_url:?} is not an http(s) URL"));
+    }
+    Ok(cp_url.trim_end_matches('/').to_string())
+}
+
+async fn finish(response: Result<reqwest::Response, reqwest::Error>) -> Result<(u16, Vec<u8>), PlaneError> {
+    let mut response = response.map_err(|e| PlaneError::Unreachable(e.without_url().to_string()))?;
+    let status = response.status().as_u16();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| PlaneError::Unreachable(e.without_url().to_string()))? {
+        if body.len() + chunk.len() > MAX_BODY {
+            return Err(PlaneError::Unreachable("answer larger than the limit".to_string()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    match status {
+        200 | 202 => Ok((status, body)),
+        500..=599 => Err(PlaneError::Unreachable(format!("status {status}"))),
+        _ => Err(PlaneError::Refused(status, String::from_utf8_lossy(&body).chars().take(120).collect())),
+    }
+}
+
+fn answer(body: &[u8]) -> Result<Value, PlaneError> {
+    serde_json::from_slice(body).map_err(|_| PlaneError::Unreachable("the answer is not JSON of this interface".to_string()))
+}
+
+fn hex_field(value: &Value, field: &str) -> Result<Vec<u8>, PlaneError> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(unhex)
+        .ok_or_else(|| PlaneError::Unreachable(format!("the answer has no hex field {field:?}")))
+}
+
 /// The asking end of the byte store, for one channel.
 #[derive(Clone)]
 pub struct PlaneClient {
-    base: String,
+    url: String,
+    channel: String,
     http: reqwest::Client,
 }
 
 impl PlaneClient {
     /// A client for `channel` at `cp_url`.
     pub fn new(cp_url: &str, channel: &ChannelId) -> Result<Self, String> {
-        if !(cp_url.starts_with("http://") || cp_url.starts_with("https://")) {
-            return Err(format!("{cp_url:?} is not an http(s) URL"));
-        }
-        // The process default must be the provider with this build's key-exchange policy. If
-        // another one got there first, a TLS client built here would silently run on that
-        // one: refuse instead of guessing.
-        if !ct_common::tls_provider::install_default() {
-            return Err("the process-wide TLS provider is not the one of this build (another was installed first); refusing to open a TLS connection on an unknown key-exchange policy".to_string());
-        }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .connect_timeout(Duration::from_secs(4))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Self { base: format!("{}{BASE}/{}", cp_url.trim_end_matches('/'), hex_encode(&channel.0)), http })
+        Ok(Self { url: checked_url(cp_url)?, channel: hex_encode(&channel.0), http: http_client()? })
     }
 
-    async fn finish(response: Result<reqwest::Response, reqwest::Error>) -> Result<(u16, Vec<u8>), PlaneError> {
-        let mut response = response.map_err(|e| PlaneError::Unreachable(e.without_url().to_string()))?;
-        let status = response.status().as_u16();
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| PlaneError::Unreachable(e.without_url().to_string()))? {
-            if body.len() + chunk.len() > MAX_BODY {
-                return Err(PlaneError::Unreachable("answer larger than the limit".to_string()));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        match status {
-            200 | 202 => Ok((status, body)),
-            500..=599 => Err(PlaneError::Unreachable(format!("status {status}"))),
-            _ => Err(PlaneError::Refused(status, String::from_utf8_lossy(&body).chars().take(120).collect())),
-        }
-    }
-
-    async fn fetch(&self, path: &str) -> Result<(u16, Vec<u8>), PlaneError> {
-        Self::finish(self.http.get(format!("{}/{path}", self.base)).send().await).await
+    async fn fetch(&self, path: &str) -> Result<Value, PlaneError> {
+        let sent = self.http.get(format!("{}{PUBLIC_BASE}/channels/{}/{path}", self.url, self.channel)).send().await;
+        answer(&finish(sent).await?.1)
     }
 
     /// The signed manifest.
     pub async fn manifest(&self) -> Result<Vec<u8>, PlaneError> {
-        self.fetch("manifest").await.map(|(_, b)| b)
+        hex_field(&self.fetch("manifest").await?, "manifest")
     }
 
     /// The signed invitation with the seed commitment `commit`.
     pub async fn invitation(&self, commit: &[u8; 32]) -> Result<Vec<u8>, PlaneError> {
-        self.fetch(&format!("invitations/{}", hex_encode(commit))).await.map(|(_, b)| b)
+        hex_field(&self.fetch(&format!("invitations/{}", hex_encode(commit))).await?, "invitation")
     }
 
-    /// Deposit a redemption request.
+    /// Deposit a redemption request (its binary encoding). If the answer is "issued", the
+    /// grant is fetched right away.
     pub async fn redeem(&self, request: Vec<u8>) -> Result<Redeemed, PlaneError> {
-        let sent = self.http.post(format!("{}/redemptions", self.base)).body(request).send().await;
-        Self::finish(sent).await.map(|(status, body)| if status == 200 { Redeemed::Grant(body) } else { Redeemed::Pending })
+        let sent = self
+            .http
+            .post(format!("{}{PUBLIC_BASE}/redemptions", self.url))
+            .json(&json!({ "request": hex_encode(&request) }))
+            .send()
+            .await;
+        let value = answer(&finish(sent).await?.1)?;
+        match value.get("status").and_then(Value::as_str) {
+            Some("issued") => {
+                let decoded = RedeemRequest::decode(&request)
+                    .map_err(|_| PlaneError::Unreachable("a grant was issued for a request that does not decode".to_string()))?;
+                self.grant(&decoded.invitation.invitation.seed_commit, &decoded.holder).await
+            }
+            Some("pending") => Ok(Redeemed::Pending),
+            Some("rejected") => Err(rejected(&value)),
+            _ => Err(PlaneError::Unreachable("the answer names no status of this interface".to_string())),
+        }
     }
 
-    /// The grant for the invitation `commit`, once issued.
-    pub async fn grant(&self, commit: &[u8; 32]) -> Result<Redeemed, PlaneError> {
-        self.fetch(&format!("grants/{}", hex_encode(commit)))
-            .await
-            .map(|(status, body)| if status == 200 { Redeemed::Grant(body) } else { Redeemed::Pending })
+    /// The grant for the invitation `commit` redeemed by `holder`, once issued.
+    pub async fn grant(&self, commit: &[u8; 32], holder: &[u8; 32]) -> Result<Redeemed, PlaneError> {
+        let value = self.fetch(&format!("redemptions/{}/{}", hex_encode(commit), hex_encode(holder))).await?;
+        match value.get("status").and_then(Value::as_str) {
+            Some("issued") => Ok(Redeemed::Grant(hex_field(&value, "grant")?)),
+            Some("pending") => Ok(Redeemed::Pending),
+            Some("rejected") => Err(rejected(&value)),
+            Some("revoked") => Err(PlaneError::Refused(410, "the grant was revoked".to_string())),
+            _ => Err(PlaneError::Unreachable("the answer names no status of this interface".to_string())),
+        }
     }
 
     /// The signed revocation list (not yet verified).
     pub async fn revocations(&self) -> Result<Vec<u8>, PlaneError> {
-        self.fetch("revocations").await.map(|(_, b)| b)
+        hex_field(&self.fetch("revocations").await?, "revocations")
     }
+}
+
+fn rejected(value: &Value) -> PlaneError {
+    let reason = value.get("reason").and_then(Value::as_str).unwrap_or("refused");
+    PlaneError::Refused(403, format!("the provider rejected the request: {}", reason.chars().take(60).collect::<String>()))
+}
+
+// ---- an expose that publishes to a control plane -------------------------------------
+
+/// The owner's end of a control plane, for one channel: what an `expose` configured with
+/// `control_plane` uses instead of a store of its own. Every request carries the provider's
+/// login (`ct-agent login`, or `CT_OIDC_TOKEN` / `CT_OIDC_TOKEN_FILE` for a service).
+#[derive(Clone)]
+pub struct OwnerClient {
+    url: String,
+    channel: String,
+    http: reqwest::Client,
+    token: Arc<tokio::sync::Mutex<Option<(std::time::Instant, String)>>>,
+}
+
+/// A redemption request waiting at the control plane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deposited {
+    /// The control plane's id of the request.
+    pub id: i64,
+    /// The request (binary encoding).
+    pub request: Vec<u8>,
+}
+
+impl OwnerClient {
+    /// A client for `channel` at the control plane `cp_url`.
+    pub fn new(cp_url: &str, channel: &ChannelId) -> Result<Self, String> {
+        Ok(Self {
+            url: checked_url(cp_url)?,
+            channel: hex_encode(&channel.0),
+            http: http_client()?,
+            token: Arc::new(tokio::sync::Mutex::new(None)),
+        })
+    }
+
+    /// The bearer token: the provider's login, looked at again every 30 s so that a renewed
+    /// or replaced one is picked up without a restart.
+    async fn bearer(&self) -> Result<String, PlaneError> {
+        let mut cached = self.token.lock().await;
+        if let Some((at, token)) = cached.as_ref() {
+            if at.elapsed() < Duration::from_secs(30) {
+                return Ok(token.clone());
+            }
+        }
+        let token = crate::login::resolve_oidc_token_with_retry(2, Duration::from_millis(500))
+            .await
+            .map_err(|e| PlaneError::Refused(401, format!("no login for the control plane: {e}")))?;
+        *cached = Some((std::time::Instant::now(), token.clone()));
+        Ok(token)
+    }
+
+    async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Vec<u8>, PlaneError> {
+        let token = self.bearer().await?;
+        let mut request = self.http.request(method, format!("{}{path}", self.url)).bearer_auth(token);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let result = finish(request.send().await).await;
+        if matches!(result, Err(PlaneError::Refused(401, _))) {
+            // The token was refused: do not keep presenting it for another 30 s.
+            *self.token.lock().await = None;
+        }
+        result.map(|(_, body)| body)
+    }
+
+    fn channel_path(&self, rest: &str) -> String {
+        format!("{OWNER_BASE}/{}/{rest}", self.channel)
+    }
+
+    /// Register the channel with its signed manifest, or store a manifest with a later serial.
+    pub async fn register(&self, manifest: &[u8]) -> Result<(), PlaneError> {
+        self.send(reqwest::Method::POST, OWNER_BASE, Some(json!({ "manifest": hex_encode(manifest) }))).await.map(|_| ())
+    }
+
+    /// Store a member: its grant and the holder's attestation of its Noise key.
+    pub async fn add_member(&self, grant: &[u8], noise_attestation: &[u8; 64]) -> Result<(), PlaneError> {
+        let body = json!({ "grant": hex_encode(grant), "noise_attestation": hex_encode(noise_attestation) });
+        self.send(reqwest::Method::POST, &self.channel_path("members"), Some(body)).await.map(|_| ())
+    }
+
+    /// Store a signed invitation for members to fetch.
+    pub async fn put_invitation(&self, invitation: &[u8], label: Option<&str>) -> Result<(), PlaneError> {
+        let mut body = json!({ "invitation": hex_encode(invitation) });
+        if let Some(label) = label.filter(|l| !l.is_empty()) {
+            body["label"] = Value::String(label.chars().filter(|c| !c.is_control()).take(80).collect());
+        }
+        self.send(reqwest::Method::POST, &self.channel_path("invitations"), Some(body)).await.map(|_| ())
+    }
+
+    /// The redemption requests waiting for an answer.
+    pub async fn pending(&self) -> Result<Vec<Deposited>, PlaneError> {
+        let value = answer(&self.send(reqwest::Method::GET, &self.channel_path("redemptions"), None).await?)?;
+        let rows = value
+            .get("redemptions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| PlaneError::Unreachable("the answer has no list of redemptions".to_string()))?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| Some(Deposited { id: r.get("id")?.as_i64()?, request: unhex(r.get("request")?.as_str()?)? }))
+            .collect())
+    }
+
+    /// Answer a request with the grant signed for it.
+    pub async fn answer_grant(&self, id: i64, grant: &[u8]) -> Result<(), PlaneError> {
+        let path = self.channel_path(&format!("redemptions/{id}/grant"));
+        self.send(reqwest::Method::POST, &path, Some(json!({ "grant": hex_encode(grant) }))).await.map(|_| ())
+    }
+
+    /// Answer a request with a rejection; `reason` is a short token of `a-z`, `0-9` and `-`.
+    pub async fn answer_reject(&self, id: i64, reason: &str) -> Result<(), PlaneError> {
+        let path = self.channel_path(&format!("redemptions/{id}/reject"));
+        self.send(reqwest::Method::POST, &path, Some(json!({ "reason": reason }))).await.map(|_| ())
+    }
+
+    /// Upload the signed revocation list. The control plane verifies the operator's signature,
+    /// serves the bytes to members and has its edge cut the sessions of the grants on it.
+    pub async fn put_revocations(&self, list: &[u8]) -> Result<(), PlaneError> {
+        let body = json!({ "revocations": hex_encode(list) });
+        self.send(reqwest::Method::POST, &self.channel_path("revocations"), Some(body)).await.map(|_| ())
+    }
+}
+
+/// The holder's attestation (v1) of its own Noise key, as the control plane and the edge
+/// expect it next to a member's grant.
+pub fn own_noise_attestation(state: &ExposeState) -> [u8; 64] {
+    let holder = state.holder.verifying_key().to_bytes();
+    state
+        .holder
+        .sign(&ct_common::channel::member_noise_attest_bytes(&state.channel(), &holder, &state.noise_public))
+        .to_bytes()
+}
+
+/// What [`publish`] remembers between two rounds.
+#[derive(Default)]
+pub struct Published {
+    registered: bool,
+    own_grant: Vec<u8>,
+    invitations: HashSet<String>,
+    /// Requests kept for `expose confirm`: the control plane's id and the commitment.
+    waiting: HashMap<i64, [u8; 32]>,
+    revocations: Option<(u64, std::time::Instant)>,
+}
+
+/// One round of publishing: bring the control plane up to what this `expose` has, and answer
+/// what members left there. Idempotent; the first error ends the round and the next round
+/// starts over at the first step that is not done.
+pub async fn publish(shared: &Arc<Shared>, owner: &OwnerClient, done: &mut Published) -> Result<(), PlaneError> {
+    if !done.registered {
+        owner.register(&shared.manifest).await?;
+        done.registered = true;
+        done.own_grant.clear();
+    }
+    let own = shared.own_grant();
+    if done.own_grant != own {
+        owner.add_member(&own, &own_noise_attestation(&shared.state)).await?;
+        done.own_grant = own;
+    }
+    // Invitations: every file `expose invite` wrote that is not uploaded yet.
+    let mut fresh = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(shared.state.dir.join("invitations")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !done.invitations.contains(&name) {
+                if let Ok(bytes) = std::fs::read(entry.path()) {
+                    fresh.push((name, bytes));
+                }
+            }
+        }
+    }
+    if !fresh.is_empty() {
+        let labels: HashMap<String, String> =
+            shared.journal().members().into_iter().map(|m| (hex_encode(&m.commit), m.label)).collect();
+        for (name, bytes) in fresh {
+            match owner.put_invitation(&bytes, labels.get(&name).map(String::as_str)).await {
+                Ok(()) => {}
+                // Expired, malformed for this channel, or over the control plane's limit: not
+                // something a retry every second changes. Said once, then left alone.
+                Err(PlaneError::Refused(code, text)) if code != 401 && code != 403 => {
+                    eprintln!("ct-agent expose: the control plane did not take invitation {}: {code} {text}", &name[..name.len().min(12)]);
+                }
+                Err(e) => return Err(e),
+            }
+            done.invitations.insert(name);
+        }
+    }
+    // Redemption requests members deposited.
+    let pending = owner.pending().await?;
+    done.waiting.retain(|id, _| pending.iter().any(|p| p.id == *id));
+    for deposited in pending {
+        if let Some(commit) = done.waiting.get(&deposited.id) {
+            // Kept for `expose confirm`: nothing to do until the journal has the grant.
+            if shared.journal().grant(commit).is_none() {
+                continue;
+            }
+        }
+        let commit = RedeemRequest::decode(&deposited.request).ok().map(|r| r.invitation.invitation.seed_commit);
+        let request = deposited.request.clone();
+        let worker = shared.clone();
+        let (status, body) = tokio::task::spawn_blocking(move || worker.redeem(&request))
+            .await
+            .unwrap_or((StatusCode::SERVICE_UNAVAILABLE, Vec::new()));
+        let answered = match status {
+            StatusCode::OK => owner.answer_grant(deposited.id, &body).await,
+            StatusCode::ACCEPTED => {
+                if let Some(commit) = commit {
+                    done.waiting.insert(deposited.id, commit);
+                }
+                continue;
+            }
+            // Busy or the journal is locked: the request stays where it is for the next round.
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => continue,
+            StatusCode::CONFLICT => owner.answer_reject(deposited.id, "already-redeemed").await,
+            StatusCode::GONE => owner.answer_reject(deposited.id, "withdrawn-or-expired").await,
+            _ => owner.answer_reject(deposited.id, "refused").await,
+        };
+        match answered {
+            // Answered already (a lost reply to an earlier answer), or gone: nothing left to do.
+            Ok(()) | Err(PlaneError::Refused(404 | 409, _)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // The revocation list: at once when it changed, and often enough that no member ever
+    // holds one older than it accepts.
+    let generation = *shared.revocations.borrow();
+    let due = match done.revocations {
+        Some((gen, at)) => gen != generation || at.elapsed() >= REVOCATION_PUBLISH,
+        None => true,
+    };
+    if due {
+        let worker = shared.clone();
+        let list = tokio::task::spawn_blocking(move || worker.revocation_list())
+            .await
+            .map_err(|e| PlaneError::Unreachable(e.to_string()))?
+            .map_err(PlaneError::Unreachable)?;
+        owner.put_revocations(&list).await?;
+        done.revocations = Some((generation, std::time::Instant::now()));
+    }
+    Ok(())
 }
 
 /// Hex of any length, for a caller outside this module.
@@ -631,7 +894,10 @@ mod tests {
             .unwrap();
         // The same request again (a lost answer): the same grant.
         assert_eq!(rig.client.redeem(req).await.unwrap(), Redeemed::Grant(grant.clone()));
-        assert_eq!(rig.client.grant(&inv.code.seed_commit()).await.unwrap(), Redeemed::Grant(grant));
+        let holder = m.holder.verifying_key().to_bytes();
+        assert_eq!(rig.client.grant(&inv.code.seed_commit(), &holder).await.unwrap(), Redeemed::Grant(grant));
+        // The commitment alone gets nobody the grant: the holder it was issued to must be named.
+        assert!(matches!(rig.client.grant(&inv.code.seed_commit(), &[9u8; 32]).await, Err(PlaneError::Refused(404, _))));
         // Somebody else with the same code.
         let thief = member(&rig, "thief");
         let stolen = request(&rig, &inv, &thief).await;
@@ -669,7 +935,8 @@ mod tests {
         let commit = inv.code.seed_commit();
         let req = request(&rig, &inv, &m).await;
         assert_eq!(rig.client.redeem(req.clone()).await.unwrap(), Redeemed::Pending);
-        assert_eq!(rig.client.grant(&commit).await.unwrap(), Redeemed::Pending);
+        let holder = m.holder.verifying_key().to_bytes();
+        assert_eq!(rig.client.grant(&commit, &holder).await.unwrap(), Redeemed::Pending);
         assert_eq!(rig.shared.journal().members()[0].state, "pending");
         // A request nobody can authenticate does not become pending.
         let other = invite(&rig, 600);
@@ -682,7 +949,7 @@ mod tests {
         let mut journal = Journal::open(&state.dir).unwrap();
         let grant = confirm_pending(&state, &mut journal, &commit).unwrap();
         rig.shared.refresh().unwrap();
-        assert_eq!(rig.client.grant(&commit).await.unwrap(), Redeemed::Grant(grant.clone()));
+        assert_eq!(rig.client.grant(&commit, &holder).await.unwrap(), Redeemed::Grant(grant.clone()));
         assert_eq!(rig.client.redeem(req).await.unwrap(), Redeemed::Grant(grant));
     }
 
@@ -701,7 +968,7 @@ mod tests {
         let rig = rig(false).await;
         let d = &rig.shared.descriptor;
         let now = now_unix();
-        let empty = RevocationList::verify(d, &rig.client.revocations().await.unwrap(), now, REVOCATION_MAX_AGE).unwrap();
+        let empty = RevocationList::verify(d, &rig.client.revocations().await.unwrap(), now, REVOCATION_MAX_AGE.as_secs()).unwrap();
         assert!(empty.digests.is_empty());
         // Revoked by another process; the running one notices on its next look.
         let generation = rig.shared.revocations.subscribe();
@@ -711,18 +978,18 @@ mod tests {
         assert!(generation.has_changed().unwrap());
         assert!(rig.shared.is_revoked(&[5u8; 32]));
         let bytes = rig.client.revocations().await.unwrap();
-        let list = RevocationList::verify(d, &bytes, now_unix(), REVOCATION_MAX_AGE).unwrap();
+        let list = RevocationList::verify(d, &bytes, now_unix(), REVOCATION_MAX_AGE.as_secs()).unwrap();
         assert!(list.contains(&[5u8; 32]) && !list.contains(&[6u8; 32]));
         // Old: refused. Tampered: refused. Another channel's operator: refused.
-        assert!(RevocationList::verify(d, &bytes, now + 3600, REVOCATION_MAX_AGE).unwrap_err().contains("old"));
+        assert!(RevocationList::verify(d, &bytes, now + 3600, REVOCATION_MAX_AGE.as_secs()).unwrap_err().to_string().contains("old"));
         let mut cut = bytes.clone();
         cut[44] ^= 1; // the count
-        assert!(RevocationList::verify(d, &cut, now_unix(), REVOCATION_MAX_AGE).is_err());
+        assert!(RevocationList::verify(d, &cut, now_unix(), REVOCATION_MAX_AGE.as_secs()).is_err());
         let mut dropped = RevocationList { channel: rig.shared.channel, issued_at: now_unix(), digests: vec![] }
-            .sign(&HybridSigningKey::generate(&mut OsRng))
+            .sign(&ct_common::ctwrap::hybrid_sig::HybridSigningKey::generate(&mut OsRng), &mut OsRng)
             .unwrap();
-        assert!(RevocationList::verify(d, &dropped, now_unix(), REVOCATION_MAX_AGE).is_err(), "not the operator's signature");
+        assert!(RevocationList::verify(d, &dropped, now_unix(), REVOCATION_MAX_AGE.as_secs()).is_err(), "not the operator's signature");
         dropped.truncate(10);
-        assert!(RevocationList::verify(d, &dropped, now_unix(), REVOCATION_MAX_AGE).is_err());
+        assert!(RevocationList::verify(d, &dropped, now_unix(), REVOCATION_MAX_AGE.as_secs()).is_err());
     }
 }
