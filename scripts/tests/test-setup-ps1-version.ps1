@@ -26,10 +26,10 @@ Check 'a candidate resolves to its own release directory' "$root/v0.9.0-ctwrap.r
 Check 'a leading v is accepted' "$root/v0.8.1" (Resolve-ReleaseBase 'v0.8.1' "$root/").Base
 Check 'the version is reported without the v' '0.8.1' (Resolve-ReleaseBase ' v0.8.1 ' $root).Version
 
-foreach ($bad in @('', 'latest', '0.9', '0.9.0-', '0.9.0/x', '../v0.8.1', '0.9.0-a..b', '0.9.0+build', '0.9.0 ; calc', 'v', '1.2.3.4')) {
+foreach ($bad in @('', 'latest', '0.9', '0.9.0-', '0.9.0/x', '../v0.8.1', '0.9.0-a..b', '0.9.0+build', '0.9.0 ; calc', 'v', '1.2.3.4', "0.9.0`nx", "x`n0.9.0", "0.9.0`n`nx", "0.9.0`r`nx")) {
   $refused = $false
   try { Resolve-ReleaseBase $bad $root | Out-Null } catch { $refused = $true }
-  Check "-Version '$bad' is refused" $true $refused
+  Check "-Version '$($bad -replace "`r", '\r' -replace "`n", '\n')' is refused" $true $refused
 }
 
 Check 'AMD64 -> x86_64' 'x86_64' (Get-AssetArch 'AMD64')

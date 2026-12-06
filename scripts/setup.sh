@@ -100,7 +100,9 @@ if [ "$VERSION_GIVEN" -eq 1 ]; then
   [ "$MODE" = "docker" ] && die "--version selects a release binary; the Docker image is built from the latest release (--docker cannot be combined with it)"
   [ -z "${CT_RELEASE_BASE:-}" ] || die "--version and CT_RELEASE_BASE both name where to download from; give one (CT_AGENT_RELEASE_ROOT moves the root that --version resolves under)"
   VERSION="${VERSION#v}"
-  if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z]{1,32}(\.[0-9A-Za-z]{1,32})*)?$'; then
+  # [[ =~ ]] matches the whole value; grep would test each line and accept $'0.9.0\nx' (#1182).
+  version_re='^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z]{1,32}(\.[0-9A-Za-z]{1,32})*)?$'
+  if ! [[ $VERSION =~ $version_re ]]; then
     die "--version '$VERSION' is not a release version (expected MAJOR.MINOR.PATCH, optionally with a pre-release part such as 0.9.0-ctwrap.rc.1)"
   fi
   RELEASE_ROOT="${CT_AGENT_RELEASE_ROOT:-https://github.com/scimbe/ct-agent/releases/download}"

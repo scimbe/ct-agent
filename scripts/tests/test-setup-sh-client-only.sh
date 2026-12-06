@@ -97,6 +97,21 @@ for bad in "../v0.8.1" "latest" "0.9" "0.9.0-" "0.9.0/x" "" "7.7.7"; do
   rm -rf "$dir4"
 done
 
+# --- case 4b (#1182): the whole value must be a version, not just one of its lines. The check
+# itself refuses it (its message), before any download is tried.
+for bad in $'9.9.9-ctwrap.rc.1\nx' $'x\n0.8.1' $'0.8.1\n' $'0.8.1\n../v9.9.9-ctwrap.rc.1'; do
+  dir4="$(mktemp -d)"
+  out4=$(run_setup "$dir4" --client-only --version "$bad"); rc4=$?
+  shown="${bad//$'\n'/\\n}"
+  if [ "$rc4" -ne 0 ] && printf '%s' "$out4" | grep -q 'is not a release version' \
+     && [ ! -e "$dir4/ct-agent" ] && [ ! -e "$dir4/ct-agent.download" ]; then
+    echo "ok: case 4b refused the multi-line --version '$shown'"
+  else
+    echo "FAIL: case 4b --version '$shown' rc=$rc4 output: $out4" >&2; fail=1
+  fi
+  rm -rf "$dir4"
+done
+
 # --- case 5: without --version the latest release is asked for; with it, the release's own
 # directory. A stand-in curl records the URL and fails, so nothing is downloaded.
 stub="$(mktemp -d)"
