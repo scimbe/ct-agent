@@ -38,6 +38,7 @@ pub mod ladder;
 pub mod local_auth;
 pub mod login;
 pub mod masque;
+pub mod mesh_pq;
 pub mod identity;
 pub mod manifest_run;
 pub mod observe;
@@ -60,6 +61,7 @@ pub mod super_peer;
 pub mod task_guard;
 pub mod transport;
 pub mod well_known;
+pub mod wrap;
 
 /// Stable crate identifier, used by the P0.1 smoke test.
 pub const CRATE_NAME: &str = "ct-agent";

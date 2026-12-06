@@ -1,0 +1,26 @@
+[package]
+name = "ct-wrap-shell"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license-file = "../../LICENSE"
+description = "Delivery of the ct-wrap browser shell by the provider agent (`expose --web`): loads the bundle wasm/web/build.sh produces, checks every file against the manifest (and the manifest against a pinned hybrid signature key), and answers the requests below /.ct-wrap/ with the headers the shell depends on -- including the kill switch. No I/O besides reading the bundle and no HTTP stack: the caller owns the listener."
+publish = false
+
+[dependencies]
+ct-common = { workspace = true, features = ["ct-wrap"] }
+sha2 = "0.10"
+serde_json = "1"
+rand = "0.8"
+
+[dev-dependencies]
+# The reference provider (examples/reference_provider.rs): the accept side of a ct-wrap web
+# channel for the browser tests -- the production responder of ct-common behind a WebSocket,
+# in front of an unchanged web application. Test code; never part of a release artifact.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+# The forward wire frames, as the browser side encodes and parses them.
+ct-agent-wasm = { path = "..", features = ["ct-wrap"] }

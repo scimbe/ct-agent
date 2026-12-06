@@ -53,6 +53,15 @@ USAGE:
                                  Set CT_AGENT_AUTO_UPDATE=1 to do this automatically in the
                                  background while serving (see below) -- requires a process
                                  supervisor to actually restart into a newer build after a swap
+    ct-agent update --version V | --channel C | --rollback | --check
+                                 Install a named release (also a candidate such as
+                                 0.9.0-ctwrap.rc.1), the newest of a channel (stable, ct-wrap), or
+                                 put back the binary the last update replaced; see
+                                 `ct-agent update --help`
+    ct-agent expose <cmd>       Offer local TCP/UDP services over an end-to-end encrypted
+                                 channel (hybrid suite ct-e2e/1); see `ct-agent expose --help`
+    ct-agent wrap <cmd>         Reach the services of such a channel on local ports; see
+                                 `ct-agent wrap --help`
     ct-agent status             Show a running agent's live status (needs CT_AGENT_METRICS_LISTEN
                                  set to the same value the agent serves on), else the last 20
                                  recorded events from the state dir's events.jsonl ring (see below)
@@ -71,6 +80,18 @@ USAGE:
     ct-agent local-auth link-revoke <id>   Revoke a share link (its cookie stops working too)
     ct-agent certificate        Run the ACME DNS-01 certificate renewal loop
     ct-agent relay-node         Run a Circuit-Relay v2 / DCUtR relay node
+    ct-agent mesh-pq keygen               Create this node's ML-KEM key file (CT_MESH_PQ_KEY) for the
+                                           hybrid suite ct-e2e/1 (CT_MESH_E2E / CT_TUNNEL_E2E)
+    ct-agent mesh-pq status [--json]      Show the end-to-end mode of channel sessions and tunnels as
+                                          this environment configures it: pq-required by default
+                                          once peers or clients are pinned; pq-accept / pq-prefer
+                                          are transitions with an end (CT_MESH_E2E_UNTIL,
+                                          CT_TUNNEL_E2E_UNTIL).
+    ct-agent mesh-pq descriptor [<noise-public-hex> | <capability file>]
+                                          Print this node's ct-mesh-pq-peer:v1 line for a peer's
+                                           CT_MESH_PQ_PEERS or a client's CT_CLIENT_PQ_ORIGIN: for the
+                                           given Noise public key, for the Origin Identity of the
+                                           capability file, or for the key of CT_CHANNEL_NOISE_KEY
     ct-agent channel init                 Mint a fresh channel member identity
     ct-agent channel operator-init        Mint a fresh channel operator identity
     ct-agent channel member-material      Derive this member's channel_id/attestation
@@ -177,6 +198,15 @@ manifest is fetched and logged as \"unverified: no release key pinned\" and the 
 check decides, exactly as before. CT_AGENT_RELEASE_PUBKEY=<64 hex> pins a private build's
 own key instead (it replaces the compiled-in list). CT_AGENT_UPDATE_SKIP_VERIFY=1 bypasses
 the manifest check as well, loudly.
+
+Hybrid release signature: a build that pins a hybrid release key (native/release-keys/hybrid.pub)
+additionally REQUIRES release-manifest.hybrid with release-manifest.hybrid.sig -- one statement
+of every asset's size and sha256 under an Ed25519 AND an ML-DSA-65 signature, both of which must
+verify -- and refuses a release without it. CT_AGENT_RELEASE_HYBRID_PUBKEY=<hex> pins a private
+build's own hybrid key instead; CT_AGENT_RELEASES_API and CT_AGENT_RELEASE_ROOT point `update`
+at a private release stream (what it serves is still held to the pinned keys). An update keeps
+the binary it replaces as <binary>.previous; `ct-agent update --rollback` exchanges the two.
+Neither happens without the command.
 
 `manifest` (CADS-agent-marketplace: Compose services since Phase 1, Binary executables since
 Phase 5 -- K8s remains a reserved, unexecuted schema slot) reads:
@@ -389,6 +419,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("ct-agent {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // `mesh-pq` subcommand (profile mesh-pq, mesh_pq.rs): key file and descriptor for the hybrid
+    // suite ct-e2e/1. Pure local compute; the key file is the only secret and is never printed.
+    if std::env::args().nth(1).as_deref() == Some("mesh-pq") && std::env::args().nth(2).as_deref() == Some("status") {
+        // What CT_MESH_E2E / CT_TUNNEL_E2E (and their deadlines) of this environment mean now.
+        let json = match std::env::args().nth(3).as_deref() {
+            None => false,
+            Some("--json") if std::env::args().nth(4).is_none() => true,
+            Some(other) => return Err(format!("unrecognized `ct-agent mesh-pq status` option {other:?} -- expected `--json`").into()),
+        };
+        match ct_agent::mesh_pq::status(json)? {
+            Some(text) => println!("{text}"),
+            None if json => println!("{}", serde_json::json!({ "channel_sessions": { "configured": "classic", "effective": "classic", "answers_classic": true }, "tunnels": { "configured": "classic", "effective": "classic", "answers_classic": true } })),
+            None => println!("channel sessions  classic\ntunnels           classic"),
+        }
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("mesh-pq") {
+        let key_path = std::env::var("CT_MESH_PQ_KEY").map_err(|_| "mesh-pq requires CT_MESH_PQ_KEY (the key file)")?;
+        match std::env::args().nth(2).as_deref() {
+            Some("keygen") if std::env::args().nth(3).is_none() => {
+                ct_agent::mesh_pq::keygen(&key_path)?;
+                eprintln!("ct-agent mesh-pq: wrote {key_path}");
+                return Ok(());
+            }
+            Some("descriptor") if std::env::args().nth(4).is_none() => {
+                let noise_public = match std::env::args().nth(3) {
+                    // 64 hex characters: the Noise public key itself. Anything else: the path of a
+                    // capability file, whose Origin Identity is the Noise key a client pins.
+                    Some(arg) => match ct_common::hex::decode_array::<32>(arg.trim()) {
+                        Some(key) => key,
+                        None => {
+                            let bytes = std::fs::read(&arg)
+                                .map_err(|e| format!("mesh-pq descriptor: {arg} is neither 64 hex nor a readable capability file ({e})"))?;
+                            ct_common::Capability::decode(&bytes)
+                                .map_err(|_| format!("mesh-pq descriptor: {arg} is not a capability file"))?
+                                .origin
+                                .0
+                        }
+                    },
+                    None => {
+                        let private = std::env::var("CT_CHANNEL_NOISE_KEY").map_err(|_| {
+                            "mesh-pq descriptor: give the Noise public key (64 hex) or set CT_CHANNEL_NOISE_KEY"
+                        })?;
+                        let private = ct_common::hex::decode_array::<32>(private.trim())
+                            .ok_or("CT_CHANNEL_NOISE_KEY is 64 hex characters")?;
+                        ct_agent::mesh_pq::noise_public_of(&private, &key_path)?
+                    }
+                };
+                let descriptor = ct_agent::mesh_pq::descriptor(&key_path, noise_public)?;
+                println!("{}", descriptor.encode());
+                eprintln!("ct-agent mesh-pq: fingerprint {}", descriptor.fingerprint_display());
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "unrecognized `ct-agent mesh-pq` invocation ({other:?}) -- expected `keygen`, \
+                     `status [--json]` or `descriptor [<noise-public-hex> | <capability file>]`"
+                )
+                .into())
+            }
+        }
+    }
+    // Profile mesh-pq: validate CT_MESH_E2E / CT_TUNNEL_E2E before anything opens a session. A
+    // value that cannot be honoured stops the process here; it never ends in a classic session.
+    if let Some(line) = ct_agent::mesh_pq::startup_line()? {
+        eprintln!("{line}");
+    }
     // `rotate` subcommand (#12 K4): rotate the origin key while KEEPING the
     // routing token, then exit. Re-mints the capability (same token, new origin),
     // retires the old key into CT_AGENT_ORIGIN_KEY_DIR, and promotes the new key.
@@ -456,9 +553,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // `scripts/setup.sh`'s install_docker(), which resolves the latest release
     // tag at INSTALL time for a fresh Docker build -- this is the host-native
     // counterpart for an already-running install updating itself in place.
-    if std::env::args().nth(1).as_deref() == Some("update") {
-        ct_agent::self_update::run_update(env!("CARGO_PKG_VERSION")).await?;
-        return Ok(());
+    // With arguments (`--version`, `--channel`, `--rollback`, `--check`) the same command
+    // installs a named release or puts the replaced binary back; a bare `update` is the
+    // check against the latest release it has always been. `self-update` is the same command.
+    if matches!(std::env::args().nth(1).as_deref(), Some("update") | Some("self-update")) {
+        let argv: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(ct_agent::self_update::command(env!("CARGO_PKG_VERSION"), &argv).await);
+    }
+
+    // ct-wrap (profile legacy-forward): `expose` offers local services over a channel with
+    // the hybrid suite ct-e2e/1, `wrap` reaches them on local ports. Commands of their own;
+    // nothing below this block is touched by them.
+    {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        let code = match argv.first().map(String::as_str) {
+            Some("expose") => Some(ct_agent::wrap::cli::expose_command(&argv[1..]).await),
+            Some("wrap") => Some(ct_agent::wrap::cli::wrap_command(&argv[1..]).await),
+            Some("release-manifest") => Some(ct_agent::wrap::release::command(&argv[1..])),
+            _ => None,
+        };
+        if let Some(code) = code {
+            std::process::exit(code);
+        }
     }
 
     // `status` (ct-agent#178): the live /status document from a running agent's metrics
@@ -1089,7 +1205,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         let cfg = ct_agent::channel_run::ChannelRunConfig::from_env()
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        return ct_agent::channel_run::run_channel_command(cfg).await;
+        let ran = ct_agent::channel_run::run_channel_command(cfg).await;
+        // Profile mesh-pq: a ct-e2e/1 session that reached its rekey limit ended on purpose,
+        // and the next one has to be a fresh handshake. Leave at once and with a status of
+        // its own: returning would wait for the pending stdin read before the process ends,
+        // and a quiet stdin would keep a finished session's process around.
+        if let Err(e) = &ran {
+            if ct_agent::mesh_pq::is_rekey_end(e.as_ref()) {
+                let status = ct_agent::mesh_pq::REKEY_EXIT;
+                eprintln!("ct-agent channel: {e} -- exiting with status {status}; start again for the next session");
+                std::process::exit(status);
+            }
+        }
+        return ran;
     }
 
     // `manifest` subcommand (CADS-agent-marketplace Phase 1): author, sign, publish and install

@@ -732,13 +732,14 @@ where
     RR: AsyncRead + Unpin,
     P: AsyncRead + AsyncWrite + Unpin,
 {
-    use ct_common::upgrade::{
-        run_upgradable_session_initiator, run_upgradable_session_responder_verified, Role, UpgradeCoordinator,
-    };
+    use crate::mesh_pq::{upgradable_initiator, upgradable_responder_verified};
+    use ct_common::upgrade::{Role, UpgradeCoordinator};
+    // Profile mesh-pq: `None` (the classic session) unless CT_MESH_E2E names this peer.
+    let pq = crate::mesh_pq::channel_pq(peer_noise_public)?;
     // What an upgrade would hand to the pump; never built here, named only to fix the types.
     type NoDirect = Option<(snow::TransportState, tokio::io::DuplexStream, tokio::io::DuplexStream)>;
     match role {
-        ChannelRole::Initiate => run_upgradable_session_initiator(
+        ChannelRole::Initiate => upgradable_initiator(
             relay_send,
             relay_recv,
             local,
@@ -746,12 +747,13 @@ where
             peer_noise_public,
             UpgradeCoordinator::with_backoff(Role::Initiator, 0, 1, 100),
             1,
+            pq,
             || async { None::<String> },
             || async { NoDirect::None },
         )
         .await
         .map_err(Into::into),
-        ChannelRole::Accept => run_upgradable_session_responder_verified(
+        ChannelRole::Accept => upgradable_responder_verified(
             relay_send,
             relay_recv,
             local,
@@ -759,6 +761,7 @@ where
             peer_noise_public,
             UpgradeCoordinator::with_backoff(Role::Responder, 0, 1, 100),
             1,
+            pq,
             |offered: String| async move {
                 eprintln!(
                     "ct-agent channel: peer offered a direct upgrade to {offered} -- declined, the session \
@@ -1328,8 +1331,10 @@ pub use forward::*;
 // scimbe/ct-agent#255 slice 2: the wire framing and the stream engine that
 // actually run a channel TCP forward -- the initiate side's local listener and the byte-
 // transparent per-connection pump on both sides, built on `forward`'s policy gate above.
-mod forward_stream;
-mod forward_wire;
+// Visible in the crate, not outside it: the browser entrance of `expose` puts this accept
+// engine, unchanged, behind its own sessions.
+pub(crate) mod forward_stream;
+pub(crate) mod forward_wire;
 #[allow(unused_imports)] // re-export for the forward tests; the lib itself uses the module path (ct-agent#255)
 pub(crate) use forward_stream::*;
 
@@ -1345,5 +1350,8 @@ pub use health::run_health_probe;
 mod shutdown;
 pub use shutdown::start_channel_lifecycle;
 
+// ct-wrap: the browser's forward mux against the accept engine of this crate.
+#[cfg(test)]
+mod ctwrap_web_compat_tests;
 #[cfg(test)]
 mod tests;
