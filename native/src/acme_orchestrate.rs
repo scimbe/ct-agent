@@ -42,6 +42,50 @@ pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// back over.
 const ADMISSION_POLL_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
+/// ct-agent#361: first wait after a *transient* failure (see [`AdmissionUnreachable`]); doubles
+/// per consecutive failure up to [`TRANSIENT_RETRY_CAP`].
+pub(crate) const TRANSIENT_RETRY_BASE: Duration = Duration::from_secs(30);
+
+/// ct-agent#361: ceiling of the transient-failure backoff. Far below [`CHECK_INTERVAL`] -- a
+/// control plane that comes back is noticed within half an hour at most -- and the loop only
+/// ever asks the control plane (one cheap GET) on this cadence, never the CA.
+pub(crate) const TRANSIENT_RETRY_CAP: Duration = Duration::from_secs(30 * 60);
+
+/// ct-agent#361: the admission broker could not be asked -- transport error, a 5xx answer or an
+/// unparseable body. Raised only at the admission poll, i.e. before the ACME directory is
+/// contacted, so no CA order can exist: retrying soon costs the control plane one GET and the CA
+/// nothing. Every other failure of [`obtain_or_renew`] (a 401/403/404/429 from the broker, the
+/// directory fetch, an order, DNS-01, writing the files) stays an untyped error and keeps the
+/// [`CHECK_INTERVAL`] sleep, so "never retry the CA faster" holds by construction and does not
+/// depend on recognising any ACME error text.
+#[derive(Debug)]
+pub(crate) struct AdmissionUnreachable;
+
+impl std::fmt::Display for AdmissionUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Same wording the untyped error always had (operators grep for it).
+        f.write_str("admission broker did not respond -- cannot determine whether this hostname may issue yet")
+    }
+}
+
+impl std::error::Error for AdmissionUnreachable {}
+
+/// Whether an admission poll failed in a way a prompt retry may fix ([`AdmissionUnreachable`]),
+/// or definitively (the broker answered, with something that will not change within minutes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollFailure {
+    Transient,
+    Definitive,
+}
+
+/// ct-agent#361: the wait before the next attempt after `consecutive` (>= 1) transient failures
+/// in a row: [`TRANSIENT_RETRY_BASE`] doubling, capped at [`TRANSIENT_RETRY_CAP`]. Pure; the
+/// caller jitters it ([`crate::reconnect::equal_jitter`]).
+pub(crate) fn transient_retry_delay(consecutive: u32) -> Duration {
+    let doublings = consecutive.saturating_sub(1).min(16);
+    TRANSIENT_RETRY_BASE.saturating_mul(1u32 << doublings).min(TRANSIENT_RETRY_CAP)
+}
+
 /// The CA a control-plane admission broker has assigned a hostname to, as
 /// returned by `GET /agent/acme-admission/:token/:hostname`. Mirrors
 /// `ct-control-plane`'s `acme_broker::AssignedCaResponse` (duplicated rather
@@ -115,6 +159,17 @@ fn note_legacy_route_in_use(what: &str) {
 const ADMISSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn poll_admission(http: &reqwest::Client, cp_url: &str, token: &str, hostname: &str) -> Option<Admission> {
+    poll_admission_checked(http, cp_url, token, hostname).await.ok()
+}
+
+/// [`poll_admission`] with the failure class (ct-agent#361): a transport error, a 5xx and an
+/// unparseable body are [`PollFailure::Transient`]; any other non-success answer is definitive.
+async fn poll_admission_checked(
+    http: &reqwest::Client,
+    cp_url: &str,
+    token: &str,
+    hostname: &str,
+) -> Result<Admission, PollFailure> {
     let base = cp_url.trim_end_matches('/');
     // ct-agent#98: the host-only route (token via header) first. ct-agent#171: the legacy
     // path-based route is tried ONLY when the control plane answers an explicit 404 there
@@ -134,30 +189,45 @@ async fn poll_admission(http: &reqwest::Client, cp_url: &str, token: &str, hostn
         Ok(resp) => resp,
         Err(e) => {
             eprintln!("ct-agent: admission poll failed (transport): {e}");
-            return None;
+            return Err(PollFailure::Transient);
         }
     };
     let status = resp.status();
     if status.is_success() {
         return match resp.json::<Admission>().await {
-            Ok(admission) => Some(admission),
+            Ok(admission) => Ok(admission),
             Err(e) => {
                 eprintln!("ct-agent: admission poll returned an unparseable body: {e}");
-                None
+                Err(PollFailure::Transient)
             }
         };
     }
     if !route_is_missing(status) {
         eprintln!("ct-agent: admission poll returned {status}");
-        return None;
+        return Err(failure_for_status(status));
     }
     note_legacy_route_in_use("acme-admission");
     let legacy_url = format!("{base}/agent/acme-admission/{token}/{hostname}");
-    let resp = http.get(&legacy_url).timeout(ADMISSION_REQUEST_TIMEOUT).send().await.ok()?;
+    let resp = http
+        .get(&legacy_url)
+        .timeout(ADMISSION_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|_| PollFailure::Transient)?;
     if !resp.status().is_success() {
-        return None;
+        return Err(failure_for_status(resp.status()));
     }
-    resp.json::<Admission>().await.ok()
+    resp.json::<Admission>().await.map_err(|_| PollFailure::Transient)
+}
+
+/// A non-success answer: a 5xx is the control plane's own trouble (transient), everything else
+/// (401/403/404/429 ...) is the broker saying no, which a faster retry does not change.
+fn failure_for_status(status: reqwest::StatusCode) -> PollFailure {
+    if status.is_server_error() {
+        PollFailure::Transient
+    } else {
+        PollFailure::Definitive
+    }
 }
 
 /// Tell the admission broker an issuance just completed, so it can flip this
@@ -423,9 +493,17 @@ pub async fn obtain_or_renew(config: &AcmeCertConfig) -> Result<bool, BoxError> 
         return Ok(false);
     }
     let http = crate::http::shared();
-    let admission = poll_admission(&http, &config.cp_url, &config.routing_token, &config.hostname)
+    let admission = poll_admission_checked(&http, &config.cp_url, &config.routing_token, &config.hostname)
         .await
-        .ok_or("admission broker did not respond -- cannot determine whether this hostname may issue yet")?;
+        .map_err(|failure| -> BoxError {
+            match failure {
+                // ct-agent#361: typed, so `run_renewal_loop` retries soon -- no CA order exists yet.
+                PollFailure::Transient => Box::new(AdmissionUnreachable),
+                PollFailure::Definitive => {
+                    "admission broker did not respond -- cannot determine whether this hostname may issue yet".into()
+                }
+            }
+        })?;
     if !admission.may_issue_now {
         eprintln!(
             "ct-agent: {} not yet eligible to issue (status={}); waiting on the admission broker",
@@ -532,15 +610,56 @@ use crate::secret_file::write_private;
 /// (15min) whenever this hostname is known to still be waiting (`rot`/`gelb`)
 /// — a 48h claim window needs a much tighter loop than a settled renewal
 /// cadence to actually be responsive.
+///
+/// ct-agent#361: a failure that is [`AdmissionUnreachable`] (the control plane could not be
+/// asked: no CA order exists) retries with [`transient_retry_delay`], jittered, instead of
+/// sleeping [`CHECK_INTERVAL`]; the first success or any other outcome resets that backoff.
 pub async fn run_renewal_loop(config: AcmeCertConfig) -> ! {
+    renewal_loop(
+        &config.hostname,
+        || obtain_or_renew(&config),
+        || admission_poll_interval(&config),
+        rand::random::<f64>,
+    )
+    .await
+}
+
+/// [`run_renewal_loop`]'s loop with the attempt, the settled-state pacing and the jitter
+/// source injected, so the cadence is testable under paused time.
+async fn renewal_loop<O, OF, P, PF>(
+    hostname: &str,
+    mut obtain: O,
+    mut poll_interval: P,
+    mut jitter: impl FnMut() -> f64,
+) -> !
+where
+    O: FnMut() -> OF,
+    OF: std::future::Future<Output = Result<bool, BoxError>>,
+    P: FnMut() -> PF,
+    PF: std::future::Future<Output = Duration>,
+{
+    let mut transient_failures: u32 = 0;
     loop {
-        let sleep_for = match obtain_or_renew(&config).await {
-            Ok(true) => CHECK_INTERVAL,
+        let sleep_for = match obtain().await {
+            Ok(true) => {
+                transient_failures = 0;
+                CHECK_INTERVAL
+            }
             Ok(false) => {
-                eprintln!("ct-agent: existing certificate for {} is still fresh, or not yet admitted", config.hostname);
-                admission_poll_interval(&config).await
+                transient_failures = 0;
+                eprintln!("ct-agent: existing certificate for {hostname} is still fresh, or not yet admitted");
+                poll_interval().await
+            }
+            Err(e) if e.downcast_ref::<AdmissionUnreachable>().is_some() => {
+                transient_failures = transient_failures.saturating_add(1);
+                let wait = crate::reconnect::equal_jitter(transient_retry_delay(transient_failures), jitter());
+                eprintln!(
+                    "ct-agent: certificate obtain/renew failed: {e} (no CA order was created;                      retry {transient_failures} in {wait:?})"
+                );
+                wait
             }
             Err(e) => {
+                transient_failures = 0;
                 eprintln!("ct-agent: certificate obtain/renew failed: {e}");
                 CHECK_INTERVAL
             }
@@ -1372,5 +1491,168 @@ mod tests {
         let (base, hits) = spawn_cp_with_counted_legacy_routes(StatusCode::NOT_FOUND, "").await;
         notify_issuance_complete(&http, &base, "deadbeef-token", "app.example.com").await;
         assert_eq!(*hits.issuance.lock().unwrap(), 1, "an explicit 404 still selects the legacy callback");
+    }
+
+    // ---- ct-agent#361: a briefly unreachable control plane must not cost six hours ----
+
+    fn config_for_cp(cp_url: &str, dir: &std::path::Path) -> AcmeCertConfig {
+        AcmeCertConfig {
+            cp_url: cp_url.to_string(),
+            routing_token: "deadbeef".to_string(),
+            hostname: "app.example.com".to_string(),
+            cert_out_dir: dir.to_path_buf(),
+            account_key_path: dir.join("account.der"),
+            dns01_resolver_urls: vec![],
+            dns01_propagation_timeout: Duration::from_secs(5),
+            dns01_initial_delay: Some(Duration::ZERO),
+            dns01_use_authoritative: false,
+            dns01_attempts: Some(1),
+            acme_directory_extra_hosts: vec![],
+        }
+    }
+
+    #[test]
+    fn transient_retry_delay_doubles_from_30s_and_caps_at_30min_361() {
+        let secs = |n| transient_retry_delay(n).as_secs();
+        assert_eq!((1..=8).map(secs).collect::<Vec<_>>(), [30, 60, 120, 240, 480, 960, 1800, 1800]);
+        // Total, not an off-by-one: 0 behaves like 1, and a huge count neither overflows nor exceeds the cap.
+        assert_eq!(secs(0), 30);
+        assert_eq!(transient_retry_delay(u32::MAX), TRANSIENT_RETRY_CAP);
+        assert!(TRANSIENT_RETRY_CAP < CHECK_INTERVAL);
+    }
+
+    #[tokio::test]
+    async fn poll_failures_are_classified_transient_or_definitive_361() {
+        let http = reqwest::Client::new();
+        for (status, body, want) in [
+            (StatusCode::INTERNAL_SERVER_ERROR, "boom", PollFailure::Transient),
+            (StatusCode::BAD_GATEWAY, "", PollFailure::Transient),
+            (StatusCode::OK, "<html>not json</html>", PollFailure::Transient),
+            (StatusCode::UNAUTHORIZED, "", PollFailure::Definitive),
+            (StatusCode::FORBIDDEN, "", PollFailure::Definitive),
+            (StatusCode::TOO_MANY_REQUESTS, "slow down", PollFailure::Definitive),
+        ] {
+            let (base, _hits) = spawn_cp_with_counted_legacy_routes(status, body).await;
+            let got = poll_admission_checked(&http, &base, "deadbeef-token", "app.example.com").await;
+            assert_eq!(got.err(), Some(want), "{status} {body:?}");
+        }
+        // Nothing listening: a transport error.
+        let got = poll_admission_checked(&http, "http://127.0.0.1:1", "deadbeef-token", "app.example.com").await;
+        assert_eq!(got.err(), Some(PollFailure::Transient));
+    }
+
+    #[tokio::test]
+    async fn obtain_or_renew_marks_only_an_unreachable_broker_as_retryable_soon_361() {
+        let dir = std::env::temp_dir().join(format!("ct-acme-361-classify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Unreachable (and 5xx): typed, the loop backs off briefly.
+        let err = obtain_or_renew(&config_for_cp("http://127.0.0.1:1", &dir)).await.unwrap_err();
+        assert!(err.downcast_ref::<AdmissionUnreachable>().is_some(), "{err}");
+        assert!(err.to_string().contains("admission broker did not respond"), "wording is unchanged: {err}");
+        let (base, _hits) = spawn_cp_with_counted_legacy_routes(StatusCode::SERVICE_UNAVAILABLE, "").await;
+        let err = obtain_or_renew(&config_for_cp(&base, &dir)).await.unwrap_err();
+        assert!(err.downcast_ref::<AdmissionUnreachable>().is_some(), "{err}");
+        // The broker answered "no" (403, 429): same text, but NOT typed -> CHECK_INTERVAL.
+        for status in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            let (base, _hits) = spawn_cp_with_counted_legacy_routes(status, "").await;
+            let err = obtain_or_renew(&config_for_cp(&base, &dir)).await.unwrap_err();
+            assert!(err.downcast_ref::<AdmissionUnreachable>().is_none(), "{status}: {err}");
+            assert!(err.to_string().contains("admission broker did not respond"), "{status}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What one scripted `obtain_or_renew` of [`renewal_loop`] does.
+    #[derive(Clone, Copy)]
+    enum Attempt {
+        Unreachable,
+        /// An untyped error: a CA order may exist, or the broker said no.
+        Definitive,
+        /// `Ok(false)`: fresh, or not yet admitted.
+        Waiting,
+        /// `Ok(true)`.
+        Issued,
+    }
+
+    /// Drive [`renewal_loop`] through `script` (then `Issued` for ever) on the paused clock for
+    /// `run_for`, with the jitter fixed at `jitter`; returns when each attempt started.
+    async fn drive_renewal_loop(script: &[Attempt], jitter: f64, run_for: Duration) -> Vec<Duration> {
+        use std::collections::VecDeque;
+        let script = Arc::new(Mutex::new(script.iter().copied().collect::<VecDeque<_>>()));
+        let started = tokio::time::Instant::now();
+        let calls: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let (script_c, calls_c) = (script.clone(), calls.clone());
+        let obtain = move || {
+            calls_c.lock().unwrap().push(started.elapsed());
+            let next = script_c.lock().unwrap().pop_front().unwrap_or(Attempt::Issued);
+            async move {
+                match next {
+                    Attempt::Unreachable => Err(Box::new(AdmissionUnreachable) as BoxError),
+                    Attempt::Definitive => Err("ACME order failed: rateLimited".into()),
+                    Attempt::Waiting => Ok(false),
+                    Attempt::Issued => Ok(true),
+                }
+            }
+        };
+        // The settled-state pacing of a hostname that waits for its turn (gelb): 15 min.
+        let poll = || async { ADMISSION_POLL_INTERVAL };
+        tokio::select! {
+            _ = renewal_loop("app.example.com", obtain, poll, move || jitter) => unreachable!("the renewal loop never returns"),
+            () = tokio::time::sleep(run_for) => {}
+        }
+        let recorded = calls.lock().unwrap().clone();
+        recorded
+    }
+
+    fn gaps(starts: &[Duration]) -> Vec<u64> {
+        starts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_loop_retries_an_unreachable_broker_with_capped_backoff_and_resets_361() {
+        use Attempt::*;
+        // 8 failures, a "not yet admitted", two failures, an untyped error, a failure, issued.
+        let script = [
+            Unreachable, Unreachable, Unreachable, Unreachable, Unreachable, Unreachable, Unreachable, Unreachable,
+            Waiting, Unreachable, Unreachable, Definitive, Unreachable, Issued,
+        ];
+        // The 15th attempt starts at 49710 s; stop 60 s after it.
+        let starts = drive_renewal_loop(&script, 1.0, Duration::from_secs(49_770)).await;
+        assert_eq!(starts.len(), 15, "{starts:?}");
+        assert_eq!(starts[0], Duration::ZERO, "the first attempt is immediate");
+        assert_eq!(
+            gaps(&starts),
+            [
+                30, 60, 120, 240, 480, 960, 1800, 1800, // transient: doubling, capped at 30 min
+                900,                                    // Ok(false): the admission poll pace, backoff reset
+                30, 60,                                 // transient again: starts over at 30 s
+                6 * 3600,                               // an untyped error keeps CHECK_INTERVAL
+                30,                                     // ... and resets the backoff
+                6 * 3600,                               // Ok(true)
+            ]
+        );
+        assert!(
+            gaps(&starts).iter().all(|&g| g <= CHECK_INTERVAL.as_secs()),
+            "no wait longer than CHECK_INTERVAL"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_loop_jitters_the_backoff_within_half_to_full_361() {
+        use Attempt::*;
+        // jitter 0.0 is the low end of the equal-jitter range: half of 30 s, 60 s, 120 s.
+        let starts = drive_renewal_loop(&[Unreachable, Unreachable, Unreachable, Issued], 0.0, Duration::from_secs(400))
+            .await;
+        assert_eq!(gaps(&starts)[..3], [15, 30, 60], "{starts:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_loop_never_retries_the_ca_faster_than_check_interval_361() {
+        use Attempt::*;
+        // Errors that are not an unreachable broker -- after an order exists, a rate limit, a
+        // refusing broker -- wait CHECK_INTERVAL every time, however often they repeat.
+        let starts = drive_renewal_loop(&[Definitive, Definitive, Definitive], 1.0, Duration::from_secs(3 * 6 * 3600 + 60)).await;
+        assert_eq!(starts.len(), 4, "{starts:?}");
+        assert!(gaps(&starts).iter().all(|&g| g == CHECK_INTERVAL.as_secs()), "{starts:?}");
     }
 }
