@@ -726,7 +726,7 @@ impl ChannelJoinCliConfig {
         let relay_addr = addr("CT_CHANNEL_RELAY", "edge relay host:port")?;
         // AUF-20261006-060: kept alongside the resolved addresses above so a later join
         // attempt can re-resolve a hostname instead of being stuck with the startup address
-        // (REQ-0006); the join loops read them per attempt (ct-agent#360).
+        //; the join loops read them per attempt (ct-agent#360).
         let raw = |k: &str| f(k).unwrap_or_default().trim().to_string();
         let broker_raw = raw("CT_CHANNEL_BROKER");
         let relay_raw = raw("CT_CHANNEL_RELAY");
