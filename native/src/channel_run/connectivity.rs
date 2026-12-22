@@ -922,10 +922,12 @@ impl std::fmt::Display for DirectAcceptEnd {
     }
 }
 
-/// ct-agent#343: how many direct connections may be in their pre-commit handshake at once. A
-/// connection arriving past it is refused at the QUIC layer (no state kept), so a flood holds at
-/// most this many handshakes -- each cut off after [`DIRECT_VERIFY_BOUND`] -- and never the
-/// window itself.
+/// ct-agent#343: how many direct connections may be in their pre-commit handshake at once (per
+/// accepting session). A connection arriving past it is IGNORED -- no packet, no state -- and not
+/// refused: a refusal is a hard connect error, which the initiator does not turn into a relay
+/// fallback, whereas an ignored dial times out as `Unreachable` and falls back to the relay. A
+/// flood so holds at most this many handshakes, each cut off after [`DIRECT_VERIFY_BOUND`], and
+/// never the window itself.
 pub(crate) const MAX_PENDING_DIRECT_VERIFICATIONS: usize = 8;
 
 /// ct-agent#343: the whole pre-commit verification of one direct connection (QUIC handshake,
@@ -1018,7 +1020,7 @@ async fn verify_direct_connection(
 ///
 /// Bounds (flood): at most [`MAX_PENDING_DIRECT_VERIFICATIONS`] connections are verified at once,
 /// verified CONCURRENTLY (a stalling stranger does not queue the real peer behind it) and each
-/// within [`DIRECT_VERIFY_BOUND`]; a connection past the cap is refused without state. `window`
+/// within [`DIRECT_VERIFY_BOUND`]; a connection past the cap is ignored without state. `window`
 /// bounds when a connection may be ACCEPTED -- none after it, including ones that queued
 /// meanwhile -- and verifications still running at its end get at most [`DIRECT_VERIFY_GRACE`],
 /// so the arm ends by `window + DIRECT_VERIFY_GRACE` however many strangers dial.
@@ -1026,10 +1028,13 @@ async fn verify_direct_connection(
 /// Concurrent serve sessions share the listener, so session A may accept session B's initiator.
 /// A cannot hand it over: which session a connection is for is only known from the key it
 /// attests, and attesting means finishing a Noise handshake against that session's keys. A closes
-/// it (with a reason) rather than silently consuming it into a failing session; B's initiator sees
-/// the close at once and retries/falls back through its own serve loop. A dispatcher keyed by the
-/// attested key would remove that loss; it needs a per-listener accept task and a registry of the
-/// waiting sessions' keys, which is not a contained change and is left to a follow-up.
+/// it (with a reason) instead of consuming it into its own failing session, so A survives. What B
+/// loses is its direct attempt: B's initiator has completed the QUIC dial, so its session ends
+/// with an error (an initiator falls back to the relay only when the dial is `Unreachable`) and
+/// its serve loop re-pairs; B's acceptor meanwhile ends its window and parks on the relay until
+/// that re-pairing or the relay pair bound. A delay, not a wedge, but a real loss that a
+/// dispatcher keyed by the attested key would remove. That needs a per-listener accept task and a
+/// registry of the waiting sessions' keys -- not a contained change, so it is a follow-up.
 pub(crate) async fn accept_verified_direct(
     ep: &Endpoint,
     window: std::time::Duration,
@@ -1070,11 +1075,11 @@ pub(crate) async fn accept_verified_direct(
                 Some(incoming) if pending.len() >= MAX_PENDING_DIRECT_VERIFICATIONS => {
                     eprintln!(
                         "ct-agent channel: direct accept: {} connections are being checked already -- \
-                         refusing {} (#343)",
+                         ignoring {} (#343)",
                         pending.len(),
                         incoming.remote_address()
                     );
-                    incoming.refuse();
+                    incoming.ignore();
                 }
                 Some(incoming) => {
                     pending.spawn(verify_direct_connection(incoming, *own_noise_private, *peer_noise_public));

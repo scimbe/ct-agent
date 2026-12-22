@@ -14430,7 +14430,7 @@ async fn verified_accept_a_flood_cannot_stretch_the_window_343() {
 }
 
 #[tokio::test]
-async fn verified_accept_refuses_connections_past_the_pending_cap_343() {
+async fn verified_accept_ignores_connections_past_the_pending_cap_343() {
     let c = Accept343::new(0x58);
     let (listener, addr) = listener_343();
     let (own, peer) = (c.noise_b.private, c.noise_a.public);
@@ -14451,7 +14451,7 @@ async fn verified_accept_refuses_connections_past_the_pending_cap_343() {
     assert!(connected >= 1, "some dials get through");
     assert!(
         connected <= MAX_PENDING_DIRECT_VERIFICATIONS,
-        "at most {MAX_PENDING_DIRECT_VERIFICATIONS} handshakes run at once, the rest are refused: {connected} connected"
+        "at most {MAX_PENDING_DIRECT_VERIFICATIONS} handshakes run at once, the rest are ignored: {connected} connected"
     );
 }
 
@@ -14607,4 +14607,33 @@ async fn race_accept_a_stranger_first_does_not_cost_the_real_direct_peer_343() {
     let _ = tokio::time::timeout(Duration::from_secs(10), b).await;
     let _ = a.await;
     stranger.abort();
+}
+
+#[tokio::test]
+async fn verified_accept_a_full_cap_makes_the_real_initiators_dial_unreachable_not_failed_343() {
+    // The cap is full of stalling strangers when the real initiator dials. A refused dial would be
+    // `Failed`, which an initiator does not turn into a relay fallback; an ignored one times out as
+    // `Unreachable`, which it does. (A full cap must never read as a hard error to the real peer.)
+    let c = Accept343::new(0x5F);
+    let (listener, addr) = listener_343();
+    let (own, peer) = (c.noise_b.private, c.noise_a.public);
+    let window = Duration::from_millis(2500);
+    let accepter = {
+        let ep = listener.clone();
+        tokio::spawn(async move { accept_verified_direct(&ep, window, &own, &peer).await.map(|_| ()) })
+    };
+    let fillers: Vec<_> = (0..MAX_PENDING_DIRECT_VERIFICATIONS)
+        .map(|_| silent_stranger_343(addr, Duration::ZERO, Duration::from_secs(20)))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let dialed = dial_peer_direct(addr, Duration::from_millis(1000)).await;
+    assert!(
+        matches!(dialed, Err(ChannelDialError::Unreachable)),
+        "a dial past a full cap must time out as Unreachable (relay fallback), got {:?}",
+        dialed.map(|_| ()).map_err(|e| e.to_string())
+    );
+    for f in fillers {
+        f.abort();
+    }
+    let _ = accepter.await;
 }
