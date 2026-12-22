@@ -27,17 +27,20 @@ pub(crate) struct LocalDuplex {
     /// reads its local side only after the Noise handshake). The forward engine starts its
     /// HELLO wait from here, not from its own start (third adversarial review of #274).
     first_read: Option<tokio::sync::oneshot::Sender<()>>,
+    /// ct-agent#502: set by a forward engine that ended its session on its own. The EOF this side
+    /// then reads is reported as an error with that reason (see `EngineEnd`).
+    engine_end: Option<super::forward_stream::EngineEnd>,
 }
 
 impl From<tokio::io::DuplexStream> for LocalDuplex {
     fn from(stream: tokio::io::DuplexStream) -> Self {
-        Self { stream, _pump: None, first_read: None }
+        Self { stream, _pump: None, first_read: None, engine_end: None }
     }
 }
 
 impl LocalDuplex {
     pub(crate) fn with_pump(stream: tokio::io::DuplexStream, pump: TaskGuard<()>) -> Self {
-        Self { stream, _pump: Some(pump), first_read: None }
+        Self { stream, _pump: Some(pump), first_read: None, engine_end: None }
     }
 
     /// [`Self::with_pump`] that also reports the session's first read through `first_read`.
@@ -46,7 +49,13 @@ impl LocalDuplex {
         pump: TaskGuard<()>,
         first_read: tokio::sync::oneshot::Sender<()>,
     ) -> Self {
-        Self { stream, _pump: Some(pump), first_read: Some(first_read) }
+        Self { stream, _pump: Some(pump), first_read: Some(first_read), engine_end: None }
+    }
+
+    /// Report an engine's own end (see [`super::forward_stream::EngineEnd`]) as a read error.
+    pub(crate) fn with_engine_end(mut self, end: super::forward_stream::EngineEnd) -> Self {
+        self.engine_end = Some(end);
+        self
     }
 }
 
@@ -56,7 +65,16 @@ impl AsyncRead for LocalDuplex {
         if let Some(tx) = this.first_read.take() {
             let _ = tx.send(());
         }
-        Pin::new(&mut this.stream).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut this.stream).poll_read(cx, buf);
+        // EOF: the engine's end of the duplex is gone. When the engine stopped on its own account
+        // that is a failure of this side, not a clean end (ct-agent#502).
+        if matches!(polled, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            if let Some(reason) = this.engine_end.as_ref().and_then(super::forward_stream::EngineEnd::reason) {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, reason)));
+            }
+        }
+        polled
     }
 }
 
