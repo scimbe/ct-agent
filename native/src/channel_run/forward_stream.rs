@@ -249,8 +249,10 @@ pub(crate) fn forward_initiate_on_with(
     // (SIGTERM/SIGINT, `shutdown`): the engine refuses new connections once the process stops.
     let window = session_window_from_env();
     let stop = super::shutdown::process_stop().clone();
+    let end = EngineEnd::default();
+    let engine_end = end.clone();
     let pump = TaskGuard::spawn(async move {
-        run_forward_initiate_engine_with(
+        run_forward_initiate_engine_ending(
             engine_side,
             listener,
             target,
@@ -260,10 +262,11 @@ pub(crate) fn forward_initiate_on_with(
             window,
             session_up,
             stop,
+            engine_end,
         )
         .await;
     });
-    LocalDuplex::with_pump_and_first_read(session_side, pump, up_tx)
+    LocalDuplex::with_pump_and_first_read(session_side, pump, up_tx).with_engine_end(end)
 }
 
 /// [`FORWARD_MAX_STREAMS_ENV`] and [`FORWARD_IDLE_SECS_ENV`] from the process environment.
@@ -521,8 +524,10 @@ pub(crate) fn forward_accept_local_with(
 ) -> LocalDuplex {
     let (session_side, engine_side) = tokio::io::duplex(ENGINE_DUPLEX_BUF);
     let window = session_window_from_env();
+    let end = EngineEnd::default();
+    let engine_end = end.clone();
     let pump = TaskGuard::spawn(async move {
-        run_forward_accept_engine_with(
+        run_forward_accept_engine_ending(
             engine_side,
             allow_raw,
             non_loopback_raw,
@@ -530,10 +535,42 @@ pub(crate) fn forward_accept_local_with(
             idle,
             fc_enabled,
             window,
+            engine_end,
         )
         .await;
     });
-    LocalDuplex::with_pump(session_side, pump)
+    LocalDuplex::with_pump(session_side, pump).with_engine_end(end)
+}
+
+/// Why a forward engine ended its session on its own, as the session side reads it
+/// (ct-agent#502). An engine that stops for a reason of its own -- the peer sent nothing for
+/// [`SESSION_DEAD_AFTER`] while data waited for its acknowledgement, a protocol violation, a
+/// backlog over its cap -- returns, which only EOFs its end of the duplex. To the session pump that
+/// was a clean end of its local side: it FIN'd the peer and waited for the PEER to close the
+/// session, and a peer that is gone (or an edge that keeps its half of the relay open) never did,
+/// so the session, its reconnect loop and the loop's listener stood still for minutes. The
+/// engine now records the reason before it returns, and [`LocalDuplex`] turns the EOF that
+/// follows into a read error, which the session runner answers within seconds (ct-agent#314).
+/// Not recorded when the engine ended because its transport or its session side already did.
+#[derive(Clone, Default)]
+pub(crate) struct EngineEnd(Arc<std::sync::Mutex<Option<&'static str>>>);
+
+/// The generic reason: the engine stopped on a violation or a cap and logged which one.
+pub(crate) const ENGINE_ENDED: &str = "the forward engine ended the session (see the line above)";
+/// The dead-peer reason (the engine's own line above says for how long).
+pub(crate) const ENGINE_DEAD_PEER: &str =
+    "dead peer: unacknowledged data and no frame from the peer -- the forward engine ended the session";
+
+impl EngineEnd {
+    pub(crate) fn set(&self, reason: &'static str) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.get_or_insert(reason);
+        }
+    }
+
+    pub(crate) fn reason(&self) -> Option<&'static str> {
+        self.0.lock().ok().and_then(|slot| *slot)
+    }
 }
 
 /// What the demuxer hands a stream's pump for its own inbound side: either bytes the peer sent
@@ -712,7 +749,7 @@ const SESSION_ACK_DELAY: Duration = Duration::from_millis(100);
 /// [`SESSION_ACK_DELAY`] of every Data frame it takes, so only a peer (or a path) that passes
 /// less than one frame in this time is taken for dead. What ends is the SESSION, with every
 /// stream on it; the reconnect loop dials a new one.
-const SESSION_DEAD_AFTER: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+pub(crate) const SESSION_DEAD_AFTER: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 
 /// One step of the dead-peer check (every quarter of [`SESSION_DEAD_AFTER`]): `true` when stream
 /// data has been unacknowledged since `since` for the whole time. `since` is cleared by every
@@ -734,7 +771,7 @@ fn session_is_dead(
 }
 
 /// `window`: what this member grants the peer for the session (0: none, the peer sends as before).
-fn hello_frame(window: u32) -> Frame {
+pub(crate) fn hello_frame(window: u32) -> Frame {
     let mut p = vec![CTL_HELLO, b'C', b'F', b'C', HELLO_V2];
     p.extend_from_slice(&window.to_be_bytes());
     Frame::Data {
@@ -1453,6 +1490,27 @@ fn apply_control(
     }
 }
 
+/// The initiate engine with the end flag nobody reads (the tests that drive it on a bare duplex).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)] // the same nine settings as the engine
+async fn run_forward_initiate_engine_with(
+    engine_side: tokio::io::DuplexStream,
+    listener: Arc<TcpListener>,
+    target: String,
+    max_streams: usize,
+    idle: Duration,
+    fc_enabled: bool,
+    window: usize,
+    session_up: tokio::sync::oneshot::Receiver<()>,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    run_forward_initiate_engine_ending(
+        engine_side, listener, target, max_streams, idle, fc_enabled, window, session_up, stop,
+        EngineEnd::default(),
+    )
+    .await
+}
+
 /// The initiate engine as the tests drive it: the default session window, never stopped.
 #[cfg(test)]
 async fn run_forward_initiate_engine(
@@ -1484,7 +1542,7 @@ async fn run_forward_initiate_engine(
 /// `stop` is cancelled (the process is shutting down, see `shutdown`) it closes every new local
 /// connection at once; the streams already running go on until they end or the process exits.
 #[allow(clippy::too_many_arguments)] // the session's settings plus the duplex, listener and both signals
-async fn run_forward_initiate_engine_with(
+async fn run_forward_initiate_engine_ending(
     engine_side: tokio::io::DuplexStream,
     listener: Arc<TcpListener>,
     target: String,
@@ -1494,6 +1552,7 @@ async fn run_forward_initiate_engine_with(
     window: usize,
     session_up: tokio::sync::oneshot::Receiver<()>,
     stop: tokio_util::sync::CancellationToken,
+    end: EngineEnd,
 ) {
     let (mux_read, mux_write) = tokio::io::split(engine_side);
     let (out_tx, out_rx) = mpsc::channel::<Frame>(CHANNEL_CAP);
@@ -1542,6 +1601,9 @@ async fn run_forward_initiate_engine_with(
     let frame_fut = read_one_frame(mux_read);
     tokio::pin!(frame_fut);
 
+    // Why this engine ended the session on its own, `None` when its transport or its session side
+    // already ended it (the frame reader failed or the writer is gone): see [`EngineEnd`].
+    let mut end_reason: Option<&'static str> = Some(ENGINE_ENDED);
     loop {
         tokio::select! {
             _ = &mut session_up, if !accepting && hello_deadline.is_none() => {
@@ -1732,6 +1794,7 @@ async fn run_forward_initiate_engine_with(
                             "ct-agent channel: forward frame read failed ({:?}): {e} -- closed every forwarded stream",
                             e.kind()
                         );
+                        end_reason = None;
                         break;
                     }
                 }
@@ -1756,16 +1819,38 @@ async fn run_forward_initiate_engine_with(
                 if session_is_dead(session_send.as_ref(), &mut unacked_since) {
                     streams.abort_all();
                     eprintln!("ct-agent channel: forward session ended -- unacknowledged data and no frame from the peer for {} s (dead peer) -- closed every forwarded stream", SESSION_DEAD_AFTER.as_secs());
+                    end_reason = Some(ENGINE_DEAD_PEER);
                     break;
                 }
             }
             _ = &mut writer => {
                 streams.abort_all();
                 eprintln!("ct-agent channel: forward session write side ended -- closed every forwarded stream");
+                end_reason = None;
                 break;
             }
         }
     }
+    if let Some(reason) = end_reason {
+        end.set(reason);
+    }
+}
+
+/// The accept engine with the end flag nobody reads (the tests that drive it on a bare duplex).
+#[cfg(test)]
+async fn run_forward_accept_engine_with(
+    engine_side: tokio::io::DuplexStream,
+    allow_raw: Option<String>,
+    non_loopback_raw: Option<String>,
+    max_streams: usize,
+    idle: Duration,
+    fc_enabled: bool,
+    window: usize,
+) {
+    run_forward_accept_engine_ending(
+        engine_side, allow_raw, non_loopback_raw, max_streams, idle, fc_enabled, window, EngineEnd::default(),
+    )
+    .await
 }
 
 /// The accept engine as the tests drive it: the default session window.
@@ -1794,7 +1879,8 @@ async fn run_forward_accept_engine(
 /// policy gate and, if allowed, dial `target` and pump it. A stream uses credit flow control when
 /// the initiate side announced it with FC_ON before the Open. `window` is the session window it
 /// grants the peer ([`FORWARD_SESSION_WINDOW_ENV`]).
-async fn run_forward_accept_engine_with(
+#[allow(clippy::too_many_arguments)] // the seven settings of the engine plus the end flag
+async fn run_forward_accept_engine_ending(
     engine_side: tokio::io::DuplexStream,
     allow_raw: Option<String>,
     non_loopback_raw: Option<String>,
@@ -1802,6 +1888,7 @@ async fn run_forward_accept_engine_with(
     idle: Duration,
     fc_enabled: bool,
     window: usize,
+    end: EngineEnd,
 ) {
     let (mux_read, mux_write) = tokio::io::split(engine_side);
     let (out_tx, out_rx) = mpsc::channel::<Frame>(CHANNEL_CAP);
@@ -1840,6 +1927,9 @@ async fn run_forward_accept_engine_with(
     let frame_fut = read_one_frame(mux_read);
     tokio::pin!(frame_fut);
 
+    // Why this engine ended the session on its own, `None` when its transport or its session side
+    // already ended it (the frame reader failed or the writer is gone): see [`EngineEnd`].
+    let mut end_reason: Option<&'static str> = Some(ENGINE_ENDED);
     loop {
         tokio::select! {
             (reader, frame) = &mut frame_fut => {
@@ -1998,6 +2088,7 @@ async fn run_forward_accept_engine_with(
                             "ct-agent channel: forward frame read failed ({:?}): {e} -- closed every forwarded stream to its target",
                             e.kind()
                         );
+                        end_reason = None;
                         break;
                     }
                 }
@@ -2022,15 +2113,20 @@ async fn run_forward_accept_engine_with(
                 if session_is_dead(session_send.as_ref(), &mut unacked_since) {
                     streams.abort_all();
                     eprintln!("ct-agent channel: forward session ended -- unacknowledged data and no frame from the peer for {} s (dead peer) -- closed every forwarded stream to its target", SESSION_DEAD_AFTER.as_secs());
+                    end_reason = Some(ENGINE_DEAD_PEER);
                     break;
                 }
             }
             _ = &mut writer => {
                 streams.abort_all();
                 eprintln!("ct-agent channel: forward session write side ended -- closed every forwarded stream to its target");
+                end_reason = None;
                 break;
             }
         }
+    }
+    if let Some(reason) = end_reason {
+        end.set(reason);
     }
 }
 
