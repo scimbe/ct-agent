@@ -14579,3 +14579,187 @@ async fn verified_accept_a_full_cap_makes_the_real_initiators_dial_unreachable_n
     }
     let _ = accepter.await;
 }
+
+// --- ct-agent#502: a dead peer ends the SESSION, not only the forward engine --------------------
+//
+// The field report: after "unacknowledged data and no frame from the peer for 30 s (dead peer) --
+// closed every forwarded stream" some members stood still for minutes (6.5 min in the report)
+// before they re-dialled, and the forward port accepted nothing meanwhile. The engine returned and
+// EOF'd its end of the local duplex; to the session pump that was a clean end of its local side,
+// so it FIN'd the peer and waited for the PEER to close. A peer that is gone -- or an edge that
+// keeps its half of the relay open -- never closes, and the #314 bound only covered a local read
+// ERROR. Second half: the drain after the pump bounded only its read, not the FIN (close_notify)
+// of a TLS stream on a path that swallows packets.
+
+/// A peer that completes the Noise handshake, sends its HELLO granting a session window and then
+/// reads whatever the initiator sends -- without ever acknowledging it, and without ever closing.
+async fn unacknowledging_forward_peer(transport: tokio::io::DuplexStream, own_private: [u8; 32]) {
+    let (mut r, mut w) = tokio::io::split(transport);
+    let Ok(session) = ct_common::a2a::a2a_respond(&mut w, &mut r, &own_private).await else {
+        return;
+    };
+    let (plain_pump, plain_peer) = tokio::io::duplex(1 << 16);
+    let (mut read_frames, mut write_hello) = tokio::io::split(plain_peer);
+    tokio::spawn(async move {
+        let _ = forward_stream::hello_frame(forward_stream::SESSION_WINDOW as u32).write(&mut write_hello).await;
+        // Hold the write half: no FIN, ever.
+        std::future::pending::<()>().await;
+    });
+    tokio::spawn(async move {
+        let mut sink = [0u8; 4096];
+        while read_frames.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+    });
+    let _ = ct_common::noise::noise_pump(session, r.unsplit(w), plain_pump).await;
+    std::future::pending::<()>().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_peer_ends_the_forward_session_within_seconds_even_if_the_peer_never_closes_502() {
+    let (listener, bound) = bind_forward_listener("127.0.0.1:0".parse().unwrap()).expect("the loopback listener binds");
+    let (me, peer) = (generate_static_keypair(), generate_static_keypair());
+    let (me_priv, peer_priv, peer_pub) = (me.private, peer.private, peer.public);
+    let (my_transport, peer_transport) = tokio::io::duplex(1 << 16);
+    let silent = tokio::spawn(unacknowledging_forward_peer(peer_transport, peer_priv));
+    let local = forward_stream::forward_initiate_on_with(
+        listener,
+        "127.0.0.1:9".to_string(),
+        forward_stream::DEFAULT_MAX_STREAMS,
+        Duration::from_secs(forward_stream::DEFAULT_IDLE_SECS),
+        true,
+    );
+    let (r, w) = tokio::io::split(my_transport);
+    let session = tokio::spawn(async move {
+        run_channel_session_on_stream(w, r, ChannelRole::Initiate, &me_priv, &peer_pub, local).await
+    });
+    // Traffic: one local connection that writes, so data waits for an acknowledgement that never comes.
+    let mut client = tokio::net::TcpStream::connect(bound).await.expect("the forward port accepts");
+    let started = tokio::time::Instant::now();
+    client.write_all(&[7u8; 4096]).await.expect("the client writes");
+    let ended = tokio::time::timeout(Duration::from_secs(60), session).await;
+    let after = started.elapsed();
+    silent.abort();
+    let err = ended
+        .expect("the session must return after the dead peer, not wait for a peer that never closes")
+        .expect("the session task did not panic")
+        .expect_err("a session the engine ended on a dead peer is not a clean end");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    assert!(err.to_string().contains("dead peer"), "{err}");
+    // detection (the 3 s of the test build plus one quarter-step of the check) + the grace of #314
+    // + its drain: seconds, not the minutes the peer or the transport would have taken.
+    let bound = forward_stream::SESSION_DEAD_AFTER * 2 + LOCAL_FAILURE_GRACE + LOCAL_FAILURE_DRAIN;
+    assert!(after <= bound, "ended after {after:?}, bound {bound:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forward_initiator_dials_again_within_seconds_after_a_dead_peer_502() {
+    // The whole loop: the first session pairs with a peer that never acknowledges and never
+    // closes; the second admission must come soon after the dead-peer line, on a listener that
+    // stayed bound the whole time.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (listener, bound) = bind_forward_listener("127.0.0.1:0".parse().unwrap()).expect("the loopback listener binds");
+    let admissions = std::sync::Arc::new(AtomicUsize::new(0));
+    let peers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (counted, held) = (admissions.clone(), peers.clone());
+    let admit = move |local: LocalDuplex| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let (a, b) = (generate_static_keypair(), generate_static_keypair());
+        let (a_priv, b_priv, b_pub) = (a.private, b.private, b.public);
+        let (a_transport, b_transport) = tokio::io::duplex(1 << 16);
+        held.lock()
+            .unwrap()
+            .push(tokio::spawn(unacknowledging_forward_peer(b_transport, b_priv)).abort_handle());
+        async move {
+            let (ar, aw) = tokio::io::split(a_transport);
+            run_channel_session_on_stream(aw, ar, ChannelRole::Initiate, &a_priv, &b_pub, local).await
+        }
+    };
+    let looping = tokio::spawn(run_forward_initiate_reconnect_loop(
+        listener,
+        "127.0.0.1:9".to_string(),
+        forward_stream::DEFAULT_MAX_STREAMS,
+        Duration::from_secs(forward_stream::DEFAULT_IDLE_SECS),
+        crate::codec::now_unix() + 3600,
+        OnOwnGrantEnd::Exit,
+        admit,
+        |_: &io::Error| false,
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut client = tokio::net::TcpStream::connect(bound).await.expect("the forward port accepts");
+    client.write_all(&[7u8; 4096]).await.expect("the client writes");
+    let started = tokio::time::Instant::now();
+    let bound_s = forward_stream::SESSION_DEAD_AFTER * 2
+        + LOCAL_FAILURE_GRACE
+        + LOCAL_FAILURE_DRAIN
+        + forward_stream::FORWARD_RECONNECT_MIN
+        + Duration::from_secs(1);
+    while admissions.load(Ordering::SeqCst) < 2 && started.elapsed() < bound_s * 4 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after = started.elapsed();
+    assert!(admissions.load(Ordering::SeqCst) >= 2, "no second admission after {after:?}: the session lingered");
+    assert!(after <= bound_s, "the second admission came after {after:?}, bound {bound_s:?}");
+    assert!(!looping.is_finished(), "a dead peer is no grant end: the forward keeps going");
+    looping.abort();
+    for peer in peers.lock().unwrap().iter() {
+        peer.abort();
+    }
+}
+
+/// A write half whose FIN never completes (the kernel's send buffer holds data that no path
+/// acknowledges) and a read half that never ends.
+struct StuckFin;
+
+impl tokio::io::AsyncWrite for StuckFin {
+    fn poll_write(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, b: &[u8]) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Ready(Ok(b.len()))
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Pending
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl tokio::io::AsyncRead for StuckFin {
+    fn poll_read(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, _: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_drain_after_a_session_is_bounded_even_if_the_fin_cannot_be_sent_502() {
+    let (mut send, mut recv) = (StuckFin, StuckFin);
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(
+        LOCAL_FAILURE_DRAIN + Duration::from_secs(1),
+        graceful_stream_drain(&mut send, &mut recv, LOCAL_FAILURE_DRAIN),
+    )
+    .await
+    .expect("the drain must give up after its bound, whether the FIN or the read is what stands still");
+    assert!(started.elapsed() <= LOCAL_FAILURE_DRAIN + Duration::from_millis(100));
+}
+
+#[tokio::test]
+async fn a_local_duplex_reports_the_end_its_engine_chose_as_an_error_only_502() {
+    use forward_stream::EngineEnd;
+    for (reason, expect_err) in [(None, false), (Some("dead peer: test"), true)] {
+        let (session_side, engine_side) = tokio::io::duplex(64);
+        let end = EngineEnd::default();
+        if let Some(r) = reason {
+            end.set(r);
+        }
+        let mut local = LocalDuplex::from(session_side).with_engine_end(end);
+        drop(engine_side);
+        let mut buf = [0u8; 8];
+        let read = local.read(&mut buf).await;
+        match (expect_err, read) {
+            (false, Ok(0)) => {}
+            (true, Err(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                assert!(e.to_string().contains("dead peer"), "{e}");
+            }
+            (_, other) => panic!("reason {reason:?}: {other:?}"),
+        }
+    }
+}

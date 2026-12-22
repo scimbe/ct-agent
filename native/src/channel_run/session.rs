@@ -330,8 +330,15 @@ where
     R: AsyncRead + Unpin,
 {
     use tokio::io::AsyncWriteExt;
-    let _ = send.shutdown().await;
-    let _ = tokio::time::timeout(timeout, tokio::io::copy(recv, &mut tokio::io::sink())).await;
+    // ct-agent#502: the bound covers the FIN as well. `shutdown()` of a TLS stream flushes its
+    // close_notify, and over a path that swallows packets that flush cannot complete -- the
+    // kernel's send buffer holds the unacknowledged data -- so it waited, unbounded, for the TCP
+    // retransmission limit (minutes), long after the session was over and its peer given up on.
+    let _ = tokio::time::timeout(timeout, async {
+        let _ = send.shutdown().await;
+        let _ = tokio::io::copy(recv, &mut tokio::io::sink()).await;
+    })
+    .await;
 }
 
 /// The transport-agnostic core of [`run_channel_session`] (#106 relay-leg-443): run one
