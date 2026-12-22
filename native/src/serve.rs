@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 
-use crate::reconnect::{Backoff, ReconnectPolicy, Retry};
+use crate::reconnect::{Backoff, ReconnectPolicy, Retry, EDGE_RESTARTING_CLOSE_CODE};
 use rustls::pki_types::CertificateDer;
 use tokio::io::{
     copy_bidirectional, join, split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf,
@@ -2300,6 +2300,17 @@ pub async fn run_agent(
                     crate::events::REGISTRATION_FAILED,
                     serde_json::json!({ "error": format!("edge dial failed: {e}") }),
                 );
+                // ct-agent#504: the edge announced a restart a moment ago. It is coming back
+                // on the same address, so a failed dial is "not up yet": wait the short
+                // restart interval and dial QUIC again, instead of leaving for the MASQUE or
+                // TLS-TCP fallback (whose reprobe would then decide when QUIC is tried next).
+                if policy.in_restart_window(tokio::time::Instant::now()) {
+                    if let Retry::After(d) = policy.after_failure(rand::random::<f64>()) {
+                        crate::status::note_reconnect();
+                        tokio::time::sleep(d).await;
+                        continue;
+                    }
+                }
                 match try_dial_via_masque(config, edge_cert.clone()).await {
                     Some(conn) => {
                         eprintln!(
@@ -2375,6 +2386,8 @@ pub async fn run_agent(
                     serde_json::json!({ "error": format!("registration failed: {e}") }),
                 );
                 crate::status::note_reconnect();
+                // ct-agent#504: the edge may announce its restart while we are registering.
+                policy.after_close(conn.close_reason().as_ref(), tokio::time::Instant::now());
                 match policy.after_failure(rand::random::<f64>()) {
                     Retry::After(d) => {
                         tokio::time::sleep(d).await;
@@ -2445,9 +2458,16 @@ pub async fn run_agent(
         // CADS-Tunnel#799: a session this short after a dial that worked is a flap;
         // the next fallback stint probes less eagerly and wants two answers.
         quic_flaps = next_quic_flaps(quic_flaps, session_started.elapsed());
-        eprintln!("ct-agent: edge connection dropped; reconnecting");
-        let reason = conn
-            .close_reason()
+        let close = conn.close_reason();
+        // ct-agent#504: an edge that closes with its restart code is back shortly; drop the
+        // backoff and retry fast for a while (see `ReconnectPolicy::after_close`).
+        let edge_restarting = policy.after_close(close.as_ref(), tokio::time::Instant::now());
+        if edge_restarting {
+            eprintln!("ct-agent: edge is restarting (close code {EDGE_RESTARTING_CLOSE_CODE}); reconnecting");
+        } else {
+            eprintln!("ct-agent: edge connection dropped; reconnecting");
+        }
+        let reason = close
             .map(|e| e.to_string())
             .unwrap_or_else(|| "edge connection dropped".to_string());
         crate::status::set_registered(None);
@@ -6266,6 +6286,60 @@ mod tests {
         );
         agent.abort();
         edge.abort();
+    }
+
+    /// ct-agent#504: the edge closes the agent's connection with its restart code and is not
+    /// reachable for a while (its listener comes back only after the first redial timed out).
+    /// Inside the restart window a failed dial is retried on QUIC after about a second -- the
+    /// agent must not leave for the TLS-TCP fallback, whose reprobe would only try QUIC again
+    /// after 30 s. Real time, about 8 s.
+    #[tokio::test]
+    async fn run_agent_keeps_redialling_quic_after_the_edge_announced_its_restart_504() {
+        use ct_edge::serve::register_agent;
+        use ct_edge::state::EdgeState;
+        use ct_edge::transport::build_server_endpoint_with_cert;
+        use quinn::Connection;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let (server, cert) = build_server_endpoint_with_cert().expect("edge");
+        let addr = server.local_addr().unwrap();
+        let state = Arc::new(EdgeState::<Connection>::new());
+        let regs = Arc::new(AtomicUsize::new(0));
+
+        let (state_e, regs_e) = (state.clone(), regs.clone());
+        let edge = tokio::spawn(async move {
+            let c1 = server.accept().await.unwrap().await.unwrap();
+            register_agent(&c1, &state_e).await.unwrap();
+            regs_e.fetch_add(1, SeqCst);
+            c1.close(EDGE_RESTARTING_CLOSE_CODE.into(), b"edge restarting");
+            // The new edge process is not listening yet: the agent's next dial runs into its
+            // 5 s timeout.
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            loop {
+                let Ok(c2) = server.accept().await.unwrap().await else { continue };
+                if register_agent(&c2, &state_e).await.is_ok() {
+                    regs_e.fetch_add(1, SeqCst);
+                    c2.closed().await;
+                    break;
+                }
+            }
+        });
+
+        let cfg = AgentConfig::parse(&addr.to_string(), "127.0.0.1:9").unwrap();
+        let agent = tokio::spawn(async move {
+            let (gate, _) = local_auth::LocalAuthGate::from_env(None, |_| None).unwrap();
+            let _ = run_agent(&cfg, cert, RoutingToken([4u8; 32]), Arc::new(vec![[0u8; 32]]), Arc::new(gate), None).await;
+        });
+
+        let back = tokio::time::timeout(Duration::from_secs(20), async {
+            while regs.load(SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        agent.abort();
+        edge.abort();
+        assert!(back.is_ok(), "the agent re-registered over QUIC within the restart window");
     }
 
     /// #245 review: pins re-resolution at the place it has to happen -- inside the reconnect
