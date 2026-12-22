@@ -206,6 +206,29 @@ expect_refused "with the Ed25519 check skipped the hybrid signature still decide
 hybrid_install "$m/hybrid" CT_AGENT_UPDATE_SKIP_VERIFY=1
 expect_installed "with the Ed25519 check skipped a release of the pinned hybrid key installs" good
 
+# No usable OpenSSL 3 (ct-agent#349): a release with a hybrid manifest is still held to the hybrid
+# signature (above); a classic release (no hybrid manifest) would be left with the same-origin
+# checksum alone and is refused, unless CT_AGENT_UPDATE_SKIP_VERIFY is explicitly truthy.
+noossl="$(mktemp -d)"
+printf '#!/bin/sh\nexit 1\n' > "$noossl/openssl"; chmod +x "$noossl/openssl"
+NOOSSL_PATH="$noossl:$PATH"
+run_install "$m/good" PATH="$NOOSSL_PATH"
+expect_refused "a classic release without OpenSSL 3 is refused (no checksum-only fallback)" "CT_AGENT_UPDATE_SKIP_VERIFY=1"
+for off in 0 false no off YES ""; do
+  run_install "$m/good" PATH="$NOOSSL_PATH" CT_AGENT_UPDATE_SKIP_VERIFY="$off"
+  expect_refused "CT_AGENT_UPDATE_SKIP_VERIFY='$off' is not an opt-out" "could not be verified"
+done
+for on in 1 true yes on; do
+  run_install "$m/good" PATH="$NOOSSL_PATH" CT_AGENT_UPDATE_SKIP_VERIFY="$on"
+  expect_installed "CT_AGENT_UPDATE_SKIP_VERIFY='$on' installs on the checksum alone" good
+  printf '%s' "$out" | grep -qF "Ed25519 release signature NOT verified" || { echo "FAIL: no warning for the opt-out '$on': $out" >&2; fail=1; }
+done
+hybrid_install "$m/hybrid" PATH="$NOOSSL_PATH"
+expect_installed "without OpenSSL 3 a release with a hybrid manifest still installs on the hybrid signature" good
+hybrid_install "$m/selfsigned" PATH="$NOOSSL_PATH"
+expect_refused "without OpenSSL 3 a hybrid manifest of another key is still refused" "hybrid release signature does not verify"
+rm -rf "$noossl"
+
 # An installed ct-agent as the checker (CT_AGENT_BIN: a built ct-agent).
 agent="${CT_AGENT_BIN:-}"
 if [ -n "$agent" ] && [ -x "$agent" ]; then

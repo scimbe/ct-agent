@@ -295,8 +295,10 @@ function Get-ReleaseText([string]$url) {
 #     below, run with Python 3) or by a ct-agent already on this machine
 #     ($env:CT_AGENT_VERIFIER) -- never by the file that was just downloaded. Without a
 #     checker the install is refused: there is no "checksum only".
-#     $env:CT_AGENT_ALLOW_CLASSIC_RELEASE = '1' installs a release from before the hybrid
-#     signature on its checksum.
+#     $env:CT_AGENT_ALLOW_CLASSIC_RELEASE = '1' (or true/yes/on; "0" is not set) installs a
+#     release from before the hybrid signature, but only if its Ed25519 release-manifest.json
+#     verifies (OpenSSL >= 3, on PATH or Git for Windows'); without one, or with a failing
+#     signature, it is refused unless $env:CT_AGENT_UPDATE_SKIP_VERIFY is truthy as well.
 $ReleaseHybridPubkeys = '01b6f74cea93e9e515708cc932051f9e553db9871135b79bc11c59792cc8f600acb54bf921da5da03c13f652104756d256d2fa751574f01a09b1c1a20dafec7d82ea243507c153036c858e0d61030ce684719f6b1f6ac60fac9c13ada4d021dfbd5573e22af3e03dc7a0b37752afcd44d3514c8f3f3652a96a881a843dd2b47227863da4cab05f777afb45daae47ae33235877ab2888d34be6c40b28c1ea2f4931331165e438d7ae4b88b443c44fd991f7c2946e3ee172bb043d60c87878b51fddb40e9fa428b65f68d7f2b54d58577bff871c085d6a688684a24162274a9f82e5cea5e2a639db5ca48627111de651f3e6e83199a1940a3e64a8a0219c7ccbef3e73278b5d36abda9b9e3c9fd9a2a510b7cc9dc2758569688f03956f03099aef3a3c047dbb165870c5900651ac873d8d80d159a4ba406af5a39cf05203075d7890b4e4a40853d1abc1d3f1021c4f7ceccaced8392b81ff73d45a70d17371bdea4db41522e55f71216b1b794f2eab4be6f1f96e72a92d71c646bc0761b7b47a8b62289e3bfe962d763c8b85eea5a936869446b18ae75306e2fe5be39b4c5ad4f994467b1a0e775cf1824a44dd2c083e7e1e916ccd4dc9753f9002d99c1a035ec0383f3a5d7f25605c16a4a88f58734a5e1f51f491dcd34141aea037fa7cec577daa4a962203220509fa3d231ae4aa3fdbad1b4cc6a2579c6bf184571af636b9f793fcd6bfe2ebf28835e83cdf20e59e0bf468a252154e0ba8bca9bedacba5bf781c5676aaef7738a971cac20154d4083b556061e44afa54a8488632fe560c061f07ed3c83408afd4bc4078f0288560e79db4e21fe3e1b34826f9357464cd5cf6f53b0ebbdc59ff643dd5a8c357119bbad90af027efaab286317eb7ad99121107a7d08e4a1cc14ba65290a2770eed8346cca7fca74c7fce8c405fc65b02169531e3533fc5d99caeeffe47e4a81719cf1df6f6e58d988d7f1a3a295f7c431ed6893978e5145e7b416178328ca1e94b9af7d201c04bdbf3baa4faf8257a8c2137bd216272eb0c1fb9409129bd2c69451f9947e4342ba4cfd64d76f8edccba23b83df8d2bb55fd53ee246bbc35849b02606cd957111a9828785220e94218c24502548a820563e83dcdf75c3b5ffed61ba3e541c946babc4413a14a75866446e67926725a94ab1c7b8290ad0c0eb59c7b8089ae3f30eac9db072659f95767f1b85eee16237b15d673d514376b7a0b6a734d37ea4d657d8b59dddb7e1fbdb035139cb97ff0bd887a45e87523a1f103a1c4239771df933499535009df37d8cbdf2f619baef6647fae7d092623ce301586d9fe63afbd46a16bc27bc194fb81f814253500c3836ad513cf207e1a96e17b98fe853daaf990eae5847ce0360294faf71a698e4cfc971f79ca0ef3a40df8d87e7d43e85f9d386ff51799198523ae6b7ff69be9ceeebfb13f5624881cd1e3df8f61737238b81a947736d068fee58061dc3760f3157f4c3ae5e705563b4748c87a2227313d379f3e279641b98909f308d386158d6c52c01beffad43f2fdb6ae87fc80254ab64fb8010c25b539ee54d0280608f54b2d2880cdf2aa26fefc60164538a8ede413ac421c0d1dedfa2d773e3eb1e2eed9bd698c71773e8606c1ab7c11e23a6fe200023c7ff74a4748b847c5f5742de5e14e9c41fc1ecfb3bf30f57ac7604ca171f7654a7b46c0e3fc139eb2f6e9d81b71510bca9f0d462daa88b286eeb197e29c226f666d7a5e49c47c12e11237ffaa3b3248ccb3f2855425c44eff4a20023a5033e7d081791cf258fc194a55d8c186958480407d88f8015fc55c2a31846cacace60fb44340333e8b78028adbaff6112029145dc096d8f6cb3929c9fa97b02db0ac7f27a9e6771e4d86f38fa3798168cd72da2be0e2d7514777974f2533edb1027c2bfb1b78b670f522f8d5066b1504444d97cbccc2ae7ef8fbc7c33270f7f5f0f693f960e39aa70f95755443a467c721b260ac15dc85c3789248a78d3e6a2f014463dda402724fcd5e3910ec1108ae11fd4e5cfd2b95918c387dbcf56f99e04b81cf00afedd61762b9759a32ed8d4974e19e9f108f2d7404e804b428769212b56193c505661464f949090d679890e6383a95701e042b6429dca6b9cbcc15f8484a2c1b70f3df708e8e170e678b5c29ee6efa6c117a755cc36e0b9eb32dcd4240f92b6aaef290310ab558dd5e779329fd6d3328ce4d9ae5a9c5e8548b7b2b9d94c55a7bb0c718c1a035d55d45d189f05c8601197da9a8a5f8b7d3a56610908d2f60d965310b338075fd18c721a80a1cf4955b705a335a37916531e94c321d77b940abf29bfdda20a0d718f0124ad03f511afa70d924d4835b9bdab7232edbc26666f5b50149adc3cb56b9786462ae7181739b2f144b6607147b8c19cb98a831c71d63a07fad8c3f8b1ed9423aa0e25fcf6897fb5cc5c76128fc89a6198dd001dc42821829a3a5718785798831a1278de7c77c7b8058e8c39928418bb0fd7f0d4e7c355697eed2f461a88ab1e5ca3e820578de1c4f9a63683b9e8e9c924adbec1dd8c73bf661fd9c12ee01bc8010ce423a9f26f78544a11fd5bd763aaaadaf04bdadd1cd3a1e899db0693601c9d676cd63867c8034dc5ca705656532e10bb45bc081f4d70084b11641fe946320dda232cecb52dd9e017b6bf7de6a400a1a07562e09a70f4fcfc59ae6c75487353a1341c787983aa17968a79c0bdf075ae0ad90b350dc1648af3d10d1b71bb31eeffb93b1a6b94c083958a005c633aec19b0c2ef763a66f0a6cfbfa7c8f7d01a3b13f4da59a'
 # The one release from before the hybrid signature, v0.8.1, by the SHA-256 of its assets:
 # without a hybrid manifest only these files install.
@@ -645,6 +647,88 @@ function Find-Python {
   return $null
 }
 
+# The same truthy values as setup.sh: exactly 1, true, yes, on (lower case, as there).
+# "0", "false", "YES" and empty are NOT set.
+function Test-Truthy([string]$value) {
+  return ($value -cmatch '^(1|true|yes|on)$')
+}
+
+# The Ed25519 release key, the same one setup.sh and native/src/self_update.rs pin (hex, a
+# space-separated list during a rotation). Only $env:CT_AGENT_RELEASE_PUBKEY replaces it, never
+# anything the release base serves.
+$ReleaseEd25519Pubkeys = '73706122db4e9186743ab3aabdf55d80ecf7f08ddc6c5243c9887f7d9bcc9a78'
+
+# An OpenSSL >= 3 that can check a raw Ed25519 signature (`pkeyutl -rawin`): on PATH, or the one
+# Git for Windows bundles. $null if there is none.
+function Find-OpenSsl {
+  $candidates = @()
+  $onPath = Get-Command openssl -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($onPath) { $candidates += $onPath.Source }
+  foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
+    if (-not $pf) { continue }
+    foreach ($rel in @('Git\usr\bin\openssl.exe', 'Git\mingw64\bin\openssl.exe', 'Programs\Git\usr\bin\openssl.exe', 'Programs\Git\mingw64\bin\openssl.exe')) {
+      $c = Join-Path $pf $rel
+      if (Test-Path -LiteralPath $c) { $candidates += $c }
+    }
+  }
+  foreach ($c in $candidates) {
+    try {
+      $help = (& $c pkeyutl -help 2>&1 | Out-String)
+      if ($help -match '-rawin') { return $c }
+    } catch { }
+  }
+  return $null
+}
+
+# Verify the signed release-manifest.json the way setup.sh does: release-manifest.sig (base64) is an
+# Ed25519 signature over the manifest bytes under a pinned key, and the manifest lists this asset
+# with this digest (and, for a named release, this tag). Returns 'ok', 'unavailable' (no usable
+# OpenSSL) or 'failed: <reason>'. Nothing from the release base is trusted for the key.
+function Test-ReleaseManifestEd25519([string]$asset, [string]$digest) {
+  $openssl = Find-OpenSsl
+  if (-not $openssl) { return 'unavailable' }
+  $manifest = Get-ReleaseText "$ReleaseBase/release-manifest.json"
+  if (-not $manifest) { return 'failed: the release publishes no release-manifest.json' }
+  $sigText = Get-ReleaseText "$ReleaseBase/release-manifest.sig"
+  if (-not $sigText) { return 'failed: the release publishes no release-manifest.sig' }
+  try { $sigBytes = [System.Convert]::FromBase64String($sigText.Trim()) } catch { return 'failed: release-manifest.sig is not base64' }
+  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ct-agent-setup-" + [System.Guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $tmp | Out-Null
+  try {
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $manifestPath = Join-Path $tmp 'manifest'
+    $sigPath = Join-Path $tmp 'sig'
+    [System.IO.File]::WriteAllText($manifestPath, $manifest, $utf8)
+    [System.IO.File]::WriteAllBytes($sigPath, $sigBytes)
+    $keys = if ($env:CT_AGENT_RELEASE_PUBKEY) { $env:CT_AGENT_RELEASE_PUBKEY } else { $ReleaseEd25519Pubkeys }
+    $verified = $false
+    foreach ($key in @($keys -split '\s+' | Where-Object { $_ })) {
+      if ($key -notmatch '^[0-9a-fA-F]{64}$') { continue }
+      # SubjectPublicKeyInfo of a raw ed25519 key: the fixed 12-byte DER prefix, then the key.
+      $hex = '302a300506032b6570032100' + $key
+      $der = [byte[]]::new($hex.Length / 2)
+      for ($i = 0; $i -lt $der.Length; $i++) { $der[$i] = [System.Convert]::ToByte($hex.Substring(2 * $i, 2), 16) }
+      $derPath = Join-Path $tmp 'pub.der'
+      $pemPath = Join-Path $tmp 'pub.pem'
+      [System.IO.File]::WriteAllBytes($derPath, $der)
+      & $openssl pkey -pubin -inform DER -in $derPath -out $pemPath 2>&1 | Out-Null
+      if ($LASTEXITCODE -ne 0) { continue }
+      & $openssl pkeyutl -verify -pubin -inkey $pemPath -rawin -in $manifestPath -sigfile $sigPath 2>&1 | Out-Null
+      if ($LASTEXITCODE -eq 0) { $verified = $true; break }
+    }
+    if (-not $verified) { return 'failed: release-manifest.json does not verify against the pinned release key' }
+    if (-not $manifest.Contains("`"$asset`":`"$($digest.ToLowerInvariant())`"")) {
+      return "failed: the signed release-manifest.json does not list $asset with this digest"
+    }
+    if ($script:Version -and -not $manifest.Contains("`"tag`":`"v$($script:Version)`"")) {
+      return "failed: the signed release-manifest.json is not the one of release v$($script:Version)"
+    }
+    return 'ok'
+  } finally {
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+  }
+}
+
 function Install-Binary {
   $asset = "ct-agent-windows-$($script:Arch).exe"
   $url = "$ReleaseBase/$asset"
@@ -729,8 +813,25 @@ function Install-Binary {
     Ok "hybrid release signature verified (Ed25519 and ML-DSA-65, by $checkedBy)"
   } elseif ($PreHybridSha256[$asset] -and ($PreHybridSha256[$asset] -eq $expected.ToLowerInvariant())) {
     Ok "release v0.8.1, from before the hybrid signature: this file is the one this script pins by SHA-256"
-  } elseif ($env:CT_AGENT_ALLOW_CLASSIC_RELEASE -in @('1', 'true', 'yes', 'on')) {
-    Warn "this release has no hybrid manifest: installed on its checksum alone (CT_AGENT_ALLOW_CLASSIC_RELEASE)"
+  } elseif (Test-Truthy $env:CT_AGENT_ALLOW_CLASSIC_RELEASE) {
+    # A release from before the hybrid signature has only the Ed25519 manifest, and the .sha256
+    # next to the binary comes from the same place as the binary: it is not authenticity. So the
+    # signed manifest is verified here (OpenSSL >= 3, as setup.sh does); with no OpenSSL the
+    # install is refused unless CT_AGENT_UPDATE_SKIP_VERIFY is set (ct-agent#349).
+    if (Test-Truthy $env:CT_AGENT_UPDATE_SKIP_VERIFY) {
+      Warn "CT_AGENT_UPDATE_SKIP_VERIFY is set: Ed25519 release signature NOT verified; this release has no hybrid manifest: installed on its checksum alone"
+    } else {
+      $ed = Test-ReleaseManifestEd25519 $asset $expected
+      if ($ed -eq 'ok') {
+        Ok "release signature verified (Ed25519; this release has no hybrid manifest)"
+      } elseif ($ed -eq 'unavailable') {
+        Remove-Item $download -ErrorAction SilentlyContinue
+        Die "this release has no hybrid manifest and its Ed25519 signature cannot be verified here: no OpenSSL >= 3 found (PATH, or the one of Git for Windows) -- refusing to install $asset. Install Git for Windows or OpenSSL 3, or set CT_AGENT_UPDATE_SKIP_VERIFY=1 to accept the checksum alone"
+      } else {
+        Remove-Item $download -ErrorAction SilentlyContinue
+        Die "$($ed -replace '^failed: ', '') -- refusing to install $asset"
+      }
+    }
   } else {
     Remove-Item $download -ErrorAction SilentlyContinue
     Die "the release publishes no release-manifest.hybrid (Ed25519 and ML-DSA-65 signature) -- refusing to install $asset. Without it only v0.8.1 installs (pinned by SHA-256); a private mirror of an older build needs CT_AGENT_ALLOW_CLASSIC_RELEASE=1"
