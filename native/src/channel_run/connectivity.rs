@@ -1321,6 +1321,24 @@ pub(crate) async fn dial_relay_preferring_direct(
     crate::transport::build_channel_dialer()?.connect(fallback, "localhost")?.await.map_err(BoxError::from)
 }
 
+/// One relay dial of a DCUtR join attempt (ct-agent#360): [`dial_relay_preferring_direct`]
+/// with the relay address as the [`JoinRefresher`] knows it NOW (`cfg.relay_addr_known()`),
+/// not the one resolved at startup, so each attempt of [`run_dcutr_join_loop`] follows a moved
+/// edge. A failed dial asks `refresh` for a new lookup round before the loop's next attempt.
+/// `direct` is `cfg.relay_direct_known()` on the relay-gate path, `None` on the circuit path.
+pub(crate) async fn dial_relay_for_attempt(
+    cfg: &ChannelJoinCliConfig,
+    direct: Option<SocketAddr>,
+    refresh: Option<&JoinRefresher>,
+    timeout: std::time::Duration,
+) -> Result<Connection, BoxError> {
+    let dialed = dial_relay_preferring_direct(direct, cfg.relay_addr_known(), timeout).await;
+    if dialed.is_err() {
+        JoinRefresher::kick_opt(refresh);
+    }
+    dialed
+}
+
 /// #248: what a relay-gate/circuit-relay DCUtR join loop should do after one attempt,
 /// given whether it succeeded, whether this member is a persistent `--serve`, and the
 /// one-shot retry budget already spent. Pure decision core, extracted from the two live

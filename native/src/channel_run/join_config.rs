@@ -22,7 +22,8 @@ pub struct ChannelJoinCliConfig {
     /// The raw, trimmed `CT_CHANNEL_BROKER` value `broker_addr` was resolved from (a host:port
     /// name or an IP:port literal) -- kept alongside the resolved address so a later join
     /// attempt can re-resolve a hostname instead of being stuck with the address learned at
-    /// startup. Not yet read outside `from_lookup` and the tests (AUF-20261006-061).
+    /// startup: every join loop reads [`Self::broker_addr_known`] / the ladders through
+    /// [`ladder_known`] per attempt, and a [`JoinRefresher`] keeps the name fresh (ct-agent#360).
     pub broker_raw: String,
     /// Edge relay endpoint used on direct-dial failure (`CT_CHANNEL_RELAY`).
     pub relay_addr: SocketAddr,
@@ -86,6 +87,9 @@ pub struct ChannelJoinCliConfig {
     /// `circuit_relay` (a directly-dialable relay multiaddr, kept for the nat-lab test rig) —
     /// [`join_via_relay_gate_dcutr`] is used instead of [`join_via_relay_dcutr`].
     pub relay_gate_addr: Option<SocketAddr>,
+    /// The raw, trimmed `CT_CHANNEL_RELAY_GATE` value `relay_gate_addr` was resolved from
+    /// (`None` when unset/empty) -- same purpose as `broker_raw` (ct-agent#360).
+    pub relay_gate_raw: Option<String>,
     /// The trust anchor (DER) for the `:443` relay-gate TLS-TCP dial (`CT_CHANNEL_RELAY_GATE_CERT`,
     /// hex) — required alongside `relay_gate_addr`, same treatment as `front_door_cert`.
     pub relay_gate_cert: Option<CertificateDer<'static>>,
@@ -121,6 +125,9 @@ pub struct ChannelJoinCliConfig {
     /// first (bounded timeout), falling through to `relay_addr` only on failure — see
     /// [`dial_relay_preferring_direct`].
     pub relay_addr_direct: Option<SocketAddr>,
+    /// The raw, trimmed `CT_CHANNEL_RELAY_DIRECT` value `relay_addr_direct` was resolved from
+    /// (`None` when unset/empty) -- same purpose as `broker_raw` (ct-agent#360).
+    pub relay_direct_raw: Option<String>,
     /// #16 escape hatch, channel-path counterpart of `CT_AGENT_REGISTER_TCP_ONLY`:
     /// when true (`CT_CHANNEL_FRONT_DOOR_ONLY`), the broker/relay dial ladders skip
     /// the direct QUIC rung entirely and dial the `:443` front door exclusively —
@@ -139,10 +146,9 @@ pub struct ChannelJoinCliConfig {
     /// [`crate::channel_run::service_calls::call_persistent_enabled_from`]. Has no effect outside
     /// persistent CALL_SERVICE mode.
     pub call_reconnect: bool,
-    /// The resolver `join_addr_for_attempt`/`join_addr_now` use to re-resolve `broker_raw`/
-    /// `relay_raw` on a later join attempt -- `resolve_socket_addr` in `from_lookup`, a plain
-    /// fn pointer (not a closure) so the field stays `Copy`-free but trivially constructible in
-    /// tests. Not yet read outside the tests (AUF-20261006-061).
+    /// The resolver the [`JoinRefresher`] uses to re-resolve `broker_raw`/`relay_raw`/... in the
+    /// background -- `resolve_socket_addr` in `from_lookup`, a plain fn pointer (not a closure)
+    /// so the field stays `Copy`-free but trivially constructible (and replaceable) in tests.
     pub join_resolve: fn(&str) -> Result<SocketAddr, String>,
     /// #292, `CT_CHANNEL_PEER_PIN` (opt-in; `None` = the hub semantics of ADR-0020): the partner
     /// this endpoint is bound to. Every admitted peer it does not name is refused before any I/O
@@ -572,15 +578,86 @@ impl JoinRefresher {
     pub(crate) fn kick(&self) {
         self.kick.notify_one();
     }
+
+    /// [`Self::kick`] for a loop whose refresher may not exist (every name an IP literal).
+    pub(crate) fn kick_opt(refresh: Option<&Self>) {
+        if let Some(refresh) = refresh {
+            refresh.kick();
+        }
+    }
 }
 
 impl Drop for JoinRefresher {
     fn drop(&mut self) {
-        eprintln!("ct-agent channel: join address refresher ended (its serve member is gone)");
+        eprintln!("ct-agent channel: join address refresher ended (the member it served is gone)");
     }
 }
 
 impl ChannelJoinCliConfig {
+    /// The broker address to dial NOW (ct-agent#360): the address the [`JoinRefresher`] learned
+    /// last for `broker_raw`, else the one resolved at startup. A lookup -- never waits for DNS.
+    pub(crate) fn broker_addr_known(&self) -> SocketAddr {
+        join_addr_known(&self.broker_raw, self.broker_addr)
+    }
+
+    /// The relay address to dial NOW; see [`Self::broker_addr_known`].
+    pub(crate) fn relay_addr_known(&self) -> SocketAddr {
+        join_addr_known(&self.relay_raw, self.relay_addr)
+    }
+
+    /// `CT_CHANNEL_RELAY_DIRECT` to dial NOW; see [`Self::broker_addr_known`].
+    pub(crate) fn relay_direct_known(&self) -> Option<SocketAddr> {
+        self.relay_addr_direct
+            .map(|start| self.relay_direct_raw.as_deref().map_or(start, |raw| join_addr_known(raw, start)))
+    }
+
+    /// `CT_CHANNEL_RELAY_GATE` to dial NOW; see [`Self::broker_addr_known`].
+    pub(crate) fn relay_gate_known(&self) -> Option<SocketAddr> {
+        self.relay_gate_addr
+            .map(|start| self.relay_gate_raw.as_deref().map_or(start, |raw| join_addr_known(raw, start)))
+    }
+
+    /// The `(raw name, start address)` pairs the broker-admission loops dial (serve, forward
+    /// initiate, persistent call): with a front-door cert the names behind both ladders, else
+    /// the plain broker and relay names (the QUIC-only path dials `broker_addr`/`relay_addr`).
+    pub(crate) fn join_refresh_names(&self) -> Vec<(String, SocketAddr)> {
+        if self.front_door_cert.is_some() {
+            let fd = self.front_door_raw.as_deref();
+            let mut names = ladder_names(&self.broker_ladder(), &self.broker_raw, fd);
+            names.extend(ladder_names(&self.relay_ladder(), &self.relay_raw, fd));
+            names
+        } else {
+            vec![
+                (self.broker_raw.clone(), self.broker_addr),
+                (self.relay_raw.clone(), self.relay_addr),
+            ]
+        }
+    }
+
+    /// The names the relay-only DCUtR join loops dial: the relay, `CT_CHANNEL_RELAY_DIRECT` and
+    /// `CT_CHANNEL_RELAY_GATE` (the circuit-relay multiaddr is not a `host:port` and is left alone).
+    pub(crate) fn dcutr_refresh_names(&self) -> Vec<(String, SocketAddr)> {
+        let mut names = vec![(self.relay_raw.clone(), self.relay_addr)];
+        if let (Some(raw), Some(start)) = (&self.relay_direct_raw, self.relay_addr_direct) {
+            names.push((raw.clone(), start));
+        }
+        if let (Some(raw), Some(start)) = (&self.relay_gate_raw, self.relay_gate_addr) {
+            names.push((raw.clone(), start));
+        }
+        names
+    }
+
+    /// Start the background refresher for [`Self::join_refresh_names`] (`None`: every name is an
+    /// IP literal). Must run inside the runtime; the task ends with the returned value.
+    pub(crate) fn spawn_join_refresher(&self) -> Option<JoinRefresher> {
+        JoinRefresher::spawn(self.join_refresh_names(), self.join_resolve)
+    }
+
+    /// [`Self::spawn_join_refresher`] for the DCUtR loops ([`Self::dcutr_refresh_names`]).
+    pub(crate) fn spawn_dcutr_refresher(&self) -> Option<JoinRefresher> {
+        JoinRefresher::spawn(self.dcutr_refresh_names(), self.join_resolve)
+    }
+
     pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
@@ -648,12 +725,14 @@ impl ChannelJoinCliConfig {
         let broker_addr = addr("CT_CHANNEL_BROKER", "edge rendezvous host:port")?;
         let relay_addr = addr("CT_CHANNEL_RELAY", "edge relay host:port")?;
         // AUF-20261006-060: kept alongside the resolved addresses above so a later join
-        // attempt can re-resolve a hostname instead of being stuck with the startup address
-        // (REQ-0006) -- not yet read outside the tests (AUF-20261006-061 wires it in).
+        // attempt can re-resolve a hostname instead of being stuck with the startup address;
+        // the join loops read them per attempt (ct-agent#360).
         let raw = |k: &str| f(k).unwrap_or_default().trim().to_string();
         let broker_raw = raw("CT_CHANNEL_BROKER");
         let relay_raw = raw("CT_CHANNEL_RELAY");
         let front_door_raw = Some(raw("CT_CHANNEL_FRONT_DOOR")).filter(|s| !s.is_empty());
+        let relay_gate_raw = Some(raw("CT_CHANNEL_RELAY_GATE")).filter(|s| !s.is_empty());
+        let relay_direct_raw = Some(raw("CT_CHANNEL_RELAY_DIRECT")).filter(|s| !s.is_empty());
         // #121/#173: relay-only mode. `CT_CHANNEL_RELAY_ONLY` forces it on; otherwise it is
         // auto-detected below from the advertised listen address. Parsed BEFORE CT_CHANNEL_LISTEN
         // because a relay-only member has no dialable address, so CT_CHANNEL_LISTEN is OPTIONAL in
@@ -826,11 +905,13 @@ impl ChannelJoinCliConfig {
             front_door_sni,
             circuit_relay,
             relay_gate_addr,
+            relay_gate_raw,
             relay_gate_cert,
             experimental_dcutr,
             direct_upgrade,
             accept_race,
             relay_addr_direct,
+            relay_direct_raw,
             front_door_only,
             call_reconnect,
             join_resolve: resolve_socket_addr,

@@ -951,16 +951,20 @@ pub async fn run_channel_join_command(cfg: ChannelJoinCliConfig) -> Result<(), B
             let request = &request;
             let cfg = &cfg;
             let relay_gate_cert = &relay_gate_cert;
+            // ct-agent#360: each attempt below dials the relay / relay-direct / relay-gate as
+            // this refresher knows them now, so a moved edge is followed without a restart.
+            let refresh = cfg.spawn_dcutr_refresher();
+            let refresh = refresh.as_ref();
             // ct-agent#308: a persistent serve member stops (exit status 77) once its own grant
             // is over; a one-shot join that a grant end cut short is an error, not a clean end.
             let own_expires_at = serve_loop.then_some(request.grant.grant.expires_at);
             let joined = run_dcutr_join_loop("relay-gate", serve_loop, own_expires_at, move || async move {
                 let relay_conn =
-                    dial_relay_preferring_direct(cfg.relay_addr_direct, cfg.relay_addr, DIRECT_DIAL_TIMEOUT).await?;
+                    dial_relay_for_attempt(cfg, cfg.relay_direct_known(), refresh, DIRECT_DIAL_TIMEOUT).await?;
                 // Admission via the relay gate happens below, after this call -- peer not yet known.
                 let local = channel_local(None);
-                if !dcutr {
-                    return Ok(join_via_relay_without_dcutr(
+                let joined = if !dcutr {
+                    join_via_relay_without_dcutr(
                         &relay_conn,
                         request,
                         &cfg.holder,
@@ -968,21 +972,26 @@ pub async fn run_channel_join_command(cfg: ChannelJoinCliConfig) -> Result<(), B
                         &cfg.own_noise_private,
                         local,
                     )
-                    .await);
+                    .await
+                } else {
+                    join_via_relay_gate_dcutr(
+                        &relay_conn,
+                        request,
+                        &cfg.holder,
+                        cfg.role,
+                        &cfg.own_noise_private,
+                        local,
+                        cfg.relay_gate_known().unwrap_or(relay_gate_addr),
+                        relay_gate_cert.clone(),
+                        &cfg.grant,
+                        cfg.peer_pin.as_ref(),
+                    )
+                    .await
+                };
+                if joined.is_err() {
+                    JoinRefresher::kick_opt(refresh);
                 }
-                Ok(join_via_relay_gate_dcutr(
-                    &relay_conn,
-                    request,
-                    &cfg.holder,
-                    cfg.role,
-                    &cfg.own_noise_private,
-                    local,
-                    relay_gate_addr,
-                    relay_gate_cert.clone(),
-                    &cfg.grant,
-                    cfg.peer_pin.as_ref(),
-                )
-                .await)
+                Ok(joined)
             });
             return if serve_loop { joined.await } else { one_shot_session(joined).await };
         }
@@ -995,18 +1004,20 @@ pub async fn run_channel_join_command(cfg: ChannelJoinCliConfig) -> Result<(), B
             let request = &request;
             let cfg = &cfg;
             let circuit = &circuit;
+            // ct-agent#360: as on the relay-gate path above (the circuit multiaddr itself is
+            // not a host:port and stays as configured).
+            let refresh = cfg.spawn_dcutr_refresher();
+            let refresh = refresh.as_ref();
             // ct-agent#308: as on the relay-gate path above.
             let own_expires_at = serve_loop.then_some(request.grant.grant.expires_at);
             // #24: the label is a parameter now -- this branch used to print
             // "relay-gate admission error" from its copied loop body.
             let joined = run_dcutr_join_loop("circuit-relay", serve_loop, own_expires_at, move || async move {
-                let relay_conn = crate::transport::build_channel_dialer()?
-                    .connect(cfg.relay_addr, "localhost")?
-                    .await?;
+                let relay_conn = dial_relay_for_attempt(cfg, None, refresh, DIRECT_DIAL_TIMEOUT).await?;
                 // Admission via the circuit relay happens below, after this call -- peer not yet known.
                 let local = channel_local(None);
-                if !dcutr {
-                    return Ok(join_via_relay_without_dcutr(
+                let joined = if !dcutr {
+                    join_via_relay_without_dcutr(
                         &relay_conn,
                         request,
                         &cfg.holder,
@@ -1014,19 +1025,24 @@ pub async fn run_channel_join_command(cfg: ChannelJoinCliConfig) -> Result<(), B
                         &cfg.own_noise_private,
                         local,
                     )
-                    .await);
+                    .await
+                } else {
+                    join_via_relay_dcutr(
+                        &relay_conn,
+                        request,
+                        &cfg.holder,
+                        cfg.role,
+                        &cfg.own_noise_private,
+                        local,
+                        circuit.clone(),
+                        cfg.peer_pin.as_ref(),
+                    )
+                    .await
+                };
+                if joined.is_err() {
+                    JoinRefresher::kick_opt(refresh);
                 }
-                Ok(join_via_relay_dcutr(
-                    &relay_conn,
-                    request,
-                    &cfg.holder,
-                    cfg.role,
-                    &cfg.own_noise_private,
-                    local,
-                    circuit.clone(),
-                    cfg.peer_pin.as_ref(),
-                )
-                .await)
+                Ok(joined)
             });
             return if serve_loop { joined.await } else { one_shot_session(joined).await };
         }
