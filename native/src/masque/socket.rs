@@ -24,6 +24,11 @@
 //! `ct_agent_masque_dropped_datagrams_total{direction}`), and every
 //! [`DROP_LOG_EVERY`]-th drop per socket and direction is logged once.
 //!
+//! ct-agent#357: the outbound pump honours h2's send window (`reserve_capacity`, then
+//! `poll_capacity` until some capacity is granted) before every `send_data`. Without
+//! that h2 buffers without bound, the pump never falls behind, and the drop-and-count
+//! path above never fires for a slow hop to the proxy.
+//!
 //! ct-agent#180: both pump tasks are owned by the socket (as
 //! [`crate::task_guard::TaskGuard`]s), so dropping the socket -- which happens when
 //! quinn drops the endpoint built over it -- aborts them. Before, the inbound pump
@@ -199,6 +204,23 @@ impl MasqueUdpSocket {
                     Ok(framed) => framed,
                     Err(_) => continue,
                 };
+                // ct-agent#357: respect the h2 send window. `send_data` without a
+                // reservation buffers without bound inside h2 when the stream or
+                // connection window is exhausted, which would keep this pump draining
+                // the channel at QUIC's send rate and never let the bounded channel (and
+                // with it the drop-and-count path above) see the slow hop. Reserve, and
+                // wait until h2 has granted some capacity: while this pump waits here the
+                // channel fills and `offer` drops and counts as intended. "Some" rather
+                // than "all" of `framed.len()`: a peer window smaller than one datagram
+                // would otherwise stall the pump for good, and h2 then buffers at most
+                // this one datagram.
+                send_stream.reserve_capacity(framed.len());
+                while send_stream.capacity() == 0 {
+                    match std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await {
+                        Some(Ok(_)) => {} // capacity grew; re-check it
+                        Some(Err(_)) | None => return, // stream reset / tunnel gone
+                    }
+                }
                 if send_stream.send_data(Bytes::from(framed), false).is_err() {
                     break; // tunnel gone -- poll_recv's own end-of-channel surfaces this to quinn
                 }
@@ -267,9 +289,11 @@ impl quinn::AsyncUdpSocket for MasqueUdpSocket {
         // `try_send` below never blocks and never reports "would block": a full
         // outbound pump DROPS the datagram (ct-agent#177), the same way a kernel UDP
         // socket with a full send buffer would -- so there is nothing for a poller to
-        // wait on, and this is always immediately ready. Real backpressure lives at
-        // the h2 stream (send_data's own flow control) inside the pump task, not here
-        // (AsyncUdpSocket::try_send must never block).
+        // wait on, and this is always immediately ready. Backpressure from the h2
+        // stream (its send window, awaited via `poll_capacity`) is felt inside the pump
+        // task, which stops draining the channel until h2 grants capacity -- the channel
+        // then fills and further datagrams are dropped (AsyncUdpSocket::try_send must
+        // never block).
         struct AlwaysWritable;
         impl std::fmt::Debug for AlwaysWritable {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -319,5 +343,134 @@ impl quinn::AsyncUdpSocket for MasqueUdpSocket {
         // "no" (skip GSO/segmentation-offload path selection it would otherwise
         // probe for) is both correct and simpler than pretending otherwise.
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! ct-agent#357: the outbound pump against a REAL h2 peer whose send window is tiny
+    //! and which does not read (the slow proxy hop).
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    const DATAGRAM: usize = 1000;
+
+    /// An h2 server whose stream window is `window` bytes. It answers the CONNECT with
+    /// 200, then idles (not reading the request body) until `go` fires, after which it
+    /// drains the body, counting received capsules of type 0 into `got`. Dropping the
+    /// returned guard tears the whole server connection down.
+    struct SlowPeer {
+        _task: TaskGuard<()>,
+        got: Arc<std::sync::atomic::AtomicUsize>,
+        go: Option<oneshot::Sender<()>>,
+    }
+
+    async fn slow_peer(window: u32) -> (SlowPeer, h2::SendStream<Bytes>, h2::RecvStream, TaskGuard<()>) {
+        let (c_io, s_io) = tokio::io::duplex(1 << 20);
+        let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (go_tx, go_rx) = oneshot::channel::<()>();
+        let got2 = Arc::clone(&got);
+        let server = TaskGuard::spawn(async move {
+            let Ok(mut conn) = h2::server::Builder::new().initial_window_size(window).handshake::<_, Bytes>(s_io).await
+            else {
+                return;
+            };
+            let Some(Ok((req, mut respond))) = conn.accept().await else { return };
+            let Ok(_resp_stream) = respond.send_response(http::Response::new(()), false) else { return };
+            let mut body = req.into_body();
+            // Keep serving the connection (window updates, pings) but do not read yet.
+            let mut go_rx = go_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut go_rx => break,
+                    next = conn.accept() => { if next.is_none() { return; } }
+                }
+            }
+            // Read the body while the connection keeps being driven.
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                tokio::select! {
+                    chunk = body.data() => {
+                        let Some(Ok(chunk)) = chunk else { return };
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                        buf.extend_from_slice(&chunk);
+                        while let Ok(Some((ty, _v, used))) = capsule::decode(&buf) {
+                            if ty == 0 { got2.fetch_add(1, Ordering::SeqCst); }
+                            buf.drain(..used);
+                        }
+                    }
+                    next = conn.accept() => { if next.is_none() { return; } }
+                }
+            }
+        });
+        let (client, conn) = h2::client::handshake(c_io).await.unwrap();
+        let conn_task = TaskGuard::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut client = client.ready().await.unwrap();
+        let (resp, send) = client.send_request(http::Request::new(()), false).unwrap();
+        let resp = resp.await.unwrap();
+        let recv = resp.into_body();
+        (SlowPeer { _task: server, got, go: Some(go_tx) }, send, recv, conn_task)
+    }
+
+    fn transmit(buf: &[u8]) -> Transmit<'_> {
+        Transmit { destination: SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), ecn: None, contents: buf, segment_size: None, src_ip: None }
+    }
+
+    /// Offer `n` datagrams in bursts, letting the pump drain the channel between bursts
+    /// (as far as it can: it cannot while h2 withholds capacity).
+    async fn flood(sock: &MasqueUdpSocket, n: usize) {
+        let payload = vec![0xA5u8; DATAGRAM];
+        for i in 0..n {
+            let _ = quinn::AsyncUdpSocket::try_send(sock, &transmit(&payload));
+            if i % 50 == 49 {
+                let t0 = std::time::Instant::now();
+                while sock.to_send.capacity() < PUMP_CAPACITY && t0.elapsed() < Duration::from_millis(15) {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_peer_backlog_stays_in_channel_and_drops_are_counted() {
+        let (mut peer, send, recv, _conn) = slow_peer(1024).await;
+        let (sock, _) = MasqueUdpSocket::spawn(send, recv, SocketAddr::from((Ipv4Addr::LOCALHOST, 4433)));
+        let sent = 1500;
+        flood(&sock, sent).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (dropped, _) = sock.dropped_datagrams();
+        // The window (1 KiB) holds about one datagram; the rest can only wait in the
+        // 256-slot channel, so nearly everything beyond it must have been dropped.
+        // Without flow control h2 swallows it all and `dropped` stays 0.
+        assert!(dropped as usize >= sent - PUMP_CAPACITY - 16, "dropped only {dropped} of {sent}");
+        // Nothing is lost silently: once the peer reads, exactly the not-dropped ones arrive.
+        peer.go.take().unwrap().send(()).unwrap();
+        let want = sent - dropped as usize;
+        let t0 = std::time::Instant::now();
+        while peer.got.load(Ordering::SeqCst) < want && t0.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(peer.got.load(Ordering::SeqCst), want, "pump must resume once the window opens");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocked_pump_ends_when_the_tunnel_goes_away() {
+        let (peer, send, recv, conn) = slow_peer(1024).await;
+        let (sock, _) = MasqueUdpSocket::spawn(send, recv, SocketAddr::from((Ipv4Addr::LOCALHOST, 4433)));
+        flood(&sock, 600).await; // pump is now parked waiting for capacity
+        drop(peer);
+        drop(conn);
+        let payload = vec![0u8; DATAGRAM];
+        let t0 = std::time::Instant::now();
+        loop {
+            if quinn::AsyncUdpSocket::try_send(&sock, &transmit(&payload)).is_err() {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(5), "pump never noticed the dead tunnel");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
