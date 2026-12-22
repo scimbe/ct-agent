@@ -4223,6 +4223,153 @@ fn run_service_handler_kills_and_errors_a_child_that_exceeds_its_timeout() {
     );
 }
 
+/// ct-agent#354 helpers: the `(sh pid, grandchild pid)` a test handler wrote to `file`, once it has.
+#[cfg(unix)]
+fn handler_pids_354(file: &std::path::Path) -> Option<(i32, i32)> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut it = text.split_whitespace().map(|t| t.parse::<i32>().ok());
+    Some((it.next()??, it.next()??))
+}
+
+/// Whether `pid` is gone from the process table entirely (not even a zombie): kill(2) with
+/// signal 0 reports ESRCH only once the entry has been reaped.
+#[cfg(unix)]
+fn pid_reaped_354(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+}
+
+/// Whether `pid` no longer RUNS: absent, or a zombie (an orphaned grandchild is reparented to an
+/// init that may reap it late, or never, in a container).
+#[cfg(unix)]
+fn pid_not_running_354(pid: i32) -> bool {
+    let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    stat.is_empty() || stat.starts_with('Z')
+}
+
+#[cfg(unix)]
+fn temp_pidfile_354(tag: &str) -> std::path::PathBuf {
+    let f = std::env::temp_dir().join(format!("ct-354-{tag}-{}-{:?}.pids", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_file(&f);
+    f
+}
+
+#[cfg(unix)]
+#[test]
+fn run_service_handler_cancel_kills_the_whole_process_group_promptly_354() {
+    // ct-agent#354: when the session this call answers is gone, the handler (`sh -c`) and what it
+    // started (the LLM CLI, here a `sleep`) must die within about a poll interval -- not run on up
+    // to SERVICE_HANDLER_TIMEOUT -- and the killed `sh` must be reaped, not left a zombie.
+    use ct_common::channel::ServiceType::TextGeneration;
+    let file = temp_pidfile_354("group");
+    let f = file.to_string_lossy().replace('\'', "");
+    let cmd = format!("sleep 60 & echo \"$$ $!\" > '{f}'; wait");
+    let cancel = HandlerCancel::default();
+    let worker = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            // A timeout far past the test's own bound: only the cancel can end this call early.
+            run_service_handler_cancellable_to(&cmd, TextGeneration, "", std::time::Duration::from_secs(20), &mut sink, &cancel)
+        })
+    };
+    let t0 = std::time::Instant::now();
+    let (sh, grandchild) = loop {
+        if let Some(p) = handler_pids_354(&file) {
+            break p;
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the handler never started");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let cancelled_at = std::time::Instant::now();
+    cancel.cancel();
+    let err = worker.join().unwrap().unwrap_err();
+    let _ = std::fs::remove_file(&file);
+    assert!(err.contains("cancelled"), "the call reports the cancel: {err}");
+    // Everything below must hold within ~1 s of the cancel.
+    let deadline = cancelled_at + std::time::Duration::from_millis(1500);
+    while !(pid_reaped_354(sh) && pid_not_running_354(grandchild)) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(pid_reaped_354(sh), "the killed handler shell is still in the process table (zombie or alive)");
+    assert!(pid_not_running_354(grandchild), "the handler's child outlived the cancel -- only the shell was killed");
+    assert!(cancelled_at.elapsed() < std::time::Duration::from_millis(1600), "{:?}", cancelled_at.elapsed());
+}
+
+#[cfg(unix)]
+#[test]
+fn run_service_handler_refuses_to_start_once_cancelled_354() {
+    use ct_common::channel::ServiceType::TextGeneration;
+    let file = temp_pidfile_354("nostart");
+    let f = file.to_string_lossy().replace('\'', "");
+    let cancel = HandlerCancel::default();
+    cancel.cancel();
+    let mut sink = Vec::new();
+    let err = run_service_handler_cancellable_to(
+        &format!("echo started > '{f}'; echo out"),
+        TextGeneration,
+        "",
+        std::time::Duration::from_secs(5),
+        &mut sink,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(err.contains("cancelled"), "{err}");
+    assert!(!file.exists(), "a cancelled call must not even spawn the handler");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_serve_local_kills_a_running_service_handler_354() {
+    // ct-agent#354, end to end through the serve-mode local: a peer calls a service and goes away
+    // (the session drops its local). The pump task is aborted by its guard, but the handler runs
+    // on the blocking pool, which an abort cannot reach -- the dropped local must cancel it.
+    use ct_common::channel::ServiceType::TextGeneration;
+    use ct_common::mcp::{register_service_tools, ToolRegistry};
+    use ct_common::noise::frame;
+    let file = temp_pidfile_354("serve");
+    let f = file.to_string_lossy().replace('\'', "");
+    let cmd = format!("sleep 60 & echo \"$$ $!\" > '{f}'; wait");
+    let cancel = HandlerCancel::default();
+    let mut reg = ToolRegistry::new();
+    {
+        let cancel = cancel.clone();
+        register_service_tools(&mut reg, &[TextGeneration], move |service, input| {
+            run_service_handler_cancellable(&cmd, service, input, &cancel)
+        });
+    }
+    let mut local = serve_registry_local(reg, None, cancel);
+    let req = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "service/text_generation", "arguments": {"input": "x"}}
+    }))
+    .unwrap();
+    local.write_all(&frame(&req)).await.unwrap();
+    let t0 = std::time::Instant::now();
+    let (sh, grandchild) = loop {
+        if let Some(p) = handler_pids_354(&file) {
+            break p;
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the handler never started");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let dropped_at = std::time::Instant::now();
+    drop(local);
+    let deadline = dropped_at + std::time::Duration::from_millis(1500);
+    while !(pid_reaped_354(sh) && pid_not_running_354(grandchild)) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (sh_gone, child_gone) = (pid_reaped_354(sh), pid_not_running_354(grandchild));
+    // Clean up after a failure so the test itself never leaks a minute-long `sleep`.
+    if !(sh_gone && child_gone) {
+        unsafe { libc::kill(-sh, libc::SIGKILL) };
+    }
+    let _ = std::fs::remove_file(&file);
+    assert!(sh_gone, "the service handler shell outlived its dropped session");
+    assert!(child_gone, "the handler's child outlived its dropped session");
+}
+
 #[test]
 fn run_service_handler_errors_instead_of_silently_succeeding_on_empty_stdout() {
     // #206 (frozen): every shipped handler script (ingredients/presentation/art/physics) prints
