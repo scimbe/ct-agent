@@ -847,11 +847,11 @@ impl MintedLink {
 /// `7d` / `24h` / `15m` / `90s` -- the largest unit that divides evenly.
 pub fn format_ttl(ttl: Duration) -> String {
     let s = ttl.as_secs();
-    if s > 0 && s % 86_400 == 0 {
+    if s > 0 && s.is_multiple_of(86_400) {
         format!("{}d", s / 86_400)
-    } else if s > 0 && s % 3_600 == 0 {
+    } else if s > 0 && s.is_multiple_of(3_600) {
         format!("{}h", s / 3_600)
-    } else if s > 0 && s % 60 == 0 {
+    } else if s > 0 && s.is_multiple_of(60) {
         format!("{}m", s / 60)
     } else {
         format!("{s}s")
@@ -956,23 +956,89 @@ pub struct RedeemedLink {
 
 /// The share-link store: `<state_dir>/local-auth-links.json`, re-read on
 /// every operation (the CLI mints and revokes while the agent serves, so a
-/// cached copy would be stale) and written back `0600`. The in-process mutex
-/// serialises the agent's own read-modify-write cycles (concurrent
-/// redemptions); a CLI write racing the agent's is not guarded beyond
-/// "last writer wins", which for a used_at stamp or a revocation is a
-/// tolerable window, never a way to un-revoke a link.
+/// cached copy would be stale) and written back `0600`, atomically (temp file, `fsync`,
+/// `rename`). Every read-modify-write cycle (mint, revoke, URL redemption) runs under an
+/// exclusive advisory lock on `<state_dir>/local-auth-links.json.lock` (`flock` on Unix,
+/// `LockFileEx` on Windows, via [`std::fs::File::lock`]) plus an in-process mutex, so the
+/// CLI and the serving agent -- separate processes -- serialise too, and no revocation can
+/// be overwritten by a concurrent writer (ct-agent#487). The wait is bounded
+/// ([`LINK_LOCK_TIMEOUT`]); on timeout the operation fails with an error, it never skips the
+/// write. Plain reads (`list`, cookie redemption) take no file lock: the atomic rename
+/// always shows them a complete file.
 pub struct LinkStore {
     path: PathBuf,
+    lock_path: PathBuf,
     state_dir: PathBuf,
     lock: Mutex<()>,
+    lock_timeout: Duration,
+}
+
+/// How long a mint / revoke / redemption waits for the links-file lock before failing.
+/// Holders keep it for a read plus one small atomic write (milliseconds).
+pub const LINK_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Proof that the caller holds the store's locks. [`LinkStore::save`] demands one, so no
+/// writer can bypass the lock. The file lock is released when the guard (its `File`) drops.
+struct LinkGuard<'a> {
+    _in_process: std::sync::MutexGuard<'a, ()>,
+    /// `None` for a read-only holder (cookie redemption), which must not call `save`.
+    _file: Option<std::fs::File>,
 }
 
 impl LinkStore {
     pub fn new(state_dir: &Path) -> LinkStore {
         LinkStore {
             path: state_dir.join(LINKS_FILENAME),
+            lock_path: state_dir.join(format!("{LINKS_FILENAME}.lock")),
             state_dir: state_dir.to_path_buf(),
             lock: Mutex::new(()),
+            lock_timeout: LINK_LOCK_TIMEOUT,
+        }
+    }
+
+    /// In-process mutex only: for read-only cycles that never write.
+    fn lock_in_process(&self) -> LinkGuard<'_> {
+        LinkGuard { _in_process: self.lock.lock_safe(), _file: None }
+    }
+
+    /// In-process mutex plus the exclusive cross-process file lock, waiting at most
+    /// `self.lock_timeout`. Held from before the first `load` until after `save` returns.
+    fn lock_exclusive(&self) -> Result<LinkGuard<'_>, String> {
+        let in_process = self.lock.lock_safe();
+        crate::secret_file::create_private_dir_all(&self.state_dir)
+            .map_err(|e| format!("creating {:?}: {e}", self.state_dir))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&self.lock_path).map_err(|e| format!("opening lock file {:?}: {e}", self.lock_path))?;
+        #[cfg(test)]
+        if std::env::var_os("CT_TEST_NO_LINK_LOCK").is_some() {
+            // Test-only switch (ct-agent#487): run the pre-fix, unlocked code path.
+            return Ok(LinkGuard { _in_process: in_process, _file: Some(file) });
+        }
+        let deadline = std::time::Instant::now() + self.lock_timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(LinkGuard { _in_process: in_process, _file: Some(file) }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out after {}s waiting for the share-link lock {:?} (another ct-agent \
+                             process is holding it); nothing was changed, try again",
+                            self.lock_timeout.as_secs(),
+                            self.lock_path
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(format!("locking {:?}: {e}", self.lock_path));
+                }
+            }
         }
     }
 
@@ -1004,7 +1070,12 @@ impl LinkStore {
     /// link"). A revocation can only become MORE revoked by this merge (never cleared), and
     /// a link minted by the other process that we never loaded is kept rather than dropped.
     /// `used_at`/`session_hashes` races stay the pre-existing, explicitly tolerated window.
-    fn save(&self, links: &mut Vec<ShareLink>, now: u64) -> Result<(), String> {
+    ///
+    /// ct-agent#487: the merge above only narrowed the race. The caller now holds the
+    /// exclusive file lock (`guard`) across its own `load`, this merge and the write, so
+    /// no other writer can interleave and the merge is a belt-and-braces second line.
+    fn save(&self, guard: &LinkGuard<'_>, links: &mut Vec<ShareLink>, now: u64) -> Result<(), String> {
+        debug_assert!(guard._file.is_some(), "save() needs the exclusive file lock");
         if let Ok(on_disk) = self.load() {
             for disk_link in &on_disk {
                 match links.iter_mut().find(|l| l.id == disk_link.id) {
@@ -1037,7 +1108,7 @@ impl LinkStore {
 
     /// [`mint`](Self::mint) at an explicit `now`.
     pub fn mint_at(&self, now: u64, ttl: Duration, single_use: bool, label: &str) -> Result<MintedLink, String> {
-        let _guard = self.lock.lock_safe();
+        let guard = self.lock_exclusive()?;
         let mut links = self.load()?;
         let active = links.iter().filter(|l| l.is_active(now)).count();
         if active >= MAX_ACTIVE_LINKS {
@@ -1063,7 +1134,7 @@ impl LinkStore {
             revoked_at: None,
         };
         links.push(link.clone());
-        self.save(&mut links, now)?;
+        self.save(&guard, &mut links, now)?;
         emit_link_event("minted", &link);
         Ok(MintedLink { id, token, label: link.label, expires_at: link.expires_at, single_use })
     }
@@ -1071,7 +1142,7 @@ impl LinkStore {
     /// `ct-agent local-auth links`: every record still on file (no tokens --
     /// there are none to show).
     pub fn list(&self) -> Result<Vec<ShareLink>, String> {
-        let _guard = self.lock.lock_safe();
+        let _guard = self.lock_in_process();
         self.load()
     }
 
@@ -1082,7 +1153,7 @@ impl LinkStore {
 
     /// [`revoke`](Self::revoke) at an explicit `now`.
     pub fn revoke_at(&self, now: u64, id: &str) -> Result<ShareLink, String> {
-        let _guard = self.lock.lock_safe();
+        let guard = self.lock_exclusive()?;
         let mut links = self.load()?;
         let link = links.iter_mut().find(|l| l.id == id).ok_or_else(|| format!("no share link with id {id}"))?;
         if link.revoked_at.is_some() {
@@ -1090,7 +1161,7 @@ impl LinkStore {
         }
         link.revoked_at = Some(now);
         let revoked = link.clone();
-        self.save(&mut links, now)?;
+        self.save(&guard, &mut links, now)?;
         emit_link_event("revoked", &revoked);
         Ok(revoked)
     }
@@ -1113,7 +1184,12 @@ impl LinkStore {
         }
         let presented = hash_link_token(token);
         let matches = |hex: &String| hex_decode_fixed::<32>(hex).map(|h| constant_time_eq(&h, &presented)).unwrap_or(false);
-        let _guard = self.lock.lock_safe();
+        // A URL redemption writes (used_at, session secret), so it needs the full lock; a
+        // cookie presentation only reads.
+        let guard = match via {
+            LinkPresentation::Query => self.lock_exclusive().map_err(LinkRejection::Store)?,
+            LinkPresentation::Cookie => self.lock_in_process(),
+        };
         let mut links = self.load().map_err(LinkRejection::Store)?;
         let link = links
             .iter_mut()
@@ -1154,7 +1230,7 @@ impl LinkStore {
         };
         let snapshot = link.clone();
         if via == LinkPresentation::Query {
-            self.save(&mut links, now).map_err(LinkRejection::Store)?;
+            self.save(&guard, &mut links, now).map_err(LinkRejection::Store)?;
         }
         emit_link_redeemed(&snapshot, via, first_use);
         Ok(redeemed)
@@ -1696,7 +1772,9 @@ mod tests {
         let mut agents_stale_copy = agent.load().unwrap(); // snapshot BEFORE the CLI's revoke
         assert!(agents_stale_copy[0].revoked_at.is_none());
         cli.revoke_at(NOW + 1, &minted.id).unwrap(); // disk now has revoked_at = Some(NOW+1)
-        agent.save(&mut agents_stale_copy, NOW + 2).unwrap(); // agent writes back its stale copy
+        let g = agent.lock_exclusive().unwrap();
+        agent.save(&g, &mut agents_stale_copy, NOW + 2).unwrap(); // agent writes back its stale copy
+        drop(g);
         let after = cli.list().unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].revoked_at, Some(NOW + 1), "the revocation must survive the agent's stale save");
@@ -1704,9 +1782,114 @@ mod tests {
         // A link minted by the other process must not be wiped out by a stale save either.
         let mut agents_pre_mint_snapshot = agent.load().unwrap(); // taken BEFORE the CLI's mint
         let fresh = cli.mint_at(NOW + 3, HOUR, false, "fresh from cli").unwrap();
-        agent.save(&mut agents_pre_mint_snapshot, NOW + 4).unwrap();
+        let g = agent.lock_exclusive().unwrap();
+        agent.save(&g, &mut agents_pre_mint_snapshot, NOW + 4).unwrap();
+        drop(g);
         let ids: Vec<_> = cli.list().unwrap().into_iter().map(|l| l.id).collect();
         assert!(ids.contains(&fresh.id), "a concurrently minted link must survive a stale save: {ids:?}");
+    }
+
+    /// Child-process entry for `ct_agent_487_*`: a no-op in a normal test run; the parent
+    /// re-executes this test binary with `CT_487_ROLE` set to turn it into a worker.
+    #[test]
+    fn ct_agent_487_worker() {
+        let Ok(role) = std::env::var("CT_487_ROLE") else { return };
+        let dir = PathBuf::from(std::env::var("CT_487_DIR").unwrap());
+        let items = std::env::var("CT_487_ITEMS").unwrap();
+        let store = LinkStore::new(&dir);
+        for item in items.split(',') {
+            match role.as_str() {
+                "revoke" => {
+                    store.revoke_at(NOW + 1, item).unwrap();
+                }
+                // URL redemption = a save() with a stale-prone copy, racing the revocations.
+                "redeem" => {
+                    store.redeem_at(NOW + 1, item, LinkPresentation::Query).unwrap();
+                }
+                other => panic!("unknown role {other}"),
+            }
+        }
+    }
+
+    fn spawn_487_worker(dir: &Path, role: &str, items: &[String]) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "local_auth::tests::ct_agent_487_worker", "--test-threads=1"])
+            .env("CT_487_ROLE", role)
+            .env("CT_487_DIR", dir)
+            .env("CT_487_ITEMS", items.join(","))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn ct_agent_487_concurrent_revocations_and_saves_across_threads_and_processes_lose_nothing() {
+        // ct-agent#487: three revoker PROCESSES (10 links each), one redeemer PROCESS (every
+        // redemption is a save of a possibly stale copy), and two revoker THREADS in this
+        // process (4 links each), all hammering one links file. Afterwards every one of the
+        // 38 revocations must still be on disk. Run with `CT_TEST_NO_LINK_LOCK=1` to take
+        // the pre-fix, unlocked path: that run loses revocations and fails.
+        let dir = scratch("link-race-487");
+        let store = LinkStore::new(&dir);
+        let minted: Vec<MintedLink> = (0..48).map(|i| store.mint_at(NOW, HOUR, false, &format!("l{i}")).unwrap()).collect();
+        let ids: Vec<String> = minted.iter().map(|m| m.id.clone()).collect();
+        let to_revoke: Vec<String> = ids[..38].to_vec();
+        let tokens: Vec<String> = minted[38..].iter().map(|m| m.token.clone()).collect();
+
+        let mut children: Vec<std::process::Child> =
+            (0..3).map(|k| spawn_487_worker(&dir, "revoke", &to_revoke[k * 10..k * 10 + 10])).collect();
+        children.push(spawn_487_worker(&dir, "redeem", &tokens));
+        let threads: Vec<_> = (0..2)
+            .map(|k| {
+                let dir = dir.clone();
+                let mine: Vec<String> = to_revoke[30 + k * 4..30 + k * 4 + 4].to_vec();
+                std::thread::spawn(move || {
+                    let own = LinkStore::new(&dir); // its own store, as a separate task would hold
+                    for id in mine {
+                        own.revoke_at(NOW + 1, &id).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        for mut c in children {
+            assert!(c.wait().unwrap().success(), "a worker process failed");
+        }
+
+        let after = store.list().unwrap();
+        let lost: Vec<&String> =
+            to_revoke.iter().filter(|id| after.iter().find(|l| &l.id == *id).is_none_or(|l| l.revoked_at.is_none())).collect();
+        assert!(lost.is_empty(), "{} revocation(s) were lost: {lost:?}", lost.len());
+        assert_eq!(after.len(), 48, "no link may vanish either");
+        // The lock file is a sibling, never part of the store's own file.
+        assert!(dir.join(format!("{LINKS_FILENAME}.lock")).exists());
+    }
+
+    #[test]
+    fn ct_agent_487_waiting_for_a_held_lock_is_bounded_and_fails_loudly_without_writing() {
+        let dir = scratch("link-lock-timeout-487");
+        let mut store = LinkStore::new(&dir);
+        let minted = store.mint_at(NOW, HOUR, false, "held").unwrap();
+        store.lock_timeout = Duration::from_millis(150);
+        let before = std::fs::read(store.path()).unwrap();
+
+        let holder = store.lock_exclusive().unwrap(); // another "process" holds the file lock
+        let other = {
+            let mut o = LinkStore::new(&dir);
+            o.lock_timeout = Duration::from_millis(150);
+            o
+        };
+        let started = std::time::Instant::now();
+        let err = other.revoke_at(NOW + 1, &minted.id).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "the wait must be bounded");
+        drop(holder);
+
+        assert_eq!(std::fs::read(store.path()).unwrap(), before, "a timed-out revoke must not touch the file");
+        other.revoke_at(NOW + 1, &minted.id).expect("works once the lock is free");
     }
 
     #[cfg(unix)]

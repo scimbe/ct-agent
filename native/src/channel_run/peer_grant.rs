@@ -525,9 +525,15 @@ fn denied(why: &str) -> io::Error {
 impl Gate {
     fn fail(&mut self, why: String) -> io::Error {
         let err = denied(&why);
+        // ct-agent#502: which peer was refused, so "the same peer id, 500 times" is answerable from
+        // this member's own event stream (the holder admission attested for this session).
         crate::events::emit(
             crate::events::CHANNEL_SESSION,
-            serde_json::json!({ "state": "refused", "reason": why }),
+            serde_json::json!({
+                "state": "refused",
+                "reason": why,
+                "peer_holder": crate::codec::hex_encode(&self.check.peer_holder),
+            }),
         );
         self.failed = Some(why);
         if let Some(w) = self.reader.take() {
@@ -594,9 +600,16 @@ impl<P: AsyncRead + AsyncWrite + Unpin> AsyncRead for PeerGrantGate<P> {
             if !g.verified {
                 if g.deadline_passed(cx) {
                     let secs = PEER_GRANT_TIMEOUT.as_secs();
-                    return Poll::Ready(Err(
-                        g.fail(format!("the peer did not present its grant within {secs}s"))
-                    ));
+                    // ct-agent#502: say what a silent peer is. It finished the Noise handshake, so
+                    // a live agent holding this channel's keys answered -- one that sends no grant.
+                    let holder = crate::codec::hex_encode(&g.check.peer_holder);
+                    return Poll::Ready(Err(g.fail(format!(
+                        "the peer did not present its grant within {secs}s (peer holder {}: it completed the \
+                         Noise handshake but sent no grant -- not a forward member of this channel (another \
+                         member of the channel was paired with this one, or one without \
+                         CT_CHANNEL_FORWARD_ALLOW), or an agent older than the forward check)",
+                        holder.get(..16).unwrap_or(&holder)
+                    ))));
                 }
                 g.reader = Some(cx.waker().clone());
                 return Poll::Pending;
@@ -1173,6 +1186,10 @@ mod tests {
         .await;
         assert_eq!(timed_out.kind(), io::ErrorKind::PermissionDenied);
         assert!(timed_out.to_string().contains("did not present its grant"), "{timed_out}");
+        // ct-agent#502: the refusal names the silent peer (the holder admission attested), so a
+        // repeating refusal can be traced to the member that answers the pairing.
+        let holder = crate::codec::hex_encode(&f.acceptor);
+        assert!(timed_out.to_string().contains(&holder[..16]), "{timed_out}");
         assert_eq!(forged.kind(), io::ErrorKind::PermissionDenied);
         assert!(record.ended().is_none(), "a refusal is not a grant end: {:?}", record.ended());
     }

@@ -285,9 +285,26 @@ picture first.
   drives a pair-and-die storm at native RTT speed. Any session that succeeds or simply lives
   ≥500 ms resets the streak (real arena rounds run ~85 ms *inside* an already-held session; a
   fresh session that does real work runs well past 500 ms).
+- **`forward session ended -- unacknowledged data and no frame from the peer for 30 s (dead peer)`**
+  ([#502]) — data sent over a forward waited 30 s for an acknowledgement and the peer sent no frame
+  at all. The engine closes every forwarded stream and the **session ends with it** (the pump gets a
+  read error `dead peer: ...`, the peer gets 2 s to close, then at most 2 s of drain), so a forward
+  initiator admits again after its backoff and its listener serves the next connection within
+  seconds. Until v0.9.0-ctwrap.rc.3 the session only lost its engine and waited for the peer (or for
+  the edge, which keeps the relay's other half open) to close it: 6.5 minutes in the field, as
+  long as 300 s for an edge that held a half-open relay. The drain after any session now bounds the
+  FIN as well as the read: a TLS stream's `close_notify` cannot be flushed over a path that drops
+  packets. A side that has **no unacknowledged data** (an accept member that is only being read from)
+  has no dead-peer check of its own: it learns of a vanished peer from the transport (EOF, or TCP's
+  own keepalive, about 200 s) — a keepalive frame would be a wire change.
 - **`channel_session state=refused reason=the peer did not present its grant within 10s`**
   ([#314]) — the peer-grant check (always on for a TCP forward, opt-in otherwise) got no grant
   from the peer. The 10 s count from the start of the session, right after the Noise handshake.
+  The event and the line name the silent peer's holder (`peer_holder`, [#502]): a peer that completed
+  the Noise handshake and sends no grant is a live agent that holds this channel's keys but runs no
+  forward grant check -- a member of the same channel without `CT_CHANNEL_FORWARD_ALLOW` that was
+  paired with this one (a channel is a hub, ADR-0020), or an agent older than the forward check.
+  `CT_CHANNEL_PEER_PIN` binds an endpoint to its partner.
   Through v0.7.40 they counted from admission, so a slow pairing (direct dial 5 s, accept window
   8 s, a relay rung, the handshake) could use them up before the peer could answer: the refusal
   then came milliseconds after `state=open`. When this side of a session fails like that (an
@@ -894,4 +911,5 @@ needed exactly once, at `sign`, so an operator can review the unsigned skeleton 
 [#296]: https://github.com/scimbe/ct-agent/issues/296
 [#299]: https://github.com/scimbe/ct-agent/issues/299
 [#314]: https://github.com/scimbe/ct-agent/issues/314
+[#502]: https://github.com/scimbe/ct-agent/issues/502
 [#308]: https://github.com/scimbe/ct-agent/issues/308
