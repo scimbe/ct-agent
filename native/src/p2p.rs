@@ -437,6 +437,13 @@ const DCUTR_IDENTIFY_PROTOCOL: &str = "/ct-dcutr-id/1.0.0";
 /// every already-configured `CT_EDGE_RELAY_NODE_PEER`. The nat-lab harness leaves it unset
 /// (a fresh identity per lab run is exactly what it wants).
 fn build_relay_swarm() -> Result<Swarm<RelayServerBehaviour>, BoxError> {
+    build_relay_swarm_with(relay::Config::default())
+}
+
+/// [`build_relay_swarm`] with an explicit Circuit-Relay v2 server [`relay::Config`] (ct-agent#342
+/// tests run a relay with a deliberately small per-circuit byte limit). Production passes
+/// `relay::Config::default()`: 128 KiB and 2 minutes per circuit (libp2p-relay 0.21.1).
+fn build_relay_swarm_with(relay_config: relay::Config) -> Result<Swarm<RelayServerBehaviour>, BoxError> {
     let identity = match std::env::var("CT_RELAY_NODE_KEY").ok().filter(|s| !s.trim().is_empty()) {
         Some(hex) => {
             let seed = relay_node_key_seed(&hex)
@@ -459,7 +466,7 @@ fn build_relay_swarm() -> Result<Swarm<RelayServerBehaviour>, BoxError> {
         // addr and the upgrade dies `NoAddresses` (confirmed in the netns lab). Same protocol
         // string as the client so the exchange is symmetric.
         .with_behaviour(|key| RelayServerBehaviour {
-            relay: relay::Behaviour::new(key.public().to_peer_id(), relay::Config::default()),
+            relay: relay::Behaviour::new(key.public().to_peer_id(), relay_config),
             identify: identify::Behaviour::new(identify::Config::new(
                 DCUTR_IDENTIFY_PROTOCOL.to_string(),
                 key.public(),
@@ -1109,9 +1116,16 @@ fn add_direct_punch_listeners(swarm: &mut Swarm<DcutrRelayClientBehaviour>) -> R
 /// input (invariant #1); callers layer
 /// [`crate::channel_run::run_channel_session_on_stream`] on top for auth + encryption.
 pub async fn connected_relayed_stream_pair() -> Result<(P2pDuplex, P2pDuplex), BoxError> {
+    connected_relayed_stream_pair_via(build_relay_swarm()?).await
+}
+
+#[cfg(test)]
+/// [`connected_relayed_stream_pair`] over a caller-built relay (ct-agent#342: a small circuit limit).
+async fn connected_relayed_stream_pair_via(
+    mut relay: Swarm<RelayServerBehaviour>,
+) -> Result<(P2pDuplex, P2pDuplex), BoxError> {
     // --- Relay node: bind loopback, learn its concrete listen address, then drive it
     // forever so it can route circuits for the lifetime of the returned streams. ---
-    let mut relay = build_relay_swarm()?;
     let relay_peer = *relay.local_peer_id();
     relay.listen_on("/ip4/127.0.0.1/tcp/0".parse()?)?;
     let relay_addr: Multiaddr = loop {
@@ -1217,6 +1231,26 @@ pub async fn connected_relayed_stream_pair() -> Result<(P2pDuplex, P2pDuplex), B
 }
 
 #[cfg(test)]
+/// ct-agent#342: a DCUtR client whose hole-punch can succeed on loopback. A client's candidates come
+/// from identify's *observed* address, which on loopback is an ephemeral outbound port nobody
+/// listens on (so the punch is refused, exactly the "punch impossible" case the gate must
+/// handle). This one first binds a loopback TCP listener and seeds that address into DCUtR's own
+/// candidate pool ([`SeedExternalAddr`]), so the peer's direct dial reaches a real listener.
+pub(crate) async fn build_loopback_punchable_client() -> Result<Swarm<DcutrRelayClientBehaviour>, BoxError> {
+    let mut swarm = build_dcutr_relay_client_swarm()?;
+    swarm.listen_on("/ip4/127.0.0.1/tcp/0".parse()?)?;
+    let addr = loop {
+        match swarm.next().await {
+            Some(SwarmEvent::NewListenAddr { address, .. }) => break address,
+            Some(_) => {}
+            None => return Err("client swarm closed before reporting a listen address".into()),
+        }
+    };
+    swarm.behaviour_mut().seed_reflexive.pending.push(addr);
+    Ok(swarm)
+}
+
+#[cfg(test)]
 /// Connect two **DCUtR-enabled** libp2p peers through a Circuit-Relay v2 relay node and open
 /// a single raw stream between them, returning each side as an `AsyncRead + AsyncWrite +
 /// Unpin` duplex (the `(dialer, listener)` pair). Structurally identical to
@@ -1262,7 +1296,7 @@ pub async fn connected_dcutr_stream_pair() -> Result<(P2pDuplex, P2pDuplex), Box
     // The circuit addresses (identical shape to `connected_relayed_stream_pair`): `relay_circuit`
     // is what A reserves + listens on; `a_via_relay` appends `/p2p/<A>` — the address B dials to
     // reach A through the relay. The `PeerId`s only name/route the hop, never authorize.
-    let client_a = build_dcutr_relay_client_swarm()?;
+    let client_a = build_loopback_punchable_client().await?;
     let a_peer = *client_a.local_peer_id();
     let relay_circuit = relay_addr
         .with(Protocol::P2p(relay_peer))
@@ -1279,8 +1313,8 @@ pub async fn connected_dcutr_stream_pair() -> Result<(P2pDuplex, P2pDuplex), Box
     // Client B dials A **through the relay** and opens the substream — via the production dialer
     // primitive (#136 N136.1), extracted so the LIVE agent path can call the identical logic
     // against a REAL relay instead of this in-process one.
-    let client_b = build_dcutr_relay_client_swarm()?;
-    let (b_driver, dialer_stream) = dcutr_dial_via_relay(client_b, a_via_relay, a_peer).await?;
+    let client_b = build_loopback_punchable_client().await?;
+    let (b_driver, dialer_stream) = dcutr_dial_via_relay(client_b, a_via_relay, a_peer, DCUTR_PUNCH_TIMEOUT).await?;
     b_driver.detach();
     let mut inbound_rx = inbound_rx;
     let listener_stream = inbound_rx.recv().await.ok_or("inbound DCUtR stream channel closed before any stream arrived")?;
@@ -1450,14 +1484,129 @@ async fn dcutr_reserve_and_accept_on(
 /// `PeerId` is ever an authorization input (invariant #1) — it only names the dial/route target.
 ///
 /// Returns the swarm driver's [`TaskGuard`] with the stream (see [`dcutr_reserve_and_accept`]:
-/// hold it for as long as the stream is used). Opening the stream is bounded by
+/// hold it for as long as the stream is used). The whole call is bounded by
 /// [`DCUTR_SETUP_TIMEOUT`].
+///
+/// **ct-agent#342:** the stream is opened ONLY on a real direct connection. After the relayed
+/// connection to `target_peer` exists this waits up to `punch_timeout` for a non-circuit
+/// `ConnectionEstablished` to it (the hole-punch's result), closes the circuit and waits for its
+/// `ConnectionClosed` -- `libp2p-stream`'s `open_stream` picks a random connection of the peer,
+/// so the circuit must be gone -- and only then opens the substream. Without a direct connection
+/// in time it returns `Err` and opens nothing: the caller stays on its relay leg.
 pub(crate) async fn dcutr_dial_via_relay(
     client: Swarm<DcutrRelayClientBehaviour>,
     peer_via_relay: Multiaddr,
     target_peer: libp2p::PeerId,
+    punch_timeout: Duration,
 ) -> Result<(TaskGuard<()>, P2pDuplex), BoxError> {
-    dcutr_dial_via_relay_on(&TASKS_LIVE, client, peer_via_relay, target_peer, DCUTR_SETUP_TIMEOUT).await
+    dcutr_dial_via_relay_on(&TASKS_LIVE, client, peer_via_relay, target_peer, DCUTR_SETUP_TIMEOUT, punch_timeout).await
+}
+
+/// ct-agent#342: how long [`dcutr_dial_via_relay`] waits, after the RELAYED connection to the
+/// target exists, for the hole-punch to yield a real direct (non-circuit) connection. Shorter than
+/// [`DCUTR_SETUP_TIMEOUT`] (which bounds the whole call) and shorter than the initiator's own
+/// accept window ([`DCUTR_SETUP_TIMEOUT`] from its advertisement), so a failed punch is reported by
+/// this bound and not by the outer one.
+pub(crate) const DCUTR_PUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// ct-agent#342: how long to wait for the relayed (circuit) connection to be gone once the direct
+/// one exists and the circuit was asked to close. Past this the upgrade is reported as failed.
+const DCUTR_CIRCUIT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// ct-agent#342: the gate of the DCUtR cutover. Called with the relayed connection(s) to `target`
+/// that already exist (`relayed`); returns `Ok(())` only once
+///
+/// 1. a **direct** (non-circuit, `!endpoint.is_relayed()`) connection to `target` is established --
+///    the observable result of a successful hole-punch (`dcutr::Event { result: Ok(_) }` is only
+///    emitted on the side that dialed the punch, a simultaneous-open can leave the direct
+///    connection as an INBOUND one without that event, so the connection itself is the criterion;
+///    the peer id is authenticated by the transport's Noise, it is never an authorization input), and
+/// 2. every relayed connection to `target` is closed again.
+///
+/// Step 2 is what makes "open the channel substream on the direct connection" true: libp2p-stream's
+/// `Control::open_stream(peer)` picks a RANDOM established connection to `peer`
+/// (`libp2p-stream-0.4.0-alpha`, `shared.rs::Shared::sender`), it has no per-connection selection,
+/// so the circuit must be gone before the stream is requested. If no direct connection forms
+/// within `punch_timeout` (or the circuit does not close within
+/// [`DCUTR_CIRCUIT_CLOSE_TIMEOUT`]) this returns `Err` and the caller must NOT open anything: the
+/// session stays on the edge relay leg.
+async fn await_direct_and_drop_circuit(
+    client: &mut Swarm<DcutrRelayClientBehaviour>,
+    target: libp2p::PeerId,
+    mut relayed: std::collections::HashSet<libp2p::swarm::ConnectionId>,
+    punch_timeout: Duration,
+    dbg: bool,
+) -> Result<(), String> {
+    fn log(dbg: bool, ev: &SwarmEvent<DcutrRelayClientBehaviourEvent>) {
+        if dbg {
+            eprintln!("ct-agent channel: debug dcutr_dial_via_relay swarm event: {ev:?}");
+        } else if matches!(
+            ev,
+            SwarmEvent::OutgoingConnectionError { .. } | SwarmEvent::IncomingConnectionError { .. }
+        ) || matches!(ev, SwarmEvent::Behaviour(DcutrRelayClientBehaviourEvent::Dcutr(_)))
+        {
+            eprintln!("ct-agent channel: dcutr_dial_via_relay swarm event: {ev:?}");
+        }
+    }
+    let punch = async {
+        loop {
+            let Some(ev) = client.next().await else {
+                return Err(format!("swarm ended before a direct connection to {target} formed"));
+            };
+            log(dbg, &ev);
+            match &ev {
+                SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } if *peer_id == target => {
+                    if endpoint.is_relayed() {
+                        relayed.insert(*connection_id);
+                    } else {
+                        return Ok(());
+                    }
+                }
+                SwarmEvent::ConnectionClosed { connection_id, .. } => {
+                    relayed.remove(connection_id);
+                }
+                _ => {}
+            }
+        }
+    };
+    match tokio::time::timeout(punch_timeout, punch).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err(format!(
+                "no direct connection to {target} within {punch_timeout:?} (hole-punch did not succeed)"
+            ))
+        }
+    }
+    for id in relayed.iter().copied().collect::<Vec<_>>() {
+        client.close_connection(id);
+    }
+    let closed = async {
+        while !relayed.is_empty() {
+            let Some(ev) = client.next().await else {
+                return Err(format!("swarm ended while closing the circuit to {target}"));
+            };
+            log(dbg, &ev);
+            match &ev {
+                SwarmEvent::ConnectionClosed { connection_id, .. } => {
+                    relayed.remove(connection_id);
+                }
+                // A late relayed connection (a DCUtR retry's) would be a circuit again: close it too.
+                SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. }
+                    if *peer_id == target && endpoint.is_relayed() =>
+                {
+                    relayed.insert(*connection_id);
+                    client.close_connection(*connection_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(DCUTR_CIRCUIT_CLOSE_TIMEOUT, closed).await {
+        Ok(r) => r,
+        Err(_) => Err(format!("the relayed connection to {target} did not close within {DCUTR_CIRCUIT_CLOSE_TIMEOUT:?}")),
+    }
 }
 
 /// [`dcutr_dial_via_relay`] counted on `gauge`, with the setup bound as a parameter (tests).
@@ -1467,11 +1616,12 @@ async fn dcutr_dial_via_relay_on(
     peer_via_relay: Multiaddr,
     target_peer: libp2p::PeerId,
     setup_timeout: Duration,
+    punch_timeout: Duration,
 ) -> Result<(TaskGuard<()>, P2pDuplex), BoxError> {
     let mut control = client.behaviour().stream.new_control();
     // #136: offer direct TCP+QUIC candidates so DCUtR can punch (else only the relay leg exists).
     add_direct_punch_listeners(&mut client)?;
-    let (outbound_tx, outbound_rx) = tokio::sync::oneshot::channel();
+    let (outbound_tx, outbound_rx) = tokio::sync::oneshot::channel::<Result<_, String>>();
     // #248 (found live: bob-2's accept-role process genuinely emits NOTHING between its own
     // reflexive line and the A2A handshake -- this loop, unlike dcutr_reserve_and_accept's
     // (the Initiate-role event loop), had no logging at all, even under CT_DEBUG_A2A_TIMING).
@@ -1484,12 +1634,19 @@ async fn dcutr_dial_via_relay_on(
             eprintln!("ct-agent channel: dcutr_dial_via_relay dial failed to even start: {e}");
             return;
         }
-        // Wait for the RELAYED connection to the target (not the hop to the relay) before opening.
+        // Wait for the RELAYED connection to the target (not the hop to the relay): DCUtR needs it
+        // to coordinate the punch. It is NOT where the channel substream goes (ct-agent#342).
+        let mut relayed = std::collections::HashSet::new();
         loop {
             match client.next().await {
-                Some(SwarmEvent::ConnectionEstablished { peer_id, .. }) if peer_id == target_peer => {
+                Some(SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. })
+                    if peer_id == target_peer =>
+                {
                     if dbg {
                         eprintln!("ct-agent channel: debug dcutr_dial_via_relay relayed connection to {target_peer} established");
+                    }
+                    if endpoint.is_relayed() {
+                        relayed.insert(connection_id);
                     }
                     break;
                 }
@@ -1508,6 +1665,14 @@ async fn dcutr_dial_via_relay_on(
                     return;
                 }
             }
+        }
+        // ct-agent#342: cut over only onto a REAL direct connection. Opening here used to put the
+        // substream on the circuit (Circuit-Relay v2 default limits apply) while the flag claimed
+        // "direct". No direct connection in time -> report failure; the caller stays on the relay leg.
+        if let Err(e) = await_direct_and_drop_circuit(&mut client, target_peer, relayed, punch_timeout, dbg).await {
+            eprintln!("ct-agent channel: dcutr_dial_via_relay upgrade failed, staying on the relay leg: {e}");
+            let _ = outbound_tx.send(Err(e));
+            return;
         }
         let open = control.open_stream(target_peer, CT_CHANNEL_PROTOCOL);
         tokio::pin!(open);
@@ -1538,10 +1703,11 @@ async fn dcutr_dial_via_relay_on(
                             if dbg {
                                 eprintln!("ct-agent channel: debug dcutr_dial_via_relay channel stream opened to {target_peer}");
                             }
-                            let _ = tx.send(stream);
+                            let _ = tx.send(Ok(stream));
                         }
-                        (Err(e), Some(_)) => {
+                        (Err(e), Some(tx)) => {
                             eprintln!("ct-agent channel: dcutr_dial_via_relay open_stream to {target_peer} failed: {e}");
+                            let _ = tx.send(Err(format!("open_stream to {target_peer} failed: {e}")));
                         }
                         _ => {}
                     }
@@ -1550,8 +1716,9 @@ async fn dcutr_dial_via_relay_on(
         }
     });
     match tokio::time::timeout(setup_timeout, outbound_rx).await {
-        Ok(Ok(stream)) => Ok((driver, stream.compat())),
-        Ok(Err(_)) => Err(format!("channel stream to {target_peer} did not open through the relay").into()),
+        Ok(Ok(Ok(stream))) => Ok((driver, stream.compat())),
+        Ok(Ok(Err(e))) => Err(e.into()),
+        Ok(Err(_)) => Err(format!("channel stream to {target_peer} did not open (swarm driver ended)").into()),
         Err(_) => Err(format!("channel stream to {target_peer} not open within {setup_timeout:?}").into()),
     }
 }
@@ -1722,6 +1889,40 @@ where
     RR: AsyncRead + Unpin,
     P: AsyncRead + AsyncWrite + Unpin,
 {
+    run_channel_session_upgradable_dcutr_on(
+        relay_send,
+        relay_recv,
+        local,
+        role,
+        own_noise_private,
+        peer_noise_public,
+        client,
+        circuit_relay,
+        DCUTR_PUNCH_TIMEOUT,
+    )
+    .await
+}
+
+/// [`run_channel_session_upgradable_dcutr`] with the hole-punch bound as a parameter (ct-agent#342,
+/// tests). The session cuts over to the direct leg ONLY if a real direct connection forms within
+/// `punch_timeout` ([`dcutr_dial_via_relay_on`]); otherwise it stays on the relay leg.
+#[allow(clippy::too_many_arguments)]
+async fn run_channel_session_upgradable_dcutr_on<RW, RR, P>(
+    relay_send: RW,
+    relay_recv: RR,
+    local: P,
+    role: crate::channel_run::ChannelRole,
+    own_noise_private: &[u8; 32],
+    peer_noise_public: &[u8; 32],
+    client: Swarm<DcutrRelayClientBehaviour>,
+    circuit_relay: Multiaddr,
+    punch_timeout: Duration,
+) -> Result<(), BoxError>
+where
+    RW: AsyncWrite + Unpin,
+    RR: AsyncRead + Unpin,
+    P: AsyncRead + AsyncWrite + Unpin,
+{
     use ct_common::upgrade::{
         run_upgradable_session_initiator, run_upgradable_session_responder_verified, Role,
         UpgradeCoordinator,
@@ -1799,7 +2000,7 @@ where
                     // Relay-pin the peer-conveyed circuit address, then dial the target through it.
                     let target = dcutr_upgrade_target(&ep, &circuit_relay)?;
                     let addr: Multiaddr = ep.parse().ok()?;
-                    let (driver, stream) = dcutr_dial_via_relay(client, addr, target).await.ok()?;
+                    let (driver, stream) = dcutr_dial_via_relay(client, addr, target, punch_timeout).await.ok()?;
                     {
                         use ct_common::sync::MutexExt;
                         *driver_slot.lock_safe() = Some(driver);
@@ -2441,7 +2642,11 @@ mod tests {
 
     /// An in-process Circuit-Relay v2 node on loopback, driven for the test's lifetime.
     async fn loopback_relay() -> (Multiaddr, libp2p::PeerId) {
-        let mut relay = build_relay_swarm().unwrap();
+        loopback_relay_with(relay::Config::default()).await
+    }
+
+    async fn loopback_relay_with(config: relay::Config) -> (Multiaddr, libp2p::PeerId) {
+        let mut relay = build_relay_swarm_with(config).unwrap();
         let relay_peer = *relay.local_peer_id();
         relay.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap()).unwrap();
         let relay_addr: Multiaddr = loop {
@@ -2465,14 +2670,14 @@ mod tests {
         let (relay_addr, relay_peer) = loopback_relay().await;
         let relay_circuit = relay_addr.with(Protocol::P2p(relay_peer)).with(Protocol::P2pCircuit);
 
-        let client_a = build_dcutr_relay_client_swarm().unwrap();
+        let client_a = build_loopback_punchable_client().await.unwrap();
         let a_peer = *client_a.local_peer_id();
         let a_via_relay = relay_circuit.clone().with(Protocol::P2p(a_peer));
         let (a_driver, inbound_rx) =
             dcutr_reserve_and_accept_on(&GAUGE, client_a, relay_circuit, Duration::from_secs(10)).await.unwrap();
-        let client_b = build_dcutr_relay_client_swarm().unwrap();
+        let client_b = build_loopback_punchable_client().await.unwrap();
         let (b_driver, mut dialer) =
-            dcutr_dial_via_relay_on(&GAUGE, client_b, a_via_relay, a_peer, Duration::from_secs(10)).await.unwrap();
+            dcutr_dial_via_relay_on(&GAUGE, client_b, a_via_relay, a_peer, Duration::from_secs(10), Duration::from_secs(5)).await.unwrap();
         let mut inbound_rx = inbound_rx;
         let mut listener = tokio::time::timeout(Duration::from_secs(10), inbound_rx.recv()).await.unwrap().unwrap();
         assert_eq!(GAUGE.get(), 2, "both swarms are driven while the session holds their guards");
@@ -2554,7 +2759,7 @@ mod tests {
         let t = std::time::Instant::now();
         let r = tokio::time::timeout(
             SETUP_HANG_BACKSTOP,
-            dcutr_dial_via_relay_on(&GAUGE, client, via, nobody, Duration::from_millis(500)),
+            dcutr_dial_via_relay_on(&GAUGE, client, via, nobody, Duration::from_millis(500), Duration::from_millis(200)),
         )
         .await
         .unwrap_or_else(|_| {
@@ -2568,6 +2773,200 @@ mod tests {
             "the dial must end by its own 500 ms bound, got: {e} (after {took:?})"
         );
         assert!(gauge_settles_at(&GAUGE, 0).await, "the driver of a failed dial is gone");
+    }
+
+    /// ct-agent#342: a target that can never punch -- a plain Circuit-Relay v2 client with the
+    /// channel stream behaviour but NO DCUtR -- reserved on `relay_circuit`. Returns its peer id,
+    /// its via-relay address and the queue of inbound channel substreams. Unlike a DCUtR client on
+    /// loopback (whether its observed address is reachable depends on listener timing) the punch
+    /// toward this one is impossible by construction.
+    async fn punch_incapable_target(
+        relay_circuit: Multiaddr,
+    ) -> (libp2p::PeerId, Multiaddr, tokio::sync::mpsc::Receiver<libp2p::Stream>) {
+        let mut client = build_relay_client_swarm().unwrap();
+        let peer = *client.local_peer_id();
+        let mut incoming = client.behaviour().stream.new_control().accept(CT_CHANNEL_PROTOCOL).unwrap();
+        client.listen_on(relay_circuit.clone()).unwrap();
+        let (reserved_tx, reserved_rx) = tokio::sync::oneshot::channel();
+        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            let mut reserved_tx = Some(reserved_tx);
+            loop {
+                tokio::select! {
+                    ev = client.next() => {
+                        if let Some(SwarmEvent::Behaviour(RelayClientBehaviourEvent::RelayClient(
+                            relay::client::Event::ReservationReqAccepted { .. },
+                        ))) = ev {
+                            if let Some(tx) = reserved_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                    Some((_peer, stream)) = incoming.next() => {
+                        let _ = inbound_tx.try_send(stream);
+                    }
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), reserved_rx).await.unwrap().unwrap();
+        (peer, relay_circuit.with(Protocol::P2p(peer)), inbound_rx)
+    }
+
+    #[tokio::test]
+    async fn dcutr_dial_never_cuts_over_to_the_circuit_when_no_punch_is_possible() {
+        // ct-agent#342: the relayed connection exists, the punch cannot happen. The dial used to
+        // open the channel substream on the circuit right away (and report "direct"); it must now
+        // report the upgrade as failed and open NOTHING.
+        static GAUGE: LiveGauge = LiveGauge::new();
+        let (relay_addr, relay_peer) = loopback_relay().await;
+        let relay_circuit = relay_addr.with(Protocol::P2p(relay_peer)).with(Protocol::P2pCircuit);
+        let (target, via, mut inbound) = punch_incapable_target(relay_circuit).await;
+
+        let client = build_loopback_punchable_client().await.unwrap();
+        let t = std::time::Instant::now();
+        let r = dcutr_dial_via_relay_on(&GAUGE, client, via, target, Duration::from_secs(20), Duration::from_millis(1500)).await;
+        let Err(e) = r else { panic!("no punch is possible, so there must be no stream") };
+        assert!(
+            e.to_string().contains("no direct connection to") && e.to_string().contains("within 1.5s"),
+            "the dial must end by the punch bound, got: {e} (after {:?})",
+            t.elapsed()
+        );
+        // The target never saw a channel substream: nothing rode the circuit.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), inbound.recv()).await.is_err(),
+            "a channel substream reached the target over the circuit"
+        );
+        assert!(gauge_settles_at(&GAUGE, 0).await, "the driver of the failed upgrade is gone");
+    }
+
+    #[tokio::test]
+    async fn upgradable_dcutr_session_stays_on_the_relay_leg_when_the_upgrade_fails() {
+        // ct-agent#342: the full NAT-to-NAT composition with a punch that does not succeed in
+        // time (bound = 0: the direct connection can never be there yet). The responder's dial
+        // reports failure -> no upgrade -> the session goes on over the (in-memory) relay leg,
+        // byte-exact, both BEFORE and AFTER the failed upgrade attempt has finished.
+        use crate::channel_run::ChannelRole;
+        use ct_common::noise::generate_static_keypair;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        tokio::time::timeout(Duration::from_secs(30), async move {
+            let (relay_addr, relay_peer) = loopback_relay().await;
+            let circuit: Multiaddr = relay_addr.with(Protocol::P2p(relay_peer)).with(Protocol::P2pCircuit);
+            let a = generate_static_keypair();
+            let b = generate_static_keypair();
+            let (a_priv, a_pub, b_priv, b_pub) = (a.private, a.public, b.private, b.public);
+            let (a2b_w, a2b_r) = tokio::io::duplex(1 << 16);
+            let (b2a_w, b2a_r) = tokio::io::duplex(1 << 16);
+            let (ini_app, ini_test) = tokio::io::duplex(1 << 16);
+            let (_ini_r, mut ini_feed) = tokio::io::split(ini_test);
+            let (resp_app, resp_test) = tokio::io::duplex(1 << 16);
+            let (mut resp_out, _resp_w) = tokio::io::split(resp_test);
+
+            let circ_i = circuit.clone();
+            let client_i = build_loopback_punchable_client().await.unwrap();
+            let init = tokio::spawn(async move {
+                run_channel_session_upgradable_dcutr_on(
+                    a2b_w, b2a_r, ini_app, ChannelRole::Initiate, &a_priv, &b_pub, client_i, circ_i, Duration::ZERO,
+                )
+                .await
+            });
+            let client_r = build_loopback_punchable_client().await.unwrap();
+            let resp = tokio::spawn(async move {
+                run_channel_session_upgradable_dcutr_on(
+                    b2a_w, a2b_r, resp_app, ChannelRole::Accept, &b_priv, &a_pub, client_r, circuit, Duration::ZERO,
+                )
+                .await
+            });
+
+            let first: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+            ini_feed.write_all(&first).await.unwrap();
+            ini_feed.flush().await.unwrap();
+            let mut got = vec![0u8; first.len()];
+            resp_out.read_exact(&mut got).await.expect("first payload arrives");
+            assert_eq!(got, first);
+
+            // Let the failed upgrade attempt run its course, then keep using the session.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(!init.is_finished() && !resp.is_finished(), "the session must survive the failed upgrade");
+            let second: Vec<u8> = (0..5000u32).map(|i| (i % 241) as u8).collect();
+            ini_feed.write_all(&second).await.unwrap();
+            ini_feed.flush().await.unwrap();
+            let mut got = vec![0u8; second.len()];
+            resp_out.read_exact(&mut got).await.expect("second payload arrives on the relay leg");
+            assert_eq!(got, second, "the session keeps working on the relay leg after a failed upgrade (#342)");
+
+            init.abort();
+            resp.abort();
+        })
+        .await
+        .expect("the session on the relay leg delivers within 30s");
+    }
+
+    /// ct-agent#342: push `n` bytes each way through the two stream ends and read `n` back each way;
+    /// returns how many bytes (n or 0) each side received completely within 10 s.
+    async fn pump_both_ways(mut a: P2pDuplex, mut b: P2pDuplex, n: usize) -> (usize, usize) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        let (d1, d2) = (data.clone(), data);
+        let wa = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(&mut a);
+            let write = async { let _ = w.write_all(&d1).await; let _ = w.flush().await; };
+            let mut buf = vec![0u8; n];
+            let read = tokio::time::timeout(Duration::from_secs(10), r.read_exact(&mut buf));
+            let (_, got) = tokio::join!(write, read);
+            matches!(got, Ok(Ok(_))) && buf == d1
+        });
+        let wb = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(&mut b);
+            let write = async { let _ = w.write_all(&d2).await; let _ = w.flush().await; };
+            let mut buf = vec![0u8; n];
+            let read = tokio::time::timeout(Duration::from_secs(10), r.read_exact(&mut buf));
+            let (_, got) = tokio::join!(write, read);
+            matches!(got, Ok(Ok(_))) && buf == d2
+        });
+        let (a_ok, b_ok) = (wa.await.unwrap(), wb.await.unwrap());
+        (if a_ok { n } else { 0 }, if b_ok { n } else { 0 })
+    }
+
+    #[tokio::test]
+    async fn a_direct_connection_cuts_over_and_outlives_the_relay_circuit_limit() {
+        // ct-agent#342: a relay whose per-circuit limit is 4 KiB. 256 KiB each way over the
+        // cut-over stream arrive complete: it rides the DIRECT connection, not the circuit.
+        const LIMIT: u64 = 4096;
+        const N: usize = 256 * 1024;
+        static GAUGE: LiveGauge = LiveGauge::new();
+        let small = relay::Config { max_circuit_bytes: LIMIT, ..relay::Config::default() };
+        let (relay_addr, relay_peer) = loopback_relay_with(small).await;
+        let relay_circuit = relay_addr.with(Protocol::P2p(relay_peer)).with(Protocol::P2pCircuit);
+
+        let client_a = build_loopback_punchable_client().await.unwrap();
+        let a_peer = *client_a.local_peer_id();
+        let a_via_relay = relay_circuit.clone().with(Protocol::P2p(a_peer));
+        let (a_driver, mut inbound_rx) =
+            dcutr_reserve_and_accept_on(&GAUGE, client_a, relay_circuit, Duration::from_secs(10)).await.unwrap();
+        let client_b = build_loopback_punchable_client().await.unwrap();
+        let (b_driver, dialer) =
+            dcutr_dial_via_relay_on(&GAUGE, client_b, a_via_relay, a_peer, Duration::from_secs(20), Duration::from_secs(10))
+                .await
+                .expect("the loopback punch succeeds, so the upgrade reports a stream");
+        let listener = tokio::time::timeout(Duration::from_secs(10), inbound_rx.recv()).await.unwrap().unwrap();
+
+        let (a_got, b_got) = pump_both_ways(dialer, listener, N).await;
+        assert_eq!((a_got, b_got), (N, N), "all {N} bytes each way arrive over the direct connection (> {LIMIT} B limit)");
+        drop((a_driver, b_driver));
+    }
+
+    #[tokio::test]
+    async fn the_same_relay_limit_does_break_a_stream_on_the_circuit() {
+        // The control of the test above: on this libp2p version the small per-circuit limit
+        // really does end a stream that rides the circuit, so "all bytes arrived" above is
+        // evidence of the direct connection and not of a lenient relay.
+        const LIMIT: u64 = 4096;
+        const N: usize = 256 * 1024;
+        let small = relay::Config { max_circuit_bytes: LIMIT, ..relay::Config::default() };
+        let (dialer, listener) = connected_relayed_stream_pair_via(build_relay_swarm_with(small).unwrap()).await.unwrap();
+        let (a_got, b_got) = pump_both_ways(dialer, listener, N).await;
+        assert!(a_got < N || b_got < N, "a {LIMIT} B circuit limit must cut a {N} B transfer (got {a_got}/{b_got})");
     }
 
     #[tokio::test]
@@ -3384,11 +3783,11 @@ mod tests {
             let (mut resp_out, _resp_w) = tokio::io::split(resp_test);
 
             let circ_i = circuit.clone();
-            let client_i = build_dcutr_relay_client_swarm().unwrap();
+            let client_i = build_loopback_punchable_client().await.unwrap();
             let init = tokio::spawn(async move {
                 run_channel_session_upgradable_dcutr(a2b_w, b2a_r, ini_app, ChannelRole::Initiate, &a_priv, &b_pub, client_i, circ_i).await
             });
-            let client_r = build_dcutr_relay_client_swarm().unwrap();
+            let client_r = build_loopback_punchable_client().await.unwrap();
             let resp = tokio::spawn(async move {
                 run_channel_session_upgradable_dcutr(b2a_w, a2b_r, resp_app, ChannelRole::Accept, &b_priv, &a_pub, client_r, circuit).await
             });
