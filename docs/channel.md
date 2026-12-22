@@ -359,6 +359,67 @@ predates `'F'` refuses it, costing one extra dial before the agent degrades to `
 [RFC 7540]: https://www.rfc-editor.org/rfc/rfc7540#section-6.7
 [CADS-Tunnel#528]: https://github.com/scimbe/CADS-Tunnel/issues/528
 
+## Terminating TLS at the agent (`CT_AGENT_ORIGIN_TLS`, `CT_AGENT_TLS_CERT`, `CT_AGENT_TLS_KEY`)
+
+By default the Browser Plane forwards a relayed stream to the Origin byte for byte, so an HTTPS
+Origin terminates the browser's TLS itself. A raw-TCP Origin such as `sshd` cannot. With
+`CT_AGENT_ORIGIN_TLS=terminate` the **agent** terminates the client's TLS with the hostname's own
+certificate and forwards the plaintext to `CT_AGENT_ORIGIN`; this is what `ct-agent ssh` connects to
+(see [quickstarts, section 3](quickstarts.md#3-ssh-over-a-tunnel)).
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `CT_AGENT_ORIGIN_TLS` | `passthrough` or `terminate`. Case-insensitive, surrounding whitespace ignored; unset or blank counts as `passthrough` | `passthrough` |
+| `CT_AGENT_TLS_CERT` | Path to the PEM certificate chain served in `terminate` mode, leaf first | `<dir>/fullchain.pem` |
+| `CT_AGENT_TLS_KEY` | Path to the PEM private key for the leaf | `<dir>/privkey.pem` |
+
+`<dir>` is `CT_ACME_CERT_OUT_DIR`, or `/shared/acme-cert` when that is unset or blank — the pair
+`ct-agent certificate` writes. Each path is resolved on its own, so setting only one leaves the other
+on its default. An unset or blank path counts as unset. `CT_AGENT_TLS_CERT` and `CT_AGENT_TLS_KEY`
+are read only with `terminate`; with `passthrough` they are ignored.
+
+What happens:
+
+- **Applies only to raw-forwarded streams** (`CT_AGENT_MODE=browser` with `CT_AGENT_HOSTNAME`). In
+  Noise mode the agent logs a warning at startup and the setting has no effect.
+- **Only a stream that starts with a TLS ClientHello is terminated.** Anything else (the Edge already
+  stripped TLS, or a plain client) is forwarded raw — unless SSH owner authentication is on, which it
+  is by default: then the stream is refused, because the owner-auth exchange runs inside the
+  terminated TLS session. `CT_AGENT_SSH_OWNER_AUTH=off` turns that check off (the agent then logs a
+  warning, and only sshd's own authentication protects the Origin). Owner authentication needs a
+  state directory (`CT_AGENT_STATE_DIR`) for its key; see the SSH help block in `ct-agent --help`.
+- **Handshake limit:** the client has 10 s to complete the TLS handshake. A failed handshake is
+  logged with the rustls reason (rate-limited) and the stream is dropped.
+- **Certificate renewal needs no restart.** When the modification time of either file changes, the
+  pair is reloaded, checked at most once every 30 s (on the next accepted connection). A reload
+  that fails — a half-written renewal, a key that does not match the chain — keeps the previous
+  pair and logs once until a reload succeeds again.
+- **`CT_AGENT_FRAMED_FALLBACK` is ignored** with `terminate` (logged once): the framed relay cannot
+  terminate TLS, so the agent registers the raw fallback instead.
+
+Errors:
+
+- A `CT_AGENT_ORIGIN_TLS` value other than `passthrough` or `terminate` makes the agent refuse to
+  start: `invalid CT_AGENT_ORIGIN_TLS '<value>' (expected passthrough|terminate)`. A typo does not
+  fall back to passthrough.
+- With `terminate`, the pair is loaded once at startup; if it cannot be read or parsed, if the chain
+  holds no certificate, or if the key does not match, the agent exits with an error naming both
+  files and the three variables that point at them.
+
+Example (`.env` of an agent in front of a local `sshd`, certificate renewed by `ct-agent certificate`
+into `./ct-agent-cert`):
+
+```bash
+CT_AGENT_MODE=browser
+CT_AGENT_HOSTNAME=<name>.example.org
+CT_AGENT_ORIGIN=127.0.0.1:22
+CT_AGENT_ORIGIN_TLS=terminate
+CT_ACME_CERT_OUT_DIR=./ct-agent-cert
+# or, for a pair kept elsewhere:
+# CT_AGENT_TLS_CERT=/etc/ssl/site/fullchain.pem
+# CT_AGENT_TLS_KEY=/etc/ssl/site/privkey.pem
+```
+
 ## Stopping and probing a long-running member
 
 A `ct-agent channel` process that joins a channel -- a persistent serve member, a forward on either
