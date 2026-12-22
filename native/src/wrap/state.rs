@@ -46,7 +46,7 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 
 /// Decode hex of any length.
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let digit = |b: u8| match b {

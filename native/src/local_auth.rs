@@ -847,11 +847,11 @@ impl MintedLink {
 /// `7d` / `24h` / `15m` / `90s` -- the largest unit that divides evenly.
 pub fn format_ttl(ttl: Duration) -> String {
     let s = ttl.as_secs();
-    if s > 0 && s % 86_400 == 0 {
+    if s > 0 && s.is_multiple_of(86_400) {
         format!("{}d", s / 86_400)
-    } else if s > 0 && s % 3_600 == 0 {
+    } else if s > 0 && s.is_multiple_of(3_600) {
         format!("{}h", s / 3_600)
-    } else if s > 0 && s % 60 == 0 {
+    } else if s > 0 && s.is_multiple_of(60) {
         format!("{}m", s / 60)
     } else {
         format!("{s}s")

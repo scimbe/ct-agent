@@ -351,7 +351,7 @@ fn status_healthz_flips_only_on_silence_and_recovers() {
     let mut err_seconds = 0u64;
     for now in t0..=end {
         let silent = silences.iter().any(|&s| now >= s && now < s + SILENCE);
-        if (now - t0) % KEEPALIVE == 0 && !silent {
+        if (now - t0).is_multiple_of(KEEPALIVE) && !silent {
             status.note_keepalive_at(now);
         }
         let ok = status.healthz_at(now).is_ok();
@@ -368,7 +368,7 @@ fn status_healthz_flips_only_on_silence_and_recovers() {
         if !ok {
             err_seconds += 1;
         }
-        if (now - t0) % DAY_SECS == 0 {
+        if (now - t0).is_multiple_of(DAY_SECS) {
             let snapshot = status.snapshot_at(now, &facts);
             assert_eq!(snapshot["healthy"], serde_json::json!(ok));
             assert_eq!(snapshot["registered"], serde_json::json!(true));
