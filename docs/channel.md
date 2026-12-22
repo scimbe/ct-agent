@@ -471,8 +471,10 @@ What the origin may rely on, and what it must not:
   the application reads no *other* identity-bearing header the proxy does not control.
 - The application should accept requests only from the proxy (loopback bind, or a unix socket with
   restrictive permissions), and must not offer a second, unauthenticated listener.
-- `X-Forwarded-For` and `X-Real-IP` as seen by the application describe the proxy's peer, which is
-  the agent on loopback. They are not the client's address and must not be used for access control.
+- `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Host` and `X-Forwarded-Proto` are not set by
+  anything trustworthy in this chain: if a client sends them, the agent passes them on unchanged. They
+  are not the client's address or host and must not be used for access control or for building
+  URLs. Leave oauth2-proxy's `reverse_proxy` option off for this reason (it would trust them).
 
 Minimal oauth2-proxy example (all names are placeholders; the proxy listens on loopback and the
 agent's `CT_AGENT_ORIGIN` points at it):
@@ -492,7 +494,6 @@ cookie_secure    = true
 cookie_samesite  = "lax"
 set_xauthrequest = true                            # X-Auth-Request-User / -Email for the upstream
 pass_user_headers = true                           # X-Forwarded-User / -Email, set by the proxy
-reverse_proxy    = true
 ```
 
 ```bash
