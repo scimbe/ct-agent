@@ -286,18 +286,23 @@ where
                     .await?;
                     return Ok(());
                 }
+                // ct-agent#343 / #335: authenticate BEFORE committing `local`. The accepted
+                // connections are verified as this session's attested peer (QUIC, channel stream,
+                // Noise_IK with `a2a_respond_verified`); a stranger, another serve session's
+                // initiator or a stale dial is closed and the window keeps running, and only a
+                // verified peer gets `local` and the pump. No verified peer by the window's end
+                // is the plain no-connection case below: the relay.
                 let accept_started = std::time::Instant::now();
-                match tokio::time::timeout(accept_timeout, ep.accept()).await {
-                    Ok(Some(incoming)) => {
-                        let conn = incoming.await?;
+                match accept_verified_direct(&ep, accept_timeout, own_noise_private, &peer_noise).await {
+                    Ok(verified) => {
                         if debug_timing_enabled() {
-                            eprintln!("ct-agent channel: debug direct accept connected in {}ms", accept_started.elapsed().as_millis());
+                            eprintln!("ct-agent channel: debug direct accept verified in {}ms", accept_started.elapsed().as_millis());
                         }
-                        run_channel_session(&conn, ChannelRole::Accept, own_noise_private, &peer_noise, local).await?;
+                        verified.run_session(&peer_noise, local).await?;
                     }
-                    Ok(None) => return Err("channel listener closed with no incoming".into()),
-                    Err(_timeout) => {
-                        eprintln!("ct-agent channel: no direct connection within {accept_timeout:?} — falling back to the edge relay (#72)");
+                    Err(DirectAcceptEnd::ListenerClosed) => return Err("channel listener closed with no incoming".into()),
+                    Err(DirectAcceptEnd::WindowEnded) => {
+                        eprintln!("ct-agent channel: no verified direct connection within {accept_timeout:?} — falling back to the edge relay (#72)");
                         join_via_relay_fallback(relay, request, holder, ChannelRole::Accept, own_noise_private, &peer_noise, local, upgrade).await?;
                     }
                 }

@@ -264,6 +264,30 @@ where
     // socket after close" assumption FALSE when `ct-agent` is a container's PID 1, since the netns is
     // torn down on exit with no stack left to flush the tail.)
     run_channel_session_on_stream(&mut send, &mut recv, role, own_noise_private, peer_noise_public, local).await?;
+    drain_quic_send(send).await;
+    Ok(())
+}
+
+/// ct-agent#343: what [`run_channel_session`] does after its handshake -- the pump and the #134
+/// send-drain -- for a direct connection whose handshake already ran, and verified the attested
+/// peer, inside the acceptor's accept window ([`super::connectivity::accept_verified_direct`]).
+pub(crate) async fn run_handshaken_quic_session<P>(
+    session: snow::TransportState,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    peer_noise_public: &[u8; 32],
+    local: P,
+) -> io::Result<()>
+where
+    P: AsyncRead + AsyncWrite + Unpin,
+{
+    pump_channel_session(session, &mut send, &mut recv, peer_noise_public, local).await?;
+    drain_quic_send(send).await;
+    Ok(())
+}
+
+/// The #134 graceful send-drain of a QUIC session.
+async fn drain_quic_send(mut send: quinn::SendStream) {
     // Graceful send-drain: wait until the peer has acknowledged receipt of all our stream data
     // (`stopped()` resolves after our `finish()` once the peer acks) BEFORE returning — so the
     // caller can drop the connection / exit without truncating the tail. Bounded so a vanished
@@ -276,7 +300,6 @@ where
     let _tail = super::health::health().quic_tail();
     let _ = send.finish(); // idempotent — the pump already FIN'd on EOF; ignore "already closed"
     let _ = tokio::time::timeout(SEND_DRAIN_TIMEOUT, send.stopped()).await;
-    Ok(())
 }
 
 /// #150: how long [`graceful_stream_drain`] waits for the peer to close before giving up — matches
@@ -325,8 +348,8 @@ where
 /// ever sends another byte (ct-agent#314). The same bound holds once the session's grant ended,
 /// for a session run inside a grant-end record (ct-agent#308).
 pub async fn run_channel_session_on_stream<W, R, P>(
-    send: W,
-    recv: R,
+    mut send: W,
+    mut recv: R,
     role: ChannelRole,
     own_noise_private: &[u8; 32],
     peer_noise_public: &[u8; 32],
@@ -336,6 +359,30 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
     P: AsyncRead + AsyncWrite + Unpin,
+{
+    // ct-agent#343: handshake, then pump -- two steps so the acceptor can authenticate a direct
+    // connection's peer BEFORE it commits `local` to it. Same order, bounds and counters as before.
+    let session = handshake_channel_session(&mut send, &mut recv, role, own_noise_private, peer_noise_public).await?;
+    pump_channel_session(session, &mut send, &mut recv, peer_noise_public, local).await
+}
+
+/// The #126-bounded handshake of a channel session over already-split halves: `Noise_IK`
+/// (`a2a_initiate` pins the peer, `a2a_respond_verified` refuses any initiator whose static key is
+/// not the attested `peer_noise_public`, ct-agent#35).
+/// ct-agent#343: split out of [`run_channel_session_on_stream`] so the acceptor can run it on
+/// a direct connection BEFORE committing the single-move `local` to it: a stranger, another
+/// session's initiator or a stale connection then fails here, with `local` untouched.
+/// [`pump_channel_session`] continues on the same halves.
+pub(crate) async fn handshake_channel_session<W, R>(
+    send: &mut W,
+    recv: &mut R,
+    role: ChannelRole,
+    own_noise_private: &[u8; 32],
+    peer_noise_public: &[u8; 32],
+) -> io::Result<snow::TransportState>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
 {
     // #248: count every wire byte this session moves, handshake included — real traffic
     // either way, and simpler than carving the handshake out. Shadows send/recv with
@@ -374,7 +421,27 @@ where
             handshake_started.elapsed().as_millis()
         );
     }
+    Ok(session)
+}
 
+/// The rest of a channel session after [`handshake_channel_session`]: the status line, the
+/// open/close session events, the live ticker, the Noise pump and the #150 drain -- the part that
+/// only starts once the peer is verified (ct-agent#343).
+pub(crate) async fn pump_channel_session<W, R, P>(
+    session: snow::TransportState,
+    send: &mut W,
+    recv: &mut R,
+    peer_noise_public: &[u8; 32],
+    local: P,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    P: AsyncRead + AsyncWrite + Unpin,
+{
+    // #248: counted like the handshake (see there).
+    let mut send = CountingWriter { inner: send };
+    let mut recv = CountingReader { inner: recv };
     eprintln!("{}", traffic_status_line());
     // ct-agent#178: one structured open/close pair per session, keyed by the peer's
     // (attestation-verified) Noise static key.
