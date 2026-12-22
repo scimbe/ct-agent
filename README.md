@@ -105,7 +105,7 @@ on the machine as the checker: `CT_AGENT_VERIFIER=/path/to/ct-agent`.
 This is the one supported way to install `ct-agent` — it downloads the right
 [prebuilt release binary](https://github.com/scimbe/ct-agent/releases) for your
 OS/arch itself, so there's no separate manual-download path to keep in sync. If
-you're contributing to `ct-agent` itself, `cargo build --release` (Rust 1.85+) works
+you're contributing to `ct-agent` itself, `cargo build --release` (Rust 1.89+) works
 as usual from a clone of this repo.
 
 Releases ship `ct-agent` and `ct-agent-supervisor` for Linux (x86_64, i686, aarch64), macOS
