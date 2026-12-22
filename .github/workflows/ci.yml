@@ -258,3 +258,5 @@ jobs:
         run: pwsh -File scripts/tests/test-setup-ps1-import-dotenv.ps1
       - name: setup.ps1 Install-Docker regression test
         run: pwsh -File scripts/tests/test-setup-ps1-docker.ps1
+      - name: setup.ps1 classic-release signature test (ct-agent#349)
+        run: pwsh -File scripts/tests/test-setup-ps1-release-signature.ps1

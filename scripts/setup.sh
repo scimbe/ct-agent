@@ -362,8 +362,11 @@ sha256_of() {
 # Check a downloaded release asset before it is installed, like `ct-agent update` does:
 #  1. it must hash to its published <asset>.sha256 (always);
 #  2. the signed release-manifest.json must verify against the pinned release key and list the
-#     same digest for this asset. Needs OpenSSL >= 3 (ed25519 `pkeyutl -rawin`); without it the
-#     signature is skipped with a warning. CT_AGENT_UPDATE_SKIP_VERIFY=1 skips step 2 on purpose.
+#     same digest for this asset. Needs OpenSSL >= 3 (ed25519 `pkeyutl -rawin`); without it step 2
+#     is skipped and step 3 (the hybrid manifest, a stronger signature) decides. A release WITHOUT
+#     a hybrid manifest (CT_AGENT_ALLOW_CLASSIC_RELEASE) then has nothing but the same-origin
+#     checksum behind it and is refused (ct-agent#349). CT_AGENT_UPDATE_SKIP_VERIFY=1 skips step 2
+#     on purpose and so accepts that.
 #  3. the hybrid manifest must verify (verify_hybrid_manifest below), on every path: with or
 #     without OpenSSL 3, and with step 2 skipped.
 verify_release_asset() {
@@ -388,11 +391,11 @@ verify_release_asset_in() {
 
   case "${CT_AGENT_UPDATE_SKIP_VERIFY:-}" in
     1|true|yes|on) warn "CT_AGENT_UPDATE_SKIP_VERIFY is set: Ed25519 release signature NOT verified"
-                   verify_hybrid_manifest "$tmp" "$file" "$asset" "$expected"; return $? ;;
+                   verify_hybrid_manifest "$tmp" "$file" "$asset" "$expected" 0; return $? ;;
   esac
   if ! command -v openssl >/dev/null 2>&1 || ! openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
     warn "OpenSSL >= 3 not found: the Ed25519 release signature is not checked here; the hybrid signature below is"
-    verify_hybrid_manifest "$tmp" "$file" "$asset" "$expected"
+    verify_hybrid_manifest "$tmp" "$file" "$asset" "$expected" 0
     return $?
   fi
   curl -fsSL "$base/release-manifest.json" -o "$tmp/manifest" \
@@ -421,7 +424,7 @@ verify_release_asset_in() {
     warn "the signed release-manifest.json is not the one of release v$VERSION"; return 1
   fi
   ok "release signature verified"
-  verify_hybrid_manifest "$tmp" "$file" "$asset" "$expected"
+  verify_hybrid_manifest "$tmp" "$file" "$asset" "$expected" 1
 }
 
 # The hybrid release key this script pins: hex of the encoded public key (Ed25519 and
@@ -750,8 +753,9 @@ pre_hybrid_digest() { # <asset> <sha256 of the download>
   printf '%s\n' "$PRE_HYBRID_SHA256" | grep -qxF "$2  $1"
 }
 
+# $5 is 1 when the Ed25519 release-manifest.json signature was verified, 0 when it was skipped.
 verify_hybrid_manifest() {
-  local tmp="$1" file="$2" asset="$3" expected="$4" base="${RELEASE_BASE%/}" size py keys
+  local tmp="$1" file="$2" asset="$3" expected="$4" ed25519="${5:-0}" base="${RELEASE_BASE%/}" size py keys
   if ! curl -fsSL "$base/release-manifest.hybrid" -o "$tmp/release-manifest.hybrid" 2>/dev/null; then
     if pre_hybrid_digest "$asset" "$expected"; then
       ok "release v0.8.1, from before the hybrid signature: this file is the one this script pins by SHA-256"
@@ -759,6 +763,14 @@ verify_hybrid_manifest() {
     fi
     case "${CT_AGENT_ALLOW_CLASSIC_RELEASE:-}" in
       1|true|yes|on)
+        if [ "$ed25519" != 1 ]; then
+          case "${CT_AGENT_UPDATE_SKIP_VERIFY:-}" in
+            1|true|yes|on) ;;
+            *) warn "this release has no hybrid manifest and its Ed25519 signature could not be verified (OpenSSL >= 3 missing): only a same-origin checksum would remain"
+               warn "install OpenSSL >= 3, or set CT_AGENT_UPDATE_SKIP_VERIFY=1 to accept the checksum alone"
+               return 1 ;;
+          esac
+        fi
         warn "this release has no hybrid manifest: installed on its classic checks alone (CT_AGENT_ALLOW_CLASSIC_RELEASE)"
         return 0 ;;
     esac
