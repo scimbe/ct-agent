@@ -420,6 +420,93 @@ CT_ACME_CERT_OUT_DIR=./ct-agent-cert
 # CT_AGENT_TLS_KEY=/etc/ssl/site/privkey.pem
 ```
 
+## Protecting an origin that has no authentication of its own: authenticate at the edge ([#292](https://github.com/scimbe/ct-agent/issues/292))
+
+An origin that is reachable on the same network as the agent, and has no login of its own, is
+protected only by whatever stands in front of it. The agent is not that layer, and it does not grow
+one: the decision is to put an **authenticating reverse proxy** (the oauth2-proxy pattern) in front of
+the published origin.
+
+Why not in the agent:
+
+- The agent forwards bytes. In `CT_AGENT_ORIGIN_TLS=passthrough` it never sees the HTTP request at
+  all; even with `terminate` it is a TLS-terminating byte pump, not an HTTP server. Credential
+  handling (OIDC flows, sessions, cookies, token refresh, logout) is a large, security-critical
+  surface that dedicated proxies already maintain.
+- The agent is the component an attacker would target. A check that lives inside it, and a secret it
+  holds, fall together with it. The `local-auth` gate protects the path *through the tunnel* (Mesh
+  Plane); it does not help against a client that reaches the origin's own socket, or against a
+  compromised agent. A proxy that is a separate process with its own credentials keeps that
+  boundary.
+- Authentication policy (which identity provider, which users, which groups) differs per origin and
+  belongs with the origin's operator, not in a generic transport component.
+
+The pattern:
+
+```text
+browser --TLS--> edge --> ct-agent --(plaintext, loopback)--> auth proxy --(loopback / unix socket)--> origin
+                                                              authenticates,
+                                                              forwards only if allowed
+```
+
+1. Run the proxy next to the agent. Point `CT_AGENT_ORIGIN` at the **proxy's** listener, not at the
+   application. With `CT_AGENT_ORIGIN_TLS=terminate` (see the previous section) the agent hands the
+   proxy plaintext HTTP; with `passthrough` the proxy must terminate TLS itself with the hostname's
+   certificate.
+2. Bind the application to loopback (`127.0.0.1`) or a unix socket, and bind the proxy's listener to
+   loopback too. Nothing but the agent (through the channel) and the proxy may reach either port. If
+   the application listens on a routable interface, a client on that network skips the proxy
+   entirely and the whole arrangement is cosmetic.
+3. Keep the proxy's credentials (OIDC client secret, cookie secret) in the proxy's own environment,
+   not in the agent's. The agent never needs them.
+
+What the origin may rely on, and what it must not:
+
+- The agent adds **no** identity or forwarding headers of its own, and it does not strip any: every
+  header the browser sent reaches the proxy unchanged.
+- Treat identity headers (`X-Forwarded-User`, `X-Forwarded-Email`, `X-Forwarded-Groups`,
+  `X-Forwarded-Access-Token`, `Authorization`, or whatever your setup uses) as trustworthy **only
+  when the proxy set them**. The proxy must overwrite or delete these on every request it forwards,
+  so a client cannot supply its own. oauth2-proxy does this for the headers it manages; check that
+  the application reads no *other* identity-bearing header the proxy does not control.
+- The application should accept requests only from the proxy (loopback bind, or a unix socket with
+  restrictive permissions), and must not offer a second, unauthenticated listener.
+- `X-Forwarded-For` and `X-Real-IP` as seen by the application describe the proxy's peer, which is
+  the agent on loopback. They are not the client's address and must not be used for access control.
+
+Minimal oauth2-proxy example (all names are placeholders; the proxy listens on loopback and the
+agent's `CT_AGENT_ORIGIN` points at it):
+
+```ini
+# oauth2-proxy.cfg
+http_address     = "127.0.0.1:4180"
+upstreams        = ["http://127.0.0.1:8080/"]      # the application, loopback only
+provider         = "oidc"
+oidc_issuer_url  = "https://idp.example.org/realms/example"
+client_id        = "my-app"
+# client_secret and cookie_secret come from the environment, not from this file:
+#   OAUTH2_PROXY_CLIENT_SECRET, OAUTH2_PROXY_COOKIE_SECRET
+redirect_url     = "https://app.example.org/oauth2/callback"
+email_domains    = ["example.org"]                 # or allowed_groups / authenticated_emails_file
+cookie_secure    = true
+cookie_samesite  = "lax"
+set_xauthrequest = true                            # X-Auth-Request-User / -Email for the upstream
+pass_user_headers = true                           # X-Forwarded-User / -Email, set by the proxy
+reverse_proxy    = true
+```
+
+```bash
+# ct-agent .env, next to the proxy
+CT_AGENT_MODE=browser
+CT_AGENT_HOSTNAME=app.example.org
+CT_AGENT_ORIGIN=127.0.0.1:4180
+CT_AGENT_ORIGIN_TLS=terminate
+```
+
+Check before relying on it: from another machine on the origin's network, request the
+application's own port directly. It must refuse the connection; a response means the proxy can be
+bypassed.
+
 ## Stopping and probing a long-running member
 
 A `ct-agent channel` process that joins a channel -- a persistent serve member, a forward on either
