@@ -17,6 +17,10 @@ use ct_common::a2a::{a2a_initiate, a2a_respond_verified};
 use ct_common::channel_quic::DIRECT_STREAM_SETUP_TIMEOUT;
 use ct_common::noise::noise_pump;
 
+/// The suite a channel handshake negotiated (classic `Noise_IK` or profile `mesh-pq`). Named here
+/// so the ct-wrap isolation rule keeps `ctwrap::mesh` out of every other channel file (ct-agent#343).
+pub(crate) type ChannelSuite = ct_common::ctwrap::mesh::MeshSuite;
+
 /// Which side of the A2A session this agent drives. Selected from the channel
 /// grant's `Direction`: the initiator dials + opens the stream; the responder
 /// accepts. (In `Noise_IK` the initiator also pins the peer's static key.)
@@ -317,7 +321,7 @@ where
 /// `suite`/`rekey` are what that handshake negotiated.
 pub(crate) async fn run_handshaken_quic_session<P>(
     session: snow::TransportState,
-    suite: ct_common::ctwrap::mesh::MeshSuite,
+    suite: ChannelSuite,
     rekey: Option<crate::mesh_pq::RekeyLimits>,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
@@ -452,7 +456,7 @@ pub(crate) async fn handshake_channel_session<W, R>(
     own_noise_private: &[u8; 32],
     peer_noise_public: &[u8; 32],
     pq: Option<&ct_common::ctwrap::mesh::MeshPq<'_>>,
-) -> io::Result<(snow::TransportState, ct_common::ctwrap::mesh::MeshSuite)>
+) -> io::Result<(snow::TransportState, ChannelSuite)>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -483,7 +487,7 @@ where
             )
             .await;
         }
-        let classic = ct_common::ctwrap::mesh::MeshSuite::Classic;
+        let classic = ChannelSuite::Classic;
         match role {
             ChannelRole::Initiate => {
                 a2a_initiate(&mut send, &mut recv, own_noise_private, peer_noise_public).await.map(|t| (t, classic))
@@ -518,7 +522,7 @@ where
 /// only starts once the peer is verified (ct-agent#343).
 pub(crate) async fn pump_channel_session<W, R, P>(
     session: snow::TransportState,
-    suite: ct_common::ctwrap::mesh::MeshSuite,
+    suite: ChannelSuite,
     send: &mut W,
     recv: &mut R,
     peer_noise_public: &[u8; 32],
@@ -575,7 +579,7 @@ where
     let (failed_tx, mut failed_rx) = tokio::sync::oneshot::channel();
     let write_failed = std::sync::Arc::new(std::sync::Mutex::new(None));
     // A session under ct-e2e/1 ends at its rekey limit (mesh_pq.rs); any other passes through.
-    let rekey = rekey.filter(|_| suite == ct_common::ctwrap::mesh::MeshSuite::CtE2e1);
+    let rekey = rekey.filter(|_| suite == ChannelSuite::CtE2e1);
     let local = crate::mesh_pq::RekeyLocal::new(local, rekey);
     let local = LocalFailSignal { inner: local, failed: Some(failed_tx), write_failed: write_failed.clone() };
     let grant_end = super::peer_grant::current_grant_end_record();

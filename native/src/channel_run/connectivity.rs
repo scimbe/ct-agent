@@ -886,7 +886,7 @@ pub(crate) struct VerifiedDirect {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
     session: snow::TransportState,
-    suite: ct_common::ctwrap::mesh::MeshSuite,
+    suite: ChannelSuite,
     rekey: Option<crate::mesh_pq::RekeyLimits>,
 }
 
@@ -1127,7 +1127,7 @@ where
     enum Won {
         /// `relay_live`: whether the relay leg is still parked (to be told to close) or already
         /// failed on its own (a finished future must not be polled again).
-        Direct { verified: VerifiedDirect, relay_live: bool },
+        Direct { verified: Box<VerifiedDirect>, relay_live: bool },
         Relay(ParkedRelayLeg),
     }
     let started = std::time::Instant::now();
@@ -1155,7 +1155,7 @@ where
                     elapsed_ms()
                 );
                 match direct.as_mut().await {
-                    Ok(verified) => Won::Direct { verified, relay_live: false },
+                    Ok(verified) => Won::Direct { verified: Box::new(verified), relay_live: false },
                     Err(direct_err) => {
                         eprintln!(
                             "ct-agent channel: accept-vs-relay race: direct path also gave up after {}ms \
@@ -1168,7 +1168,7 @@ where
             }
         },
         handshaken = &mut direct => match handshaken {
-            Ok(verified) => Won::Direct { verified, relay_live: true },
+            Ok(verified) => Won::Direct { verified: Box::new(verified), relay_live: true },
             Err(direct_err) => {
                 eprintln!(
                     "ct-agent channel: accept-vs-relay race: direct path gave up after {}ms ({direct_err}) -- \
