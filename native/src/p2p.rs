@@ -1937,12 +1937,22 @@ where
 
     match role {
         crate::channel_run::ChannelRole::Initiate => {
-            // Reserve on the relay up front → we know our advertised circuit address, and the inbound
-            // DCUtR stream (from the responder's dial) arrives on `inbound_rx` later.
+            // ct-agent#352: the relay session comes FIRST and never waits on DCUtR. The circuit-relay
+            // reservation is only needed for the optional upgrade, so it runs inside the offer
+            // closure -- which `run_upgradable_session_initiator` drives concurrently with the
+            // already-running relay session. A reservation that fails or hangs (a down or slow
+            // relay-node costs up to DCUTR_SETUP_TIMEOUT) therefore only means "no offer, no
+            // upgrade": the base session carries the data either way. The circuit address we
+            // advertise is known without the reservation.
             let own_peer = *client.local_peer_id();
             let advertise = circuit_relay.clone().with(Protocol::P2p(own_peer)).to_string();
-            // The swarm (relay reservation, circuit, DCUtR) runs until this session ends.
-            let (_swarm_driver, inbound_rx) = dcutr_reserve_and_accept(client, circuit_relay).await?;
+            // What the reservation produces, parked here -- outside both closures, which are
+            // `FnOnce` -- so the swarm (relay reservation, circuit, DCUtR) keeps running until the
+            // WHOLE session ends: dropping the driver early silently kills the DCUtR coordination.
+            let driver_slot: Arc<std::sync::Mutex<Option<TaskGuard<()>>>> = Arc::default();
+            let inbound_slot: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<P2pDuplex>>>> = Arc::default();
+            let (reserve_driver, reserve_inbound) = (Arc::clone(&driver_slot), Arc::clone(&inbound_slot));
+            let accept_inbound = Arc::clone(&inbound_slot);
             let coord = UpgradeCoordinator::with_backoff(Role::Initiator, 0, 1, 100);
             run_upgradable_session_initiator(
                 relay_send,
@@ -1953,7 +1963,23 @@ where
                 coord,
                 1,
                 pq,
-                || async move { Some(advertise) },
+                move || async move {
+                    match dcutr_reserve_and_accept(client, circuit_relay).await {
+                        Ok((driver, inbound_rx)) => {
+                            use ct_common::sync::MutexExt;
+                            *reserve_driver.lock_safe() = Some(driver);
+                            *reserve_inbound.lock_safe() = Some(inbound_rx);
+                            Some(advertise)
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "ct-agent channel: DCUtR relay reservation failed ({e}); \
+                                 the session stays on the relay, no direct upgrade is offered"
+                            );
+                            None
+                        }
+                    }
+                },
                 // ct-agent#370: inbound_rx can now carry more than one candidate stream (any
                 // network-adjacent peer that reaches the listener before the real one does adds
                 // itself to the queue) -- try each in turn, bounded by DCUTR_SETUP_TIMEOUT
@@ -1961,6 +1987,10 @@ where
                 // runs out. A third party's stream fails the handshake and costs one iteration,
                 // never the whole upgrade slot.
                 move || async move {
+                    let inbound_rx = {
+                        use ct_common::sync::MutexExt;
+                        accept_inbound.lock_safe().take()?
+                    };
                     accept_first_authenticated(inbound_rx, DCUTR_SETUP_TIMEOUT, DCUTR_HANDSHAKE_TIMEOUT, |stream| {
                         crate::mesh_pq::direct_over_duplex(stream, false, &direct_priv, &direct_peer, pq)
                     })
@@ -2906,6 +2936,84 @@ mod tests {
         })
         .await
         .expect("the session on the relay leg delivers within 30s");
+    }
+
+    /// ct-agent#352: run both sides of an upgradable DCUtR session where the INITIATOR's relay
+    /// reservation cannot succeed (`initiator_circuit`), and check the base relay session carries
+    /// data both ways, promptly, without either side ending early.
+    async fn session_survives_a_failing_reservation(initiator_circuit: Multiaddr) {
+        use crate::channel_run::ChannelRole;
+        use ct_common::noise::generate_static_keypair;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (relay_addr, relay_peer) = loopback_relay().await;
+        let circuit: Multiaddr = relay_addr.with(Protocol::P2p(relay_peer)).with(Protocol::P2pCircuit);
+        let a = generate_static_keypair();
+        let b = generate_static_keypair();
+        let (a_priv, a_pub, b_priv, b_pub) = (a.private, a.public, b.private, b.public);
+        let (a2b_w, a2b_r) = tokio::io::duplex(1 << 16);
+        let (b2a_w, b2a_r) = tokio::io::duplex(1 << 16);
+        let (ini_app, ini_test) = tokio::io::duplex(1 << 16);
+        let (mut ini_out, mut ini_feed) = tokio::io::split(ini_test);
+        let (resp_app, resp_test) = tokio::io::duplex(1 << 16);
+        let (mut resp_out, mut resp_feed) = tokio::io::split(resp_test);
+
+        let client_i = build_loopback_punchable_client().await.unwrap();
+        let init = tokio::spawn(async move {
+            run_channel_session_upgradable_dcutr_on(
+                a2b_w, b2a_r, ini_app, ChannelRole::Initiate, &a_priv, &b_pub, client_i, initiator_circuit, Duration::ZERO,
+            )
+            .await
+        });
+        let client_r = build_loopback_punchable_client().await.unwrap();
+        let resp = tokio::spawn(async move {
+            run_channel_session_upgradable_dcutr_on(
+                b2a_w, a2b_r, resp_app, ChannelRole::Accept, &b_priv, &a_pub, client_r, circuit, Duration::ZERO,
+            )
+            .await
+        });
+
+        // Far below DCUTR_SETUP_TIMEOUT (30 s): the session must not wait for the reservation.
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let up: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+            ini_feed.write_all(&up).await.unwrap();
+            ini_feed.flush().await.unwrap();
+            let mut got = vec![0u8; up.len()];
+            resp_out.read_exact(&mut got).await.expect("initiator -> responder payload arrives");
+            assert_eq!(got, up);
+            let down: Vec<u8> = (0..4000u32).map(|i| (i % 241) as u8).collect();
+            resp_feed.write_all(&down).await.unwrap();
+            resp_feed.flush().await.unwrap();
+            let mut got = vec![0u8; down.len()];
+            ini_out.read_exact(&mut got).await.expect("responder -> initiator payload arrives");
+            assert_eq!(got, down);
+        })
+        .await
+        .expect("a failed or stalled relay reservation must not hold up the base relay session (#352)");
+        assert!(!init.is_finished() && !resp.is_finished(), "the session must go on over the relay leg");
+        init.abort();
+        resp.abort();
+    }
+
+    #[tokio::test]
+    async fn upgradable_dcutr_initiator_session_runs_when_the_reservation_is_refused_at_once_352() {
+        // The reservation fails immediately (the circuit address cannot even be listened on):
+        // that used to end the initiator's whole session with the error.
+        session_survives_a_failing_reservation(Multiaddr::empty()).await;
+    }
+
+    #[tokio::test]
+    async fn upgradable_dcutr_initiator_session_runs_while_the_reservation_hangs_352() {
+        // The relay-node is unreachable (nothing listens there), so the reservation is never
+        // accepted and the setup wait would run its full 30 s: that used to delay the relay
+        // session's start by the same amount.
+        let (_relay_addr, relay_peer) = loopback_relay().await;
+        let dead: Multiaddr = Multiaddr::empty()
+            .with(Protocol::Ip4(std::net::Ipv4Addr::LOCALHOST))
+            .with(Protocol::Tcp(1))
+            .with(Protocol::P2p(relay_peer))
+            .with(Protocol::P2pCircuit);
+        session_survives_a_failing_reservation(dead).await;
     }
 
     /// ct-agent#342: push `n` bytes each way through the two stream ends and read `n` back each way;
