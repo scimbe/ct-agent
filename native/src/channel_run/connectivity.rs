@@ -878,14 +878,223 @@ where
     Err(last.unwrap_or_else(|| "relay ladder had no rungs to dial".into()))
 }
 
+/// ct-agent#343: a direct connection whose Noise_IK handshake has completed AND verified the
+/// attested peer key -- the only kind of direct connection the acceptor may commit `local` to.
+pub(crate) struct VerifiedDirect {
+    /// Held for the session's lifetime, like the borrowed `conn` of [`run_channel_session`].
+    conn: Connection,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    session: snow::TransportState,
+    suite: ct_common::ctwrap::mesh::MeshSuite,
+    rekey: Option<crate::mesh_pq::RekeyLimits>,
+}
+
+impl VerifiedDirect {
+    /// The session on the verified connection: the pump and the #134 drain, no second handshake.
+    pub(crate) async fn run_session<P>(self, peer_noise_public: &[u8; 32], local: P) -> Result<(), BoxError>
+    where
+        P: AsyncRead + AsyncWrite + Unpin,
+    {
+        let Self { conn, send, recv, session, suite, rekey } = self;
+        let ran = run_handshaken_quic_session(session, suite, rekey, send, recv, peer_noise_public, local).await;
+        drop(conn);
+        ran.map_err(Into::into)
+    }
+}
+
+/// Why [`accept_verified_direct`] returned no verified connection.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DirectAcceptEnd {
+    /// The accept window ended with no connection that verified as the attested peer (strangers
+    /// and failures were closed on the way). Not an error: the caller falls back to the relay.
+    WindowEnded,
+    /// The endpoint was closed.
+    ListenerClosed,
+}
+
+impl std::fmt::Display for DirectAcceptEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WindowEnded => f.write_str("no verified direct connection within the accept window"),
+            Self::ListenerClosed => f.write_str("channel listener closed with no incoming"),
+        }
+    }
+}
+
+/// ct-agent#343: how many direct connections may be in their pre-commit handshake at once. A
+/// connection arriving past it is refused at the QUIC layer (no state kept), so a flood holds at
+/// most this many handshakes -- each cut off after [`DIRECT_VERIFY_BOUND`] -- and never the
+/// window itself.
+pub(crate) const MAX_PENDING_DIRECT_VERIFICATIONS: usize = 8;
+
+/// ct-agent#343: the whole pre-commit verification of one direct connection (QUIC handshake,
+/// channel stream, Noise_IK), from the moment it was accepted. A partner needs a few round trips;
+/// a stalling stranger gets no more than the dialer's own patience ([`DIRECT_DIAL_TIMEOUT`]).
+pub(crate) const DIRECT_VERIFY_BOUND: std::time::Duration = DIRECT_DIAL_TIMEOUT;
+
+/// ct-agent#343: how long a verification that was already running when the accept window ended
+/// may still finish (capped by its own [`DIRECT_VERIFY_BOUND`]). Bounds how far past the window
+/// the arm can end, so a partner mid-handshake is not cut off at the very edge while a flood
+/// cannot stretch the window.
+pub(crate) const DIRECT_VERIFY_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The close reason a direct connection gets when it fails the pre-commit peer check -- visible
+/// to that dialer at once instead of after its idle timeout.
+const DIRECT_PEER_CHECK_FAILED: &[u8] = b"peer check failed (#343)";
+
+/// ct-agent#343: verify one accepted direct connection as this session's attested peer. `None`
+/// (and the connection closed with [`DIRECT_PEER_CHECK_FAILED`]) for anything else: another
+/// session's initiator, any host that reaches the UDP port (the listener checks no ALPN and no
+/// grant), a stale dial, a stalled or malformed handshake. Never touches `local`.
+async fn verify_direct_connection(
+    incoming: quinn::Incoming,
+    own_noise_private: [u8; 32],
+    peer_noise_public: [u8; 32],
+) -> Option<VerifiedDirect> {
+    let remote = incoming.remote_address();
+    let deadline = tokio::time::Instant::now() + DIRECT_VERIFY_BOUND;
+    let conn = match tokio::time::timeout_at(deadline, incoming).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => {
+            eprintln!("ct-agent channel: direct accept: QUIC handshake from {remote} failed ({e}) -- ignored (#343)");
+            return None;
+        }
+        Err(_) => {
+            eprintln!(
+                "ct-agent channel: direct accept: QUIC handshake from {remote} did not complete within \
+                 {DIRECT_VERIFY_BOUND:?} -- ignored (#343)"
+            );
+            return None;
+        }
+    };
+    let verified = tokio::time::timeout_at(deadline, async {
+        let (mut send, mut recv) =
+            open_channel_streams(&conn, ChannelRole::Accept, ct_common::channel_quic::DIRECT_STREAM_SETUP_TIMEOUT).await?;
+        let pq = crate::mesh_pq::channel_pq(&peer_noise_public)?;
+        let rekey = crate::mesh_pq::rekey_for(pq.as_ref());
+        let (session, suite) = handshake_channel_session(
+            &mut send,
+            &mut recv,
+            ChannelRole::Accept,
+            &own_noise_private,
+            &peer_noise_public,
+            pq.as_ref(),
+        )
+        .await?;
+        Ok::<_, std::io::Error>((send, recv, session, suite, rekey))
+    })
+    .await;
+    match verified {
+        Ok(Ok((send, recv, session, suite, rekey))) => Some(VerifiedDirect { conn, send, recv, session, suite, rekey }),
+        Ok(Err(e)) => {
+            eprintln!(
+                "ct-agent channel: direct accept: connection from {remote} is not this session's attested \
+                 peer ({e}) -- closed, still waiting (#343)"
+            );
+            conn.close(0u32.into(), DIRECT_PEER_CHECK_FAILED);
+            None
+        }
+        Err(_) => {
+            eprintln!(
+                "ct-agent channel: direct accept: connection from {remote} did not finish the peer check \
+                 within {DIRECT_VERIFY_BOUND:?} -- closed, still waiting (#343)"
+            );
+            conn.close(0u32.into(), DIRECT_PEER_CHECK_FAILED);
+            None
+        }
+    }
+}
+
+/// ct-agent#343 (also #335): the acceptor's direct arm, shared by the serial order and
+/// [`race_accept_against_relay`]. Accepts on the (possibly shared, #200) direct listener until a
+/// connection VERIFIES as this session's attested peer -- QUIC handshake, the #139-bounded
+/// channel stream and the #126-bounded Noise_IK handshake with `a2a_respond_verified` against
+/// `peer_noise_public` -- and only THEN does the caller commit the single-move `local` to it.
+/// Before, the first connection the listener returned was taken as the peer's: a stranger,
+/// another concurrent serve session's initiator or a stale `Incoming` made the real session fail
+/// instead of falling back to the relay. A connection that fails any step is closed with a reason
+/// and the arm keeps waiting; it is not an error, so it is no #250 flap and no backoff.
+///
+/// Bounds (flood): at most [`MAX_PENDING_DIRECT_VERIFICATIONS`] connections are verified at once,
+/// verified CONCURRENTLY (a stalling stranger does not queue the real peer behind it) and each
+/// within [`DIRECT_VERIFY_BOUND`]; a connection past the cap is refused without state. `window`
+/// bounds when a connection may be ACCEPTED -- none after it, including ones that queued
+/// meanwhile -- and verifications still running at its end get at most [`DIRECT_VERIFY_GRACE`],
+/// so the arm ends by `window + DIRECT_VERIFY_GRACE` however many strangers dial.
+///
+/// Concurrent serve sessions share the listener, so session A may accept session B's initiator.
+/// A cannot hand it over: which session a connection is for is only known from the key it
+/// attests, and attesting means finishing a Noise handshake against that session's keys. A closes
+/// it (with a reason) rather than silently consuming it into a failing session; B's initiator sees
+/// the close at once and retries/falls back through its own serve loop. A dispatcher keyed by the
+/// attested key would remove that loss; it needs a per-listener accept task and a registry of the
+/// waiting sessions' keys, which is not a contained change and is left to a follow-up.
+pub(crate) async fn accept_verified_direct(
+    ep: &Endpoint,
+    window: std::time::Duration,
+    own_noise_private: &[u8; 32],
+    peer_noise_public: &[u8; 32],
+) -> Result<VerifiedDirect, DirectAcceptEnd> {
+    let started = tokio::time::Instant::now();
+    let window_end = tokio::time::sleep_until(started + window);
+    let hard_end = tokio::time::sleep_until(started + window + DIRECT_VERIFY_GRACE);
+    tokio::pin!(window_end);
+    tokio::pin!(hard_end);
+    let mut pending: tokio::task::JoinSet<Option<VerifiedDirect>> = tokio::task::JoinSet::new();
+    let mut accepting = true;
+    loop {
+        if !accepting && pending.is_empty() {
+            return Err(DirectAcceptEnd::WindowEnded);
+        }
+        tokio::select! {
+            biased;
+            // A finished verification first: a verified peer wins even in the instant the window ends.
+            Some(done) = pending.join_next(), if !pending.is_empty() => {
+                if let Ok(Some(verified)) = done {
+                    // Aborted verifications drop their connections, which closes them.
+                    pending.abort_all();
+                    return Ok(verified);
+                }
+            }
+            // The window is checked before the next accept: quinn hands out a queued `Incoming` at once.
+            _ = &mut window_end, if accepting => accepting = false,
+            _ = &mut hard_end => return Err(DirectAcceptEnd::WindowEnded),
+            accepted = ep.accept(), if accepting => match accepted {
+                None => {
+                    if pending.is_empty() {
+                        return Err(DirectAcceptEnd::ListenerClosed);
+                    }
+                    accepting = false;
+                }
+                Some(incoming) if pending.len() >= MAX_PENDING_DIRECT_VERIFICATIONS => {
+                    eprintln!(
+                        "ct-agent channel: direct accept: {} connections are being checked already -- \
+                         refusing {} (#343)",
+                        pending.len(),
+                        incoming.remote_address()
+                    );
+                    incoming.refuse();
+                }
+                Some(incoming) => {
+                    pending.spawn(verify_direct_connection(incoming, *own_noise_private, *peer_noise_public));
+                }
+            },
+        }
+    }
+}
+
 /// ct-agent#22 (b), opt-in via `CT_CHANNEL_ACCEPT_RACE`: the acceptor's **accept-vs-relay**
 /// race, replacing the serial accept-then-relay wait of the `ChannelRole::Accept` arm in
 /// [`run_channel_join_with_admission`]. Two futures run side by side:
 ///
-/// * **direct** = `ep.accept()` AND the full transport handshake (`incoming.await`), bounded
-///   together by `accept_timeout`. Racing the *whole* handshake (not just `accept()`) is the
-///   side improvement the issue's Befund 1 names: a handshake that stalls or fails no longer
-///   ends the session (today's `incoming.await?`) -- it falls to the still-parked relay leg.
+/// * **direct** = [`accept_verified_direct`] (ct-agent#343): accept, QUIC handshake, channel
+///   stream and the responder Noise_IK handshake against the attested peer key, bounded together
+///   by `accept_timeout` (plus a short grace for a verification already running). It only wins
+///   with a connection that VERIFIED as this session's peer; a stranger, another session's
+///   initiator or a stalled handshake is closed and the arm keeps accepting, so none of them can
+///   make the race give up its parked relay leg. A window that ends with no verified peer falls
+///   to the still-parked relay leg.
 /// * **relay** = [`park_relay_leg_until`]: connect, present, park until paired + spliced.
 ///
 /// Whichever completes first wins. Direct won -> the relay leg is told to abandon and closes
@@ -898,8 +1107,8 @@ where
 /// parks on the relay only after its direct dial came back `Unreachable`, dropping the
 /// `connecting` future -- so the peer we are paired with can never be on both transports.
 /// When both futures are ready in the same poll the relay is preferred (`biased`): an
-/// admitted relay leg means the partner is definitely waiting there, whereas a direct
-/// connection may be another session's initiator (#200 shared listener, Befund 3).
+/// admitted relay leg means the partner is definitely waiting there (a direct connection is
+/// verified as the attested peer before it can win, #343, so this is now only a tie-break).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn race_accept_against_relay<P>(
     ep: Endpoint,
@@ -918,7 +1127,7 @@ where
     enum Won {
         /// `relay_live`: whether the relay leg is still parked (to be told to close) or already
         /// failed on its own (a finished future must not be polled again).
-        Direct { conn: Connection, relay_live: bool },
+        Direct { verified: VerifiedDirect, relay_live: bool },
         Relay(ParkedRelayLeg),
     }
     let started = std::time::Instant::now();
@@ -926,18 +1135,8 @@ where
     // Boxed (not `tokio::pin!`) so each loser can be dropped explicitly BEFORE the winner's
     // session starts -- a half-done `Incoming` held for a session's lifetime would stall
     // that dialer's handshake; a `pin!`ed future only drops at the end of this scope.
-    let mut direct = Box::pin(async {
-        let handshake = async {
-            match ep.accept().await {
-                Some(incoming) => incoming.await.map_err(BoxError::from),
-                None => Err(BoxError::from("channel listener closed with no incoming")),
-            }
-        };
-        match tokio::time::timeout(accept_timeout, handshake).await {
-            Ok(handshaken) => handshaken,
-            Err(_timeout) => Err(format!("no direct connection within {accept_timeout:?}").into()),
-        }
-    });
+    // ct-agent#343: the direct arm only wins with a connection that VERIFIED as the attested peer.
+    let mut direct = Box::pin(accept_verified_direct(&ep, accept_timeout, own_noise_private, peer_noise_public));
     let (abandon_tx, abandon_rx) = tokio::sync::oneshot::channel::<()>();
     let mut relay_leg = Box::pin(park_relay_leg_until(relay, request, holder, async move {
         let _ = abandon_rx.await;
@@ -956,7 +1155,7 @@ where
                     elapsed_ms()
                 );
                 match direct.as_mut().await {
-                    Ok(conn) => Won::Direct { conn, relay_live: false },
+                    Ok(verified) => Won::Direct { verified, relay_live: false },
                     Err(direct_err) => {
                         eprintln!(
                             "ct-agent channel: accept-vs-relay race: direct path also gave up after {}ms \
@@ -969,7 +1168,7 @@ where
             }
         },
         handshaken = &mut direct => match handshaken {
-            Ok(conn) => Won::Direct { conn, relay_live: true },
+            Ok(verified) => Won::Direct { verified, relay_live: true },
             Err(direct_err) => {
                 eprintln!(
                     "ct-agent channel: accept-vs-relay race: direct path gave up after {}ms ({direct_err}) -- \
@@ -986,7 +1185,7 @@ where
         },
     };
     match won {
-        Won::Direct { conn, relay_live } => {
+        Won::Direct { verified, relay_live } => {
             // Tell the parked leg to close itself explicitly and wait (bounded) for it to do so:
             // the transport lives inside that future, so this is the only place it can be
             // closed rather than dropped. A leg that was admitted in the same instant (the
@@ -1007,9 +1206,7 @@ where
                 "ct-agent channel: accept-vs-relay race: direct won after {}ms -- relay leg closed (#22)",
                 elapsed_ms()
             );
-            run_channel_session(&conn, ChannelRole::Accept, own_noise_private, peer_noise_public, local)
-                .await
-                .map_err(Into::into)
+            verified.run_session(peer_noise_public, local).await
         }
         Won::Relay(leg) => {
             // Drop the accept future now (not at scope end): an in-flight `Incoming` it may
