@@ -26,11 +26,14 @@ RUN apt-get update \
 # attacker an unprivileged account instead of container-root. 65532 matches this
 # product family's existing non-root baseline (CADS-Tunnel's relay-node, #305/#667)
 # -- one convention across the fleet, not a value picked in isolation here. No
-# /etc/passwd entry is created (the Agent only ever reads CT_AGENT_* env vars, no
-# home-dir lookups) -- entrypoint.sh drops privileges via `chroot --userspec`
+# /etc/passwd entry is created (the Agent reads CT_AGENT_* env vars and $HOME, never
+# a passwd home lookup) -- entrypoint.sh drops privileges via `chroot --userspec`
 # instead of `su`/`gosu`, both of which would need either a passwd entry or an
 # extra downloaded binary.
-RUN groupadd --gid 65532 ctagent
+RUN groupadd --gid 65532 ctagent \
+    && install -d -o 65532 -g 65532 -m 0700 /var/lib/ct-agent
+# /var/lib/ct-agent is the HOME entrypoint.sh gives the unprivileged user, so the agent's
+# `$HOME/.ct-agent` fallback (CT_AGENT_STATE_DIR unset) lands somewhere that uid can write.
 
 ARG CT_AGENT_RELEASE=latest
 COPY verify-release.sh /usr/local/bin/verify-release.sh

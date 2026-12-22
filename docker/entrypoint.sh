@@ -22,6 +22,16 @@ for dir in "${CT_AGENT_STATE_DIR:-}" /shared; do
     fi
 done
 
+# HOME: docker sets root's (`/root`, unreadable for 65532) and the agent falls back to
+# `$HOME/.ct-agent` when CT_AGENT_STATE_DIR is unset, so give the unprivileged user a
+# home it owns (created in the Dockerfile). An operator-chosen HOME (anything but
+# unset/`/root`) is left alone. CT_AGENT_STATE_DIR is deliberately NOT defaulted: some
+# features key off "operator configured a state dir", and a default would change them.
+if [ -z "${HOME:-}" ] || [ "$HOME" = /root ]; then
+    HOME=/var/lib/ct-agent
+    export HOME
+fi
+
 # `--userspec` drops to the target uid:gid without needing a /etc/passwd entry
 # (none is created for 65532 -- see the Dockerfile comment) or an extra
 # downloaded binary like gosu/su-exec. `--skip-chdir` (coreutils 8.28+, present
