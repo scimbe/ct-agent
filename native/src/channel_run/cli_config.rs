@@ -84,7 +84,7 @@ pub(crate) fn der_certificate_shape(der: &[u8]) -> Result<(), String> {
 /// own doc comment already documents one field transcription mishap on this exact value.
 pub(crate) fn hex_bytes(s: &str) -> Option<Vec<u8>> {
     let digits = s.trim().as_bytes();
-    if digits.is_empty() || digits.len() % 2 != 0 || !digits.iter().all(u8::is_ascii_hexdigit) {
+    if digits.is_empty() || !digits.len().is_multiple_of(2) || !digits.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
     let mut out = Vec::with_capacity(digits.len() / 2);
