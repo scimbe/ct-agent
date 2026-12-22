@@ -2,7 +2,7 @@
 name = "ct-agent"
 version = "0.8.1"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 license-file = "../LICENSE"
 description = "CADS-Tunnel's zero-knowledge tunnel agent -- outbound-only client that establishes and maintains a tunnel to a CADS-Tunnel edge, with self-service ACME certificate issuance (Rot/Gelb/Grün)."
 repository = "https://github.com/scimbe/ct-agent"

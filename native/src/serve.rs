@@ -2571,7 +2571,7 @@ async fn bind_hostname_with_retry(
                         // Logged once when the fast budget runs out, then every
                         // tenth slow attempt, so a long refusal stays visible
                         // without one line per minute (CADS-Tunnel#1187).
-                        if slow_attempts % 10 == 0 {
+                        if slow_attempts.is_multiple_of(10) {
                             eprintln!(
                                 "ct-agent: WARNING hostname binding for '{host}' still refused ({e}) after \
                                  {retries} retry(s); registered but NOT reachable by browsers, retrying every \
