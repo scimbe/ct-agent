@@ -656,8 +656,21 @@ pub(crate) async fn run_persistent_call_reconnect_loop(
 ) -> Result<(), BoxError> {
     // ct-agent#95: a persistent CALL wants to be parked when the acceptor arrives -- an
     // unbounded attempt, unlike a one-shot call's.
+    // ct-agent#360: every redial reads the broker/relay as this refresher knows them now (a
+    // moved edge is followed without a restart); it lives as long as the loop.
+    let refresh = cfg.spawn_join_refresher();
+    let refresh = refresh.as_ref();
     let admit = |local: ChannelLocal| {
-        run_one_admission_session_with_local(cfg, request, broker_ladder, relay_ladder, front_door_cert, local, InitiateWait::Persistent)
+        run_one_admission_session_with_local(
+            cfg,
+            request,
+            broker_ladder,
+            relay_ladder,
+            front_door_cert,
+            local,
+            InitiateWait::Persistent,
+            refresh,
+        )
     };
     run_persistent_call_reconnect_loop_with(slug, cfg.call_reconnect, Some(request.grant.grant.expires_at), admit).await
 }

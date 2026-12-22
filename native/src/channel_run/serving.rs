@@ -32,8 +32,8 @@ pub(crate) struct ServeSessionCtx {
     pub(crate) broker_raw: String,
     pub(crate) relay_raw: String,
     pub(crate) front_door_raw: Option<String>,
-    /// Re-resolves those names in the background; `None` without a front-door cert (the
-    /// ladders are not dialed then) or when every value is an IP literal.
+    /// Re-resolves those names in the background (the ladders' names with a front-door cert,
+    /// else the plain broker/relay names, ct-agent#360); `None` when every value is an IP literal.
     pub(crate) join_refresh: Option<JoinRefresher>,
     pub(crate) front_door_cert: Option<CertificateDer<'static>>,
     /// Bound once (Accept + not relay-only) and cloned per session; `None` for relay-only members
@@ -59,13 +59,7 @@ impl ServeSessionCtx {
     ) -> Self {
         let broker_ladder = cfg.broker_ladder();
         let relay_ladder = cfg.relay_ladder();
-        let fd = cfg.front_door_raw.as_deref();
-        // Without a front-door cert the ladders are never dialed: nothing to refresh.
-        let join_refresh = cfg.front_door_cert.as_ref().and_then(|_| {
-            let mut names = ladder_names(&broker_ladder, &cfg.broker_raw, fd);
-            names.extend(ladder_names(&relay_ladder, &cfg.relay_raw, fd));
-            JoinRefresher::spawn(names, cfg.join_resolve)
-        });
+        let join_refresh = cfg.spawn_join_refresher();
         Self {
             request,
             holder: cfg.holder.clone(),
@@ -132,14 +126,24 @@ pub(crate) async fn admit_one_peer(ctx: &ServeSessionCtx) -> Result<ChannelJoinO
             // #25: name the path -- rung log lines exist only on the ladder above, and
             // their absence here has been misread as a failure during live debugging.
             eprintln!("ct-agent channel: direct-QUIC broker admission (no front-door cert configured -- no ladder)");
-            let broker_conn = crate::transport::build_channel_dialer()?
-                .connect(ctx.broker_addr, "localhost")?
-                .await?;
-            // CADS-Tunnel#495 U2 (a'): broker_conn is admission-only -- PHASE_MARKER_RENDEZVOUS.
-            // Parked from here on, for `/readyz` (health.rs) -- the ladder counts its legs alike.
-            super::health::health()
-                .parked(present_channel_join_marked(&broker_conn, &ctx.request, &ctx.holder, PHASE_MARKER_RENDEZVOUS))
-                .await?
+            // ct-agent#360: the address the refresher learned last (a lookup, never a wait for
+            // DNS), not the one resolved at start; a failed join asks for a refresh.
+            let broker_addr = join_addr_known(&ctx.broker_raw, ctx.broker_addr);
+            let joined: Result<ChannelJoinOutcome, BoxError> = async {
+                let broker_conn = crate::transport::build_channel_dialer()?
+                    .connect(broker_addr, "localhost")?
+                    .await?;
+                // CADS-Tunnel#495 U2 (a'): broker_conn is admission-only -- PHASE_MARKER_RENDEZVOUS.
+                // Parked from here on, for `/readyz` (health.rs) -- the ladder counts its legs alike.
+                super::health::health()
+                    .parked(present_channel_join_marked(&broker_conn, &ctx.request, &ctx.holder, PHASE_MARKER_RENDEZVOUS))
+                    .await
+            }
+            .await;
+            if joined.is_err() {
+                JoinRefresher::kick_opt(ctx.join_refresh.as_ref());
+            }
+            joined?
         }
     };
     reject_refused_outcome(outcome)
@@ -196,7 +200,8 @@ pub(crate) async fn serve_admitted_session(
             edge_cert: edge_cert.clone(),
             direct_timeout: DIRECT_DIAL_TIMEOUT,
         },
-        None => RelayFallback::QuicLazy(ctx.relay_addr),
+        // ct-agent#360: the relay as the refresher knows it now.
+        None => RelayFallback::QuicLazy(join_addr_known(&ctx.relay_raw, ctx.relay_addr)),
     };
     let listener = ctx.listener.clone(); // cheap quinn handle; shared across concurrent sessions
     // The peer's attested Noise key is already resolved in `admission` at this point (broker
@@ -740,7 +745,7 @@ pub(crate) async fn run_one_admission_session(
     // `run_one_admission_session_with_local` below, after this `channel_local()` call --
     // the peer's Noise key isn't known yet at this call site.
     let local = channel_local(None);
-    run_one_admission_session_with_local(cfg, request, broker_ladder, relay_ladder, front_door_cert, local, InitiateWait::OneShot).await
+    run_one_admission_session_with_local(cfg, request, broker_ladder, relay_ladder, front_door_cert, local, InitiateWait::OneShot, None).await
 }
 
 /// ct-agent#308 (R1): a one-shot session that a grant end cut short -- this member's own expiry,
@@ -792,6 +797,10 @@ pub(crate) async fn run_forward_initiate_sessions(
         spec.target
     );
     let own_expires_at = request.grant.grant.expires_at;
+    // ct-agent#360: every reconnect attempt dials the broker/relay as this refresher knows them
+    // now; it lives as long as the loop.
+    let refresh = cfg.spawn_join_refresher();
+    let refresh = refresh.as_ref();
     fs::run_forward_initiate_reconnect_loop(
         listener,
         spec.target,
@@ -808,6 +817,7 @@ pub(crate) async fn run_forward_initiate_sessions(
                 front_door_cert,
                 ChannelLocal::Forward(Ok(local)),
                 InitiateWait::Persistent,
+                refresh,
             )
         },
         |e: &BoxError| own_grant_refusal(e, Some(own_expires_at), crate::codec::now_unix()).is_some(),
@@ -820,6 +830,8 @@ pub(crate) async fn run_forward_initiate_sessions(
 /// itself (ct-agent#47: redialing this admission cycle repeatedly while reusing ONE stdin feed
 /// across attempts) can drive the identical admission/relay/session logic without re-entering
 /// `channel_local()`. `wait` is how long one initiator attempt may stay parked ([`InitiateWait`]).
+// 8 parameters: `refresh` (ct-agent#360) joined the seven that every redialing caller already passes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_one_admission_session_with_local<L>(
     cfg: &ChannelJoinCliConfig,
     request: &ChannelJoinRequest,
@@ -828,24 +840,39 @@ pub(crate) async fn run_one_admission_session_with_local<L>(
     front_door_cert: &Option<CertificateDer<'static>>,
     local: L,
     wait: InitiateWait,
+    refresh: Option<&JoinRefresher>,
 ) -> Result<(), BoxError>
 where
     L: AsyncRead + AsyncWrite + Unpin,
 {
+    // ct-agent#360: `broker_ladder`/`relay_ladder` are the START rungs (resolved once in
+    // `from_lookup`). Every attempt -- also each retry inside `admit_one_shot_with_retry` and
+    // every redial of the caller's loop -- re-reads the address the refresher learned last
+    // (a lookup, never a wait for DNS); `refresh` is kicked when an attempt fails.
+    let fd_raw = cfg.front_door_raw.as_deref();
     let admit_once = || async {
-        match front_door_cert {
+        let admitted: Result<ChannelJoinOutcome, BoxError> = match front_door_cert {
             Some(edge_cert) => {
-                present_channel_join_via_ladder(broker_ladder, request, &cfg.holder, edge_cert.clone(), DIRECT_DIAL_TIMEOUT).await
+                let rungs = ladder_known(broker_ladder, &cfg.broker_raw, fd_raw);
+                present_channel_join_via_ladder(&rungs, request, &cfg.holder, edge_cert.clone(), DIRECT_DIAL_TIMEOUT).await
             }
             None => {
-                let broker_conn = crate::transport::build_channel_dialer()?.connect(cfg.broker_addr, "localhost")?.await?;
-                // CADS-Tunnel#495 U2 (a'): broker_conn is admission-only -- PHASE_MARKER_RENDEZVOUS.
-                // Parked from here on, for `/readyz` (health.rs).
-                super::health::health()
-                    .parked(present_channel_join_marked(&broker_conn, request, &cfg.holder, PHASE_MARKER_RENDEZVOUS))
-                    .await
+                let broker_addr = cfg.broker_addr_known();
+                async {
+                    let broker_conn = crate::transport::build_channel_dialer()?.connect(broker_addr, "localhost")?.await?;
+                    // CADS-Tunnel#495 U2 (a'): broker_conn is admission-only -- PHASE_MARKER_RENDEZVOUS.
+                    // Parked from here on, for `/readyz` (health.rs).
+                    super::health::health()
+                        .parked(present_channel_join_marked(&broker_conn, request, &cfg.holder, PHASE_MARKER_RENDEZVOUS))
+                        .await
+                }
+                .await
             }
+        };
+        if admitted.is_err() {
+            JoinRefresher::kick_opt(refresh);
         }
+        admitted
     };
     // ct-agent#95: the accept side got persistent re-admission (#200) and park-expiry re-parking
     // (#21), so it's resilient to timing by default -- but a one-shot Initiate had exactly one
@@ -869,21 +896,22 @@ where
     // the relay fallback walks its own ladder — direct QUIC to the relay port, then the `:443` front
     // door — so a member whose relay port is ALSO filtered can still relay. Without a cert, the eager
     // direct-QUIC relay dial is unchanged.
+    let relay_rungs = ladder_known(relay_ladder, &cfg.relay_raw, fd_raw);
     let relay = match front_door_cert {
         Some(edge_cert) => RelayFallback::Ladder {
-            rungs: relay_ladder,
+            rungs: &relay_rungs,
             edge_cert: edge_cert.clone(),
             direct_timeout: DIRECT_DIAL_TIMEOUT,
         },
         // #103: dial the relay LAZILY (only on direct-dial failure).
-        None => RelayFallback::QuicLazy(cfg.relay_addr),
+        None => RelayFallback::QuicLazy(cfg.relay_addr_known()),
     };
     // #121: a relay-only member skips binding the direct listener even in Accept — it can't be dialed.
     let listener = match cfg.role {
         ChannelRole::Accept if !cfg.relay_only => Some(crate::transport::build_direct_listener_at(cfg.listen_addr)?.0),
         _ => None,
     };
-    run_channel_join_with_admission(
+    let session = run_channel_join_with_admission(
         admission,
         relay,
         request,
@@ -898,5 +926,11 @@ where
         cfg.accept_race,
         cfg.peer_pin.as_ref(),
     )
-    .await
+    .await;
+    // A session that ended in error (a dead relay address, say) asks for a refresh before the
+    // caller's loop dials again.
+    if session.is_err() {
+        JoinRefresher::kick_opt(refresh);
+    }
+    session
 }

@@ -12107,7 +12107,7 @@ async fn ladder_known_setzt_nur_die_endpunkte() {
 }
 
 #[tokio::test]
-async fn from_cfg_startet_den_auffrischer_nur_mit_zertifikat_und_namen() {
+async fn from_cfg_startet_den_auffrischer_fuer_namen_auch_ohne_zertifikat() {
     use std::net::SocketAddr;
     fn resolver(_raw: &str) -> Result<SocketAddr, String> {
         Err("kuenstlich".to_string())
@@ -12141,16 +12141,31 @@ async fn from_cfg_startet_den_auffrischer_nur_mit_zertifikat_und_namen() {
         ("127.0.0.1:9", "127.0.0.1:9")
     );
 
-    // The same names WITHOUT a certificate: that path dials no ladder -> no refresher.
+    // The same names WITHOUT a certificate: that path dials broker_addr/relay_addr directly
+    // (ct-agent#360), so the broker NAME is refreshed -- but not the front-door name, whose
+    // ladder is never dialed here.
     let mut ohne = serve_cfg(Some(a), None, false);
     ohne.front_door_raw = Some("t-ctx-069.invalid:443".to_string());
     ohne.broker_raw = "t-ctx-broker-069.invalid:4433".to_string();
     ohne.join_resolve = resolver;
     let ctx = ServeSessionCtx::from_cfg(&ohne, req(&ohne), None);
     assert!(
-        ctx.join_refresh.is_none(),
-        "no front-door cert: nothing is refreshed"
+        ctx.join_refresh.is_some(),
+        "no front-door cert: the broker name is still refreshed (#360)"
     );
+    assert_eq!(
+        ohne.join_refresh_names()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect::<Vec<_>>(),
+        vec!["t-ctx-broker-069.invalid:4433".to_string(), "127.0.0.1:9".to_string()],
+        "plain broker and relay names, no front door"
+    );
+    // ... and with only IP literals there is nothing to refresh.
+    let literal = serve_cfg(Some(a), None, false);
+    assert!(ServeSessionCtx::from_cfg(&literal, req(&literal), None)
+        .join_refresh
+        .is_none());
 
     // front_door_raw = None with a certificate and a broker NAME: only the direct names.
     let mut direkt = serve_cfg(Some(a), Some(cert), false);
@@ -13976,6 +13991,7 @@ async fn the_configured_pin_reaches_the_serve_and_the_one_shot_join_paths_292() 
             &None,
             local,
             InitiateWait::OneShot,
+            None,
         ),
     )
     .await
@@ -14820,4 +14836,279 @@ async fn a_local_duplex_reports_the_end_its_engine_chose_as_an_error_only_502() 
             (_, other) => panic!("reason {reason:?}: {other:?}"),
         }
     }
+}
+
+// ---- ct-agent#360: the reconnecting loops follow a moved broker/relay name ----
+//
+// Every test uses its OWN raw name (the memory is process-wide, `JOIN_LAST_GOOD`) and its own
+// resolver with a per-test static answer: "the name moved" is `ZIEL` changing between attempts.
+
+/// A UDP socket that counts the datagrams it receives -- the first flight of a QUIC dial to
+/// it -- and never answers: where a dial WENT, without a broker behind it.
+async fn udp_zaehler() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    crate::task_guard::TaskGuard<()>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    let addr = socket.local_addr().expect("addr");
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let task = crate::task_guard::TaskGuard::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while socket.recv_from(&mut buf).await.is_ok() {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    (addr, count, task)
+}
+
+/// Poll `fut` (one join attempt) until `hit` holds, then drop it: a dial to a UDP socket that
+/// never answers would otherwise wait for its handshake timeout.
+async fn versuch_bis(fut: impl std::future::Future, hit: impl Fn() -> bool) {
+    tokio::select! {
+        _ = fut => {}
+        _ = warte_bis(std::time::Duration::from_secs(10), hit) => {}
+    }
+}
+
+fn zahl(c: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+    c.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn plain_broker_serve_path_follows_a_moved_broker_360() {
+    use ct_common::sync::MutexExt;
+    use std::net::SocketAddr;
+    static ZIEL: std::sync::Mutex<Option<SocketAddr>> = std::sync::Mutex::new(None);
+    fn resolver(_raw: &str) -> Result<SocketAddr, String> {
+        (*ZIEL.lock_safe()).ok_or_else(|| "kuenstlich: keine Antwort".to_string())
+    }
+    let name = "t-360-serve-broker.invalid:4433";
+    let (a, zahl_a, _ga) = udp_zaehler().await;
+    let (b, zahl_b, _gb) = udp_zaehler().await;
+    // No front-door cert: the QUIC-only admission path (the one that used to have no refresher).
+    let mut cfg = serve_cfg(None, None, false);
+    cfg.broker_addr = a;
+    cfg.broker_raw = name.to_string();
+    cfg.join_resolve = resolver;
+    *ZIEL.lock_safe() = Some(b);
+    let request = ChannelJoinRequest {
+        grant: cfg.grant.clone(),
+        endpoint: "203.0.113.7:7007".to_string(),
+    };
+    let ctx = ServeSessionCtx::from_cfg(&cfg, request, None);
+    let refresh = ctx.join_refresh.as_ref().expect("a broker name: refresher");
+
+    versuch_bis(admit_one_peer(&ctx), || zahl(&zahl_a) > 0).await; // 1: the start address
+    assert_eq!((zahl(&zahl_a) > 0, zahl(&zahl_b)), (true, 0));
+    refresh.kick();
+    assert!(
+        warte_bis(std::time::Duration::from_secs(10), || join_addr_known(name, a) == b).await,
+        "the refresher must learn B"
+    );
+    versuch_bis(admit_one_peer(&ctx), || zahl(&zahl_b) > 0).await; // 2: the moved broker
+    assert!(zahl(&zahl_b) > 0, "the next admission must dial B");
+    // The lookup fails now: B stays (the last known address is the fallback).
+    *ZIEL.lock_safe() = None;
+    refresh.kick();
+    tokio::time::sleep(JOIN_REFRESH_MIN_GAP + std::time::Duration::from_millis(500)).await;
+    assert_eq!(join_addr_known(name, a), b);
+}
+
+#[tokio::test]
+async fn forward_and_call_attempts_follow_a_moved_broker_without_a_cert_360() {
+    use ct_common::sync::MutexExt;
+    use std::net::SocketAddr;
+    static ZIEL: std::sync::Mutex<Option<SocketAddr>> = std::sync::Mutex::new(None);
+    fn resolver(_raw: &str) -> Result<SocketAddr, String> {
+        (*ZIEL.lock_safe()).ok_or_else(|| "kuenstlich: keine Antwort".to_string())
+    }
+    let name = "t-360-attempt-broker.invalid:4433";
+    let (a, zahl_a, _ga) = udp_zaehler().await;
+    let (b, zahl_b, _gb) = udp_zaehler().await;
+    let mut cfg = serve_cfg(None, None, false);
+    cfg.broker_addr = a;
+    cfg.broker_raw = name.to_string();
+    cfg.join_resolve = resolver;
+    *ZIEL.lock_safe() = Some(b);
+    let request = ChannelJoinRequest {
+        grant: cfg.grant.clone(),
+        endpoint: "203.0.113.7:7007".to_string(),
+    };
+    let refresh = cfg.spawn_join_refresher().expect("a broker name: refresher");
+    // The ladders are built ONCE, as `run_channel_join_command` does -- the attempts must
+    // still reach whatever the name points at NOW.
+    let (broker_ladder, relay_ladder) = (cfg.broker_ladder(), cfg.relay_ladder());
+    let attempt = || async {
+        let (_app, local) = tokio::io::duplex(1024);
+        run_one_admission_session_with_local(
+            &cfg,
+            &request,
+            &broker_ladder,
+            &relay_ladder,
+            &None,
+            local,
+            InitiateWait::OneShot,
+            Some(&refresh),
+        )
+        .await
+    };
+    versuch_bis(attempt(), || zahl(&zahl_a) > 0).await;
+    assert_eq!((zahl(&zahl_a) > 0, zahl(&zahl_b)), (true, 0));
+    refresh.kick();
+    assert!(warte_bis(std::time::Duration::from_secs(10), || join_addr_known(name, a) == b).await);
+    versuch_bis(attempt(), || zahl(&zahl_b) > 0).await;
+    assert!(zahl(&zahl_b) > 0, "the next attempt of the same loop must dial B");
+}
+
+#[tokio::test]
+async fn forward_and_call_attempts_follow_a_moved_front_door_and_a_failed_join_asks_for_it_360() {
+    use ct_common::sync::MutexExt;
+    use std::net::SocketAddr;
+    static ZIEL: std::sync::Mutex<Option<SocketAddr>> = std::sync::Mutex::new(None);
+    fn resolver(_raw: &str) -> Result<SocketAddr, String> {
+        (*ZIEL.lock_safe()).ok_or_else(|| "kuenstlich: keine Antwort".to_string())
+    }
+    let name = "t-360-attempt-front-door.invalid:443";
+    let (a, zahl_a, _ga) = zaehl_lauscher().await;
+    let (b, zahl_b, _gb) = zaehl_lauscher().await;
+    let mut cfg = serve_cfg(Some(a), Some(test_zertifikat_hex().await), true);
+    cfg.front_door_raw = Some(name.to_string());
+    cfg.join_resolve = resolver;
+    *ZIEL.lock_safe() = Some(b);
+    let request = ChannelJoinRequest {
+        grant: cfg.grant.clone(),
+        endpoint: "203.0.113.7:7007".to_string(),
+    };
+    let refresh = cfg.spawn_join_refresher().expect("a front-door name: refresher");
+    let (broker_ladder, relay_ladder) = (cfg.broker_ladder(), cfg.relay_ladder());
+    let attempt = || async {
+        let (_app, local) = tokio::io::duplex(1024);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_admission_session_with_local(
+                &cfg,
+                &request,
+                &broker_ladder,
+                &relay_ladder,
+                &cfg.front_door_cert,
+                local,
+                InitiateWait::OneShot,
+                Some(&refresh),
+            ),
+        )
+        .await
+        .expect("an attempt against a listener that closes must return")
+    };
+    assert!(attempt().await.is_err(), "the listeners only close: the join fails");
+    assert!(zahl(&zahl_a) > 0 && zahl(&zahl_b) == 0, "1: start address A");
+    // No kick from the test and far below JOIN_REFRESH_INTERVAL: only the failed join asks.
+    assert!(
+        warte_bis(std::time::Duration::from_secs(10), || join_addr_known(name, a) == b).await,
+        "a failed join must trigger a refresh"
+    );
+    assert!(attempt().await.is_err());
+    assert!(zahl(&zahl_b) > 0, "2: the attempt after the move dials B");
+}
+
+#[tokio::test]
+async fn dcutr_join_loop_sees_a_moved_relay_on_its_next_attempt_360() {
+    use ct_common::sync::MutexExt;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ZIEL: std::sync::Mutex<Option<SocketAddr>> = std::sync::Mutex::new(None);
+    fn resolver(_raw: &str) -> Result<SocketAddr, String> {
+        (*ZIEL.lock_safe()).ok_or_else(|| "kuenstlich: keine Antwort".to_string())
+    }
+    let name = "t-360-dcutr-relay.invalid:4433";
+    // The start address cannot be dialed at all (port 0: refused at once, no wait).
+    let dead: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let (b, zahl_b, _gb) = udp_zaehler().await;
+    let mut cfg = serve_cfg(None, None, false);
+    cfg.relay_addr = dead;
+    cfg.relay_raw = name.to_string();
+    cfg.join_resolve = resolver;
+    *ZIEL.lock_safe() = Some(b);
+    let refresh = cfg.spawn_dcutr_refresher().expect("a relay name: refresher");
+    let refresh = Some(&refresh);
+    let cfg = &cfg;
+
+    let attempts = AtomicUsize::new(0);
+    let dialed: std::sync::Mutex<Vec<SocketAddr>> = std::sync::Mutex::new(Vec::new());
+    let (attempts, dialed, zahl_b) = (&attempts, &dialed, &zahl_b);
+    let second_attempt_done = tokio::sync::Notify::new();
+    let second_attempt_done = &second_attempt_done;
+    let join_loop = run_dcutr_join_loop::<(), _, _>("t360", true, None, || async move {
+        if attempts.fetch_add(1, Ordering::SeqCst) >= 2 {
+            second_attempt_done.notify_one();
+            std::future::pending::<()>().await;
+        }
+        dialed.lock_safe().push(cfg.relay_addr_known());
+        // A dial the way the relay-gate/circuit loops do it. Attempt 1 fails at once and
+        // `dial_relay_for_attempt` asks for the refresh itself; attempt 2 hangs at B (it never
+        // answers), which the test cuts off after B has seen the first datagram.
+        let dial = dial_relay_for_attempt(cfg, None, refresh, DIRECT_DIAL_TIMEOUT);
+        versuch_bis(dial, || zahl(zahl_b) > 0).await;
+        if zahl(zahl_b) == 0 {
+            // Attempt 1 failed: wait until the refresher has learned the move, so that the
+            // loop's own backoff (100-200 ms) is not what this test races against.
+            assert!(
+                warte_bis(std::time::Duration::from_secs(10), || cfg.relay_addr_known() == b).await,
+                "the failed dial must have asked for the refresh"
+            );
+        }
+        Err("dial failed".into())
+    });
+    tokio::select! {
+        r = join_loop => panic!("a persistent loop does not end: {:?}", r.err()),
+        () = second_attempt_done.notified() => {}
+    }
+    assert_eq!(*dialed.lock_safe(), vec![dead, b], "attempt 1 the start address, attempt 2 the moved relay");
+    assert!(zahl(zahl_b) > 0, "B saw the dial of attempt 2");
+}
+
+#[tokio::test]
+async fn relay_direct_and_relay_gate_follow_their_names_and_keep_the_last_good_one_360() {
+    use ct_common::sync::MutexExt;
+    use std::net::SocketAddr;
+    static DIREKT: std::sync::Mutex<Option<SocketAddr>> = std::sync::Mutex::new(None);
+    static GATE: std::sync::Mutex<Option<SocketAddr>> = std::sync::Mutex::new(None);
+    fn resolver(raw: &str) -> Result<SocketAddr, String> {
+        let slot = if raw.contains("direct") { &DIREKT } else { &GATE };
+        (*slot.lock_safe()).ok_or_else(|| "kuenstlich: keine Antwort".to_string())
+    }
+    let (d_name, g_name) = ("t-360-direct.invalid:4433", "t-360-gate.invalid:443");
+    let s: SocketAddr = "203.0.113.1:4433".parse().unwrap();
+    let (d2, g2): (SocketAddr, SocketAddr) = ("203.0.113.2:4433".parse().unwrap(), "203.0.113.3:443".parse().unwrap());
+    let mut cfg = serve_cfg(None, None, false);
+    cfg.relay_addr_direct = Some(s);
+    cfg.relay_direct_raw = Some(d_name.to_string());
+    cfg.relay_gate_addr = Some(s);
+    cfg.relay_gate_raw = Some(g_name.to_string());
+    cfg.join_resolve = resolver;
+    assert_eq!(
+        cfg.dcutr_refresh_names().into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
+        vec!["127.0.0.1:9".to_string(), d_name.to_string(), g_name.to_string()]
+    );
+    // Not refreshed yet: the start addresses; unset -> None.
+    assert_eq!((cfg.relay_direct_known(), cfg.relay_gate_known()), (Some(s), Some(s)));
+    assert_eq!(serve_cfg(None, None, false).relay_direct_known(), None);
+
+    *DIREKT.lock_safe() = Some(d2);
+    *GATE.lock_safe() = Some(g2);
+    let refresh = cfg.spawn_dcutr_refresher().expect("names: refresher");
+    refresh.kick();
+    let frist = std::time::Duration::from_secs(10);
+    assert!(
+        warte_bis(frist, || (cfg.relay_direct_known(), cfg.relay_gate_known()) == (Some(d2), Some(g2))).await,
+        "both names must follow"
+    );
+    // The lookups fail: the last known addresses stay.
+    *DIREKT.lock_safe() = None;
+    *GATE.lock_safe() = None;
+    refresh.kick();
+    tokio::time::sleep(JOIN_REFRESH_MIN_GAP + std::time::Duration::from_millis(500)).await;
+    assert_eq!((cfg.relay_direct_known(), cfg.relay_gate_known()), (Some(d2), Some(g2)));
 }
