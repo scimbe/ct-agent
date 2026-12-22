@@ -17,6 +17,10 @@ use ct_common::a2a::{a2a_initiate, a2a_respond_verified};
 use ct_common::channel_quic::DIRECT_STREAM_SETUP_TIMEOUT;
 use ct_common::noise::noise_pump;
 
+/// The suite a channel handshake negotiated (classic `Noise_IK` or profile `mesh-pq`). Named here
+/// so the ct-wrap isolation rule keeps `ctwrap::mesh` out of every other channel file (ct-agent#343).
+pub(crate) type ChannelSuite = ct_common::ctwrap::mesh::MeshSuite;
+
 /// Which side of the A2A session this agent drives. Selected from the channel
 /// grant's `Direction`: the initiator dials + opens the stream; the responder
 /// accepts. (In `Noise_IK` the initiator also pins the peer's static key.)
@@ -307,6 +311,33 @@ where
     // socket after close" assumption FALSE when `ct-agent` is a container's PID 1, since the netns is
     // torn down on exit with no stack left to flush the tail.)
     run_channel_session_on_stream(&mut send, &mut recv, role, own_noise_private, peer_noise_public, local).await?;
+    drain_quic_send(send).await;
+    Ok(())
+}
+
+/// ct-agent#343: what [`run_channel_session`] does after its handshake -- the pump and the #134
+/// send-drain -- for a direct connection whose handshake already ran, and verified the attested
+/// peer, inside the acceptor's accept window ([`super::connectivity::accept_verified_direct`]).
+/// `suite`/`rekey` are what that handshake negotiated.
+pub(crate) async fn run_handshaken_quic_session<P>(
+    session: snow::TransportState,
+    suite: ChannelSuite,
+    rekey: Option<crate::mesh_pq::RekeyLimits>,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    peer_noise_public: &[u8; 32],
+    local: P,
+) -> io::Result<()>
+where
+    P: AsyncRead + AsyncWrite + Unpin,
+{
+    pump_channel_session(session, suite, &mut send, &mut recv, peer_noise_public, local, rekey).await?;
+    drain_quic_send(send).await;
+    Ok(())
+}
+
+/// The #134 graceful send-drain of a QUIC session.
+async fn drain_quic_send(mut send: quinn::SendStream) {
     // Graceful send-drain: wait until the peer has acknowledged receipt of all our stream data
     // (`stopped()` resolves after our `finish()` once the peer acks) BEFORE returning — so the
     // caller can drop the connection / exit without truncating the tail. Bounded so a vanished
@@ -319,7 +350,6 @@ where
     let _tail = super::health::health().quic_tail();
     let _ = send.finish(); // idempotent — the pump already FIN'd on EOF; ignore "already closed"
     let _ = tokio::time::timeout(SEND_DRAIN_TIMEOUT, send.stopped()).await;
-    Ok(())
 }
 
 /// #150: how long [`graceful_stream_drain`] waits for the peer to close before giving up — matches
@@ -391,8 +421,8 @@ where
 /// (`ct_common::ctwrap::mesh`). `rekey` applies to a session that came up under `ct-e2e/1`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_channel_session_on_stream_with<W, R, P>(
-    send: W,
-    recv: R,
+    mut send: W,
+    mut recv: R,
     role: ChannelRole,
     own_noise_private: &[u8; 32],
     peer_noise_public: &[u8; 32],
@@ -404,6 +434,32 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
     P: AsyncRead + AsyncWrite + Unpin,
+{
+    // ct-agent#343: handshake, then pump -- two steps so the acceptor can authenticate a direct
+    // connection's peer BEFORE it commits `local` to it. Same order, bounds and counters as before.
+    let (session, suite) =
+        handshake_channel_session(&mut send, &mut recv, role, own_noise_private, peer_noise_public, pq.as_ref()).await?;
+    pump_channel_session(session, suite, &mut send, &mut recv, peer_noise_public, local, rekey).await
+}
+
+/// The #126-bounded handshake of a channel session over already-split halves: classic `Noise_IK`
+/// (`a2a_initiate` pins the peer, `a2a_respond_verified` refuses any initiator whose static key is
+/// not the attested `peer_noise_public`, ct-agent#35) or, when `pq` is `Some`, profile `mesh-pq`.
+/// ct-agent#343: split out of [`run_channel_session_on_stream_with`] so the acceptor can run it on
+/// a direct connection BEFORE committing the single-move `local` to it: a stranger, another
+/// session's initiator or a stale connection then fails here, with `local` untouched.
+/// [`pump_channel_session`] continues on the same halves.
+pub(crate) async fn handshake_channel_session<W, R>(
+    send: &mut W,
+    recv: &mut R,
+    role: ChannelRole,
+    own_noise_private: &[u8; 32],
+    peer_noise_public: &[u8; 32],
+    pq: Option<&ct_common::ctwrap::mesh::MeshPq<'_>>,
+) -> io::Result<(snow::TransportState, ChannelSuite)>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
 {
     // #248: count every wire byte this session moves, handshake included — real traffic
     // either way, and simpler than carving the handshake out. Shadows send/recv with
@@ -418,7 +474,7 @@ where
     const A2A_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     let handshake_started = std::time::Instant::now();
     let handshake = async {
-        if let Some(pq) = &pq {
+        if let Some(pq) = pq {
             let initiate = matches!(role, ChannelRole::Initiate);
             return crate::mesh_pq::channel_handshake(
                 &mut send,
@@ -431,7 +487,7 @@ where
             )
             .await;
         }
-        let classic = ct_common::ctwrap::mesh::MeshSuite::Classic;
+        let classic = ChannelSuite::Classic;
         match role {
             ChannelRole::Initiate => {
                 a2a_initiate(&mut send, &mut recv, own_noise_private, peer_noise_public).await.map(|t| (t, classic))
@@ -458,7 +514,29 @@ where
             handshake_started.elapsed().as_millis()
         );
     }
+    Ok((session, suite))
+}
 
+/// The rest of a channel session after [`handshake_channel_session`]: the status line, the
+/// open/close session events, the live ticker, the Noise pump and the #150 drain -- the part that
+/// only starts once the peer is verified (ct-agent#343).
+pub(crate) async fn pump_channel_session<W, R, P>(
+    session: snow::TransportState,
+    suite: ChannelSuite,
+    send: &mut W,
+    recv: &mut R,
+    peer_noise_public: &[u8; 32],
+    local: P,
+    rekey: Option<crate::mesh_pq::RekeyLimits>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    P: AsyncRead + AsyncWrite + Unpin,
+{
+    // #248: counted like the handshake (see there).
+    let mut send = CountingWriter { inner: send };
+    let mut recv = CountingReader { inner: recv };
     eprintln!("{}", traffic_status_line());
     // ct-agent#178: one structured open/close pair per session, keyed by the peer's
     // (attestation-verified) Noise static key.
@@ -501,7 +579,7 @@ where
     let (failed_tx, mut failed_rx) = tokio::sync::oneshot::channel();
     let write_failed = std::sync::Arc::new(std::sync::Mutex::new(None));
     // A session under ct-e2e/1 ends at its rekey limit (mesh_pq.rs); any other passes through.
-    let rekey = rekey.filter(|_| suite == ct_common::ctwrap::mesh::MeshSuite::CtE2e1);
+    let rekey = rekey.filter(|_| suite == ChannelSuite::CtE2e1);
     let local = crate::mesh_pq::RekeyLocal::new(local, rekey);
     let local = LocalFailSignal { inner: local, failed: Some(failed_tx), write_failed: write_failed.clone() };
     let grant_end = super::peer_grant::current_grant_end_record();
@@ -563,5 +641,4 @@ where
         crate::events::CHANNEL_SESSION,
         serde_json::json!({ "state": "close", "peer": peer_hex, "ok": pumped.is_ok() && grant_ended.is_none() }),
     );
-    pumped
-}
+    pumped}

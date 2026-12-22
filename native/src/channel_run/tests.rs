@@ -14224,3 +14224,416 @@ async fn a_forward_initiator_reaches_a_persistent_serve_forward_accept_through_b
     assert_eq!(&echoed, b"q");
     looping.abort();
 }
+
+// ---------------------------------------------------------------------------------------------
+// ct-agent#343 / #335: the acceptor authenticates a direct connection BEFORE it commits `local`.
+// A stranger, another session's initiator or a stalled dial is closed and the window keeps
+// running; only a connection that verifies as the attested peer wins.
+// ---------------------------------------------------------------------------------------------
+
+/// Two members' Noise keys plus the acceptor's (B) join request / admission pieces.
+struct Accept343 {
+    noise_a: ct_common::noise::StaticKeypair,
+    noise_b: ct_common::noise::StaticKeypair,
+    holder_b: SigningKey,
+    req_b: ChannelJoinRequest,
+    ha_pub: [u8; 32],
+    a_att: [u8; 64],
+}
+
+impl Accept343 {
+    fn new(seed: u8) -> Self {
+        use ct_common::channel::{
+            member_noise_attest_bytes, ChannelGrant, ChannelId, Direction, Rights, SignedChannelGrant,
+        };
+        use ed25519_dalek::Signer;
+        let op = SigningKey::from_bytes(&[7u8; 32]);
+        let holder_a = SigningKey::from_bytes(&[seed; 32]);
+        let holder_b = SigningKey::from_bytes(&[seed.wrapping_add(1); 32]);
+        let channel = [seed.wrapping_add(2); 32];
+        let noise_a = generate_static_keypair();
+        let noise_b = generate_static_keypair();
+        let g = ChannelGrant {
+            channel: ChannelId(channel),
+            holder: holder_b.verifying_key().to_bytes(),
+            direction: Direction::Accept,
+            rights: Rights::ReadWrite,
+            delegable: false,
+            expires_at: LIVE_GRANT_EXPIRES_AT,
+        };
+        let req_b = ChannelJoinRequest {
+            grant: SignedChannelGrant { grant: g.clone(), signature: op.sign(&g.signing_bytes()).to_bytes() },
+            endpoint: "203.0.113.2:7002".to_string(),
+        };
+        let ha_pub = holder_a.verifying_key().to_bytes();
+        let a_att = holder_a.sign(&member_noise_attest_bytes(&ChannelId(channel), &ha_pub, &noise_a.public)).to_bytes();
+        Self { noise_a, noise_b, holder_b, req_b, ha_pub, a_att }
+    }
+
+    fn admission(&self) -> ChannelJoinOutcome {
+        ChannelJoinOutcome::Admitted {
+            peer_endpoint: "203.0.113.1:7001".to_string(),
+            peer_noise_pubkey: Some(self.noise_a.public),
+            peer_holder: Some(self.ha_pub),
+            peer_attestation: Some(self.a_att),
+            observed_reflexive: None,
+        }
+    }
+}
+
+fn listener_343() -> (Endpoint, std::net::SocketAddr) {
+    let (listener, _cert) =
+        crate::transport::build_direct_listener_at("127.0.0.1:0".parse().unwrap()).expect("direct listener");
+    let addr = listener.local_addr().expect("direct addr");
+    (listener, addr)
+}
+
+/// The real partner A: dials `addr` and runs the initiator session against B.
+fn real_initiator_343(
+    c: &Accept343,
+    addr: std::net::SocketAddr,
+    after: Duration,
+    local: tokio::io::DuplexStream,
+) -> tokio::task::JoinHandle<io::Result<()>> {
+    let (na, nbpub) = (c.noise_a.private, c.noise_b.public);
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        let conn = dial_peer_direct(addr, Duration::from_secs(5)).await.expect("A reaches B's listener");
+        run_channel_session(&conn, ChannelRole::Initiate, &na, &nbpub, local).await
+    })
+}
+
+/// A stranger that completes the QUIC handshake and runs the initiator Noise handshake with its
+/// OWN static key (not the attested peer's) against B's real public key.
+fn wrong_key_peer_343(
+    c: &Accept343,
+    addr: std::net::SocketAddr,
+    after: Duration,
+) -> tokio::task::JoinHandle<io::Result<()>> {
+    let stranger = generate_static_keypair();
+    let nbpub = c.noise_b.public;
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        let conn = dial_peer_direct(addr, Duration::from_secs(5)).await.expect("the stranger reaches B's listener");
+        let (local, _keep) = tokio::io::duplex(1024);
+        let ran = run_channel_session(&conn, ChannelRole::Initiate, &stranger.private, &nbpub, local).await;
+        drop(_keep);
+        ran
+    })
+}
+
+/// A stranger that only completes the QUIC handshake and then holds the connection silently.
+fn silent_stranger_343(addr: std::net::SocketAddr, after: Duration, hold: Duration) -> tokio::task::JoinHandle<bool> {
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        match dial_peer_direct(addr, Duration::from_secs(5)).await {
+            Ok(conn) => {
+                tokio::time::sleep(hold).await;
+                drop(conn);
+                true
+            }
+            Err(_) => false,
+        }
+    })
+}
+
+async fn ping_pong_343(a_app: &mut tokio::io::DuplexStream, b_app: &mut tokio::io::DuplexStream) {
+    let both = async {
+        a_app.write_all(b"ping-A-to-B").await.expect("a writes");
+        let mut got = [0u8; 11];
+        b_app.read_exact(&mut got).await.expect("b reads A's bytes");
+        assert_eq!(&got, b"ping-A-to-B");
+        b_app.write_all(b"pong-B-to-A").await.expect("b writes");
+        let mut got2 = [0u8; 11];
+        a_app.read_exact(&mut got2).await.expect("a reads B's bytes");
+        assert_eq!(&got2, b"pong-B-to-A");
+    };
+    tokio::time::timeout(Duration::from_secs(8), both).await.expect("the data flows both ways over the verified session");
+}
+
+#[tokio::test]
+async fn verified_accept_a_wrong_key_peer_is_rejected_and_the_real_peer_wins_343() {
+    let c = Accept343::new(0x50);
+    let (listener, addr) = listener_343();
+    // The wrong-key peer completes QUIC and the Noise handshake attempt FIRST.
+    let stranger = wrong_key_peer_343(&c, addr, Duration::ZERO);
+    let (mut a_app, a_local) = tokio::io::duplex(8192);
+    let a = real_initiator_343(&c, addr, Duration::from_millis(250), a_local);
+
+    let verified = accept_verified_direct(&listener, Duration::from_secs(8), &c.noise_b.private, &c.noise_a.public).await;
+    let Ok(verified) = verified else { panic!("the real peer must win after the wrong-key peer") };
+    let (mut b_app, b_local) = tokio::io::duplex(8192);
+    let peer = c.noise_a.public;
+    let b = tokio::spawn(async move { verified.run_session(&peer, b_local).await });
+    ping_pong_343(&mut a_app, &mut b_app).await;
+
+    let stranger_result = tokio::time::timeout(Duration::from_secs(5), stranger).await.expect("stranger ends").expect("task");
+    assert!(stranger_result.is_err(), "the wrong-key peer's session fails: {stranger_result:?}");
+    drop((a_app, b_app));
+    let _ = a.await;
+    let _ = b.await;
+}
+
+#[tokio::test]
+async fn verified_accept_a_silent_stranger_does_not_block_the_real_peer_343() {
+    // Verification is concurrent: a connection that stalls does not queue the real peer behind it.
+    let c = Accept343::new(0x52);
+    let (listener, addr) = listener_343();
+    let silent = silent_stranger_343(addr, Duration::ZERO, Duration::from_secs(20));
+    let (mut a_app, a_local) = tokio::io::duplex(8192);
+    let a = real_initiator_343(&c, addr, Duration::from_millis(200), a_local);
+    let started = std::time::Instant::now();
+    let verified = accept_verified_direct(&listener, Duration::from_secs(8), &c.noise_b.private, &c.noise_a.public).await;
+    let Ok(verified) = verified else { panic!("the real peer must win while a stranger stalls") };
+    assert!(started.elapsed() < DIRECT_VERIFY_BOUND, "won in {:?}, not after the stranger's bound", started.elapsed());
+    let (mut b_app, b_local) = tokio::io::duplex(8192);
+    let peer = c.noise_a.public;
+    let b = tokio::spawn(async move { verified.run_session(&peer, b_local).await });
+    ping_pong_343(&mut a_app, &mut b_app).await;
+    drop((a_app, b_app));
+    silent.abort();
+    let _ = a.await;
+    let _ = b.await;
+}
+
+#[tokio::test]
+async fn verified_accept_with_only_strangers_ends_at_the_window_without_a_winner_343() {
+    let c = Accept343::new(0x54);
+    let (listener, addr) = listener_343();
+    let wrong = wrong_key_peer_343(&c, addr, Duration::ZERO);
+    let silent = silent_stranger_343(addr, Duration::from_millis(50), Duration::from_secs(20));
+    let window = Duration::from_millis(700);
+    let started = std::time::Instant::now();
+    let ended = accept_verified_direct(&listener, window, &c.noise_b.private, &c.noise_a.public).await;
+    let took = started.elapsed();
+    assert!(matches!(ended, Err(DirectAcceptEnd::WindowEnded)), "only strangers: the window ends without a winner");
+    assert!(took >= window, "waited the whole window ({took:?})");
+    assert!(took < window + DIRECT_VERIFY_GRACE + Duration::from_secs(1), "ended by window+grace, took {took:?}");
+    wrong.abort();
+    silent.abort();
+}
+
+#[tokio::test]
+async fn verified_accept_a_flood_cannot_stretch_the_window_343() {
+    let c = Accept343::new(0x56);
+    let (listener, addr) = listener_343();
+    let window = Duration::from_millis(900);
+    let flood: Vec<_> = (0..40).map(|_| silent_stranger_343(addr, Duration::ZERO, Duration::from_secs(20))).collect();
+    let started = std::time::Instant::now();
+    let ended = accept_verified_direct(&listener, window, &c.noise_b.private, &c.noise_a.public).await;
+    let took = started.elapsed();
+    assert!(matches!(ended, Err(DirectAcceptEnd::WindowEnded)));
+    assert!(took < window + DIRECT_VERIFY_GRACE + Duration::from_secs(1), "a flood cannot stretch the window: {took:?}");
+    for s in flood {
+        s.abort();
+    }
+}
+
+#[tokio::test]
+async fn verified_accept_ignores_connections_past_the_pending_cap_343() {
+    let c = Accept343::new(0x58);
+    let (listener, addr) = listener_343();
+    let (own, peer) = (c.noise_b.private, c.noise_a.public);
+    let window = Duration::from_millis(1200);
+    let accepter = {
+        let ep = listener.clone();
+        tokio::spawn(async move { accept_verified_direct(&ep, window, &own, &peer).await.map(|_| ()) })
+    };
+    let flood: Vec<_> = (0..40).map(|_| silent_stranger_343(addr, Duration::ZERO, Duration::from_millis(1500))).collect();
+    let mut connected = 0usize;
+    for s in flood {
+        if s.await.expect("stranger task") {
+            connected += 1;
+        }
+    }
+    let ended = accepter.await.expect("accepter task");
+    assert_eq!(ended, Err(DirectAcceptEnd::WindowEnded));
+    assert!(connected >= 1, "some dials get through");
+    assert!(
+        connected <= MAX_PENDING_DIRECT_VERIFICATIONS,
+        "at most {MAX_PENDING_DIRECT_VERIFICATIONS} handshakes run at once, the rest are ignored: {connected} connected"
+    );
+}
+
+#[tokio::test]
+async fn verified_accept_the_real_peer_wins_with_a_flood_around_it_343() {
+    let c = Accept343::new(0x5A);
+    let (listener, addr) = listener_343();
+    let (mut a_app, a_local) = tokio::io::duplex(8192);
+    let a = real_initiator_343(&c, addr, Duration::ZERO, a_local);
+    let flood: Vec<_> =
+        (0..40).map(|_| silent_stranger_343(addr, Duration::from_millis(60), Duration::from_secs(20))).collect();
+    let verified = accept_verified_direct(&listener, Duration::from_secs(8), &c.noise_b.private, &c.noise_a.public).await;
+    let Ok(verified) = verified else { panic!("the real peer, there before the flood, must win") };
+    let (mut b_app, b_local) = tokio::io::duplex(8192);
+    let peer = c.noise_a.public;
+    let b = tokio::spawn(async move { verified.run_session(&peer, b_local).await });
+    ping_pong_343(&mut a_app, &mut b_app).await;
+    drop((a_app, b_app));
+    for s in flood {
+        s.abort();
+    }
+    let _ = a.await;
+    let _ = b.await;
+}
+
+#[tokio::test]
+async fn serial_accept_a_stranger_first_does_not_fail_the_real_session_343() {
+    // The #343/#335 failure end to end on the DEFAULT (serial) path: a stranger reaches the
+    // listener before the real initiator. The first connection used to be taken as the peer's.
+    let c = Accept343::new(0x5C);
+    let (listener, addr) = listener_343();
+    // Never dialed: the direct path must carry the session.
+    let unused_relay: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let stranger = wrong_key_peer_343(&c, addr, Duration::ZERO);
+    let (mut a_app, a_local) = tokio::io::duplex(8192);
+    let a = real_initiator_343(&c, addr, Duration::from_millis(250), a_local);
+    let (mut b_app, b_local) = tokio::io::duplex(8192);
+    let (admission, req_b, holder_b, nb) = (c.admission(), c.req_b.clone(), c.holder_b.clone(), c.noise_b.private);
+    let b = tokio::spawn(async move {
+        run_channel_join_with_admission(
+            admission,
+            RelayFallback::QuicLazy(unused_relay),
+            &req_b,
+            &holder_b,
+            ChannelRole::Accept,
+            &nb,
+            Some(listener),
+            Duration::from_secs(5),
+            Duration::from_secs(8),
+            b_local,
+            false,
+            false, // the default: serial accept-then-relay
+            None,
+        )
+        .await
+    });
+    ping_pong_343(&mut a_app, &mut b_app).await;
+    drop((a_app, b_app));
+    assert!(b.await.expect("b task").is_ok(), "B's session ends cleanly, not with the stranger's failure");
+    let _ = a.await;
+    stranger.abort();
+}
+
+/// A mock relay that records when the acceptor's relay leg first connects (and then holds it).
+fn relay_probe_343() -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<Duration>) {
+    let (relay_ep, _relay_cert) = build_server_endpoint_with_cert().expect("relay ep");
+    let relay_addr = relay_ep.local_addr().expect("relay addr");
+    let started = std::time::Instant::now();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let incoming = relay_ep.accept().await.expect("the acceptor dials the relay");
+        let _ = tx.send(started.elapsed());
+        let _conn = incoming.await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    (relay_addr, rx)
+}
+
+#[tokio::test]
+async fn serial_accept_only_strangers_fall_back_to_the_relay_at_the_window_end_with_no_error_343() {
+    let c = Accept343::new(0x5E);
+    let (listener, addr) = listener_343();
+    let (relay_addr, relay_seen) = relay_probe_343();
+    let stranger = wrong_key_peer_343(&c, addr, Duration::ZERO);
+    let silent = silent_stranger_343(addr, Duration::from_millis(30), Duration::from_secs(20));
+    let window = Duration::from_millis(900);
+    let (_b_app, b_local) = tokio::io::duplex(8192);
+    let (admission, req_b, holder_b, nb) = (c.admission(), c.req_b.clone(), c.holder_b.clone(), c.noise_b.private);
+    let b = tokio::spawn(async move {
+        run_channel_join_with_admission(
+            admission,
+            RelayFallback::QuicLazy(relay_addr),
+            &req_b,
+            &holder_b,
+            ChannelRole::Accept,
+            &nb,
+            Some(listener),
+            Duration::from_secs(5),
+            window,
+            b_local,
+            false,
+            false,
+            None,
+        )
+        .await
+    });
+    let connected_at = tokio::time::timeout(Duration::from_secs(6), relay_seen)
+        .await
+        .expect("the acceptor falls back to the relay once the window ended")
+        .expect("relay probe");
+    assert!(connected_at >= window, "the relay is dialed only after the {window:?} window: {connected_at:?}");
+    // The fallback is the ordinary no-connection case: the join is still running on the relay
+    // leg, it did NOT end with an error (which the serve loop would count as a #250 flap).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!b.is_finished(), "strangers must not end the session with an error");
+    b.abort();
+    stranger.abort();
+    silent.abort();
+}
+
+#[tokio::test]
+async fn race_accept_a_stranger_first_does_not_cost_the_real_direct_peer_343() {
+    // The same on the opt-in race path: the relay leg is parked, a stranger dials, then the real
+    // initiator dials directly and wins; the stranger neither wins nor ends the race.
+    let c = Accept343::new(0x60);
+    let (listener, addr) = listener_343();
+    let (relay_addr, _relay_seen) = relay_probe_343();
+    let stranger = wrong_key_peer_343(&c, addr, Duration::from_millis(100));
+    let (mut a_app, a_local) = tokio::io::duplex(8192);
+    let a = real_initiator_343(&c, addr, Duration::from_millis(400), a_local);
+    let (mut b_app, b_local) = tokio::io::duplex(8192);
+    let (admission, req_b, holder_b, nb) = (c.admission(), c.req_b.clone(), c.holder_b.clone(), c.noise_b.private);
+    let b = tokio::spawn(async move {
+        run_channel_join_with_admission(
+            admission,
+            RelayFallback::QuicLazy(relay_addr),
+            &req_b,
+            &holder_b,
+            ChannelRole::Accept,
+            &nb,
+            Some(listener),
+            Duration::from_secs(5),
+            Duration::from_secs(8),
+            b_local,
+            false,
+            true, // ct-agent#22 (b): accept-vs-relay race ON
+            None,
+        )
+        .await
+    });
+    ping_pong_343(&mut a_app, &mut b_app).await;
+    drop((a_app, b_app));
+    let _ = tokio::time::timeout(Duration::from_secs(10), b).await;
+    let _ = a.await;
+    stranger.abort();
+}
+
+#[tokio::test]
+async fn verified_accept_a_full_cap_makes_the_real_initiators_dial_unreachable_not_failed_343() {
+    // The cap is full of stalling strangers when the real initiator dials. A refused dial would be
+    // `Failed`, which an initiator does not turn into a relay fallback; an ignored one times out as
+    // `Unreachable`, which it does. (A full cap must never read as a hard error to the real peer.)
+    let c = Accept343::new(0x5F);
+    let (listener, addr) = listener_343();
+    let (own, peer) = (c.noise_b.private, c.noise_a.public);
+    let window = Duration::from_millis(2500);
+    let accepter = {
+        let ep = listener.clone();
+        tokio::spawn(async move { accept_verified_direct(&ep, window, &own, &peer).await.map(|_| ()) })
+    };
+    let fillers: Vec<_> = (0..MAX_PENDING_DIRECT_VERIFICATIONS)
+        .map(|_| silent_stranger_343(addr, Duration::ZERO, Duration::from_secs(20)))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let dialed = dial_peer_direct(addr, Duration::from_millis(1000)).await;
+    assert!(
+        matches!(dialed, Err(ChannelDialError::Unreachable)),
+        "a dial past a full cap must time out as Unreachable (relay fallback), got {:?}",
+        dialed.map(|_| ()).map_err(|e| e.to_string())
+    );
+    for f in fillers {
+        f.abort();
+    }
+    let _ = accepter.await;
+}
