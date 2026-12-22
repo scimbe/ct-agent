@@ -256,6 +256,8 @@ jobs:
         run: bash scripts/tests/test-quickstart-sh.sh
       - name: docker/entrypoint.sh HOME handling test (stubbed chroot)
         run: bash scripts/tests/test-docker-entrypoint-home.sh
+      - name: quickstart.ps1 test (stubbed ct-agent and control plane, no network)
+        run: pwsh -File scripts/tests/test-quickstart-ps1.ps1
       - name: setup.ps1 Import-DotEnv regression test
         run: pwsh -File scripts/tests/test-setup-ps1-import-dotenv.ps1
       - name: setup.ps1 Install-Docker regression test
