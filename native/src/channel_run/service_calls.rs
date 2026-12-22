@@ -17,12 +17,17 @@ use tokio::io::ReadBuf;
 /// the OTHER side (ct-agent#180). The four `*_local` constructors below each spawn such a pump;
 /// tying its guard to the stream means the pump is aborted the moment the session drops its local
 /// -- the call's lifetime IS the pump's lifetime -- instead of running on until it happens to
-/// notice the duplex EOF (a serve-mode handler mid-`CT_AGENT_SERVICE_HANDLER_CMD` never would,
-/// for up to [`SERVICE_HANDLER_TIMEOUT`]). `From<DuplexStream>` is for a caller that drives the
-/// other half itself, inline, and has no task to own.
+/// notice the duplex EOF. Aborting the pump alone does NOT stop a serve-mode handler that is
+/// already running: it executes on the blocking pool (`CT_AGENT_SERVICE_HANDLER_CMD`, up to
+/// [`SERVICE_HANDLER_TIMEOUT`]), which a task abort cannot reach. So the serve-mode local also
+/// carries a [`HandlerCancelGuard`] (ct-agent#354): dropping the local flips the flag the running
+/// handler polls, and the handler kills its child's whole process group. `From<DuplexStream>`
+/// is for a caller that drives the other half itself, inline, and has no task to own.
 pub(crate) struct LocalDuplex {
     stream: tokio::io::DuplexStream,
     _pump: Option<TaskGuard<()>>,
+    /// ct-agent#354: cancels the service handler running for this session when the local drops.
+    _handler_cancel: Option<HandlerCancelGuard>,
     /// Fired on the session's first read of this side, i.e. once the session is up (the session
     /// reads its local side only after the Noise handshake). The forward engine starts its
     /// HELLO wait from here, not from its own start (third adversarial review of #274).
@@ -34,13 +39,13 @@ pub(crate) struct LocalDuplex {
 
 impl From<tokio::io::DuplexStream> for LocalDuplex {
     fn from(stream: tokio::io::DuplexStream) -> Self {
-        Self { stream, _pump: None, first_read: None, engine_end: None }
+        Self { stream, _pump: None, _handler_cancel: None, first_read: None, engine_end: None }
     }
 }
 
 impl LocalDuplex {
     pub(crate) fn with_pump(stream: tokio::io::DuplexStream, pump: TaskGuard<()>) -> Self {
-        Self { stream, _pump: Some(pump), first_read: None, engine_end: None }
+        Self { stream, _pump: Some(pump), _handler_cancel: None, first_read: None, engine_end: None }
     }
 
     /// [`Self::with_pump`] that also reports the session's first read through `first_read`.
@@ -49,7 +54,14 @@ impl LocalDuplex {
         pump: TaskGuard<()>,
         first_read: tokio::sync::oneshot::Sender<()>,
     ) -> Self {
-        Self { stream, _pump: Some(pump), first_read: Some(first_read), engine_end: None }
+        Self { stream, _pump: Some(pump), _handler_cancel: None, first_read: Some(first_read), engine_end: None }
+    }
+
+    /// ct-agent#354: cancel the service handler of this session (kill its process group) when
+    /// this local is dropped.
+    pub(crate) fn with_handler_cancel(mut self, guard: HandlerCancelGuard) -> Self {
+        self._handler_cancel = Some(guard);
+        self
     }
 
     /// Report an engine's own end (see [`super::forward_stream::EngineEnd`]) as a read error.
@@ -924,6 +936,61 @@ pub(crate) fn parse_service_type(s: &str) -> Option<ct_common::channel::ServiceT
 /// in review). Generous: a real LLM-backed handler can legitimately take tens of seconds.
 pub(crate) const SERVICE_HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How often a running service handler checks whether its session is gone (ct-agent#354). Bounds
+/// how long a handler outlives its session; short enough to be prompt, long enough to cost nothing.
+const HANDLER_CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// ct-agent#354: "the session this handler works for is gone". Shared between the session (which
+/// sets it, via [`HandlerCancelGuard`]) and the handler closure (which polls it while waiting
+/// for the child). A plain sticky flag, so there is no ordering to get wrong between the child's
+/// spawn and the cancel: whichever comes first, the next poll sees it.
+#[derive(Clone, Default)]
+pub(crate) struct HandlerCancel(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl HandlerCancel {
+    pub(crate) fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A guard that cancels this token when dropped.
+    pub(crate) fn guard(&self) -> HandlerCancelGuard {
+        HandlerCancelGuard(self.clone())
+    }
+}
+
+/// Cancels its [`HandlerCancel`] on drop (ct-agent#354).
+pub(crate) struct HandlerCancelGuard(HandlerCancel);
+
+impl Drop for HandlerCancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Kill a handler child and everything it started: on Unix the whole process group (the child was
+/// made its own group leader, see [`run_service_handler_cancellable_to`]), on Windows the
+/// immediate child only.
+fn kill_handler_tree(pid: u32) {
+    // #183: `process_group(0)` made pgid == pid, and a NEGATIVE pid to kill(2) signals every
+    // process in that group. Done via libc, not `Command::new("kill")`: minimal images ship no
+    // `kill` binary, so the old spawn silently no-op'd there.
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+    // Windows: no raw kill-by-pid in std and no process-group equivalent -- shell out to the
+    // always-present taskkill, which only reaches the immediate child, not any grandchild the
+    // handler script spawned.
+    #[cfg(not(unix))]
+    {
+        let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status();
+    }
+}
+
 /// Run the configured `CT_AGENT_SERVICE_HANDLER_CMD` for one `service/<slug>` call (#149-A.1
 /// serve-wiring follow): spawn it via `sh -c`, write `input` to its stdin, and return its trimmed
 /// stdout as the result. `CT_SERVICE_TYPE` is set in the child's environment so one handler script
@@ -941,6 +1008,7 @@ pub(crate) const SERVICE_HANDLER_TIMEOUT: std::time::Duration = std::time::Durat
 ///   reads `args["input"]` with no cap) — a remote DoS on the provider, not just a footgun.
 /// - **the child is bounded by `timeout` and killed if it's exceeded**, closing the one unbounded
 ///   blocking step in this file.
+#[cfg(test)]
 pub(crate) fn run_service_handler_with_timeout(
     cmd: &str,
     service: ct_common::channel::ServiceType,
@@ -1018,6 +1086,7 @@ fn read_tail(r: &mut impl std::io::Read, cap: usize) -> Vec<u8> {
 ///
 /// Not forwarded: a run killed by `timeout` (the child never finished, so `wait_with_output`
 /// never returned its buffers -- the timeout error is the record of that run).
+#[cfg(test)]
 pub(crate) fn run_service_handler_with_timeout_to(
     cmd: &str,
     service: ct_common::channel::ServiceType,
@@ -1025,7 +1094,26 @@ pub(crate) fn run_service_handler_with_timeout_to(
     timeout: std::time::Duration,
     diag: &mut dyn std::io::Write,
 ) -> Result<String, String> {
+    run_service_handler_cancellable_to(cmd, service, input, timeout, diag, &HandlerCancel::default())
+}
+
+/// [`run_service_handler_with_timeout_to`] that also ends when `cancel` fires (ct-agent#354): the
+/// session this call answers is gone, so nobody is left to receive the result -- the child's
+/// whole process group is killed (same as on timeout) and the call returns an error promptly,
+/// within [`HANDLER_CANCEL_POLL`]. The wait thread below still reaps the killed child, so no
+/// zombie is left behind.
+pub(crate) fn run_service_handler_cancellable_to(
+    cmd: &str,
+    service: ct_common::channel::ServiceType,
+    input: &str,
+    timeout: std::time::Duration,
+    diag: &mut dyn std::io::Write,
+    cancel: &HandlerCancel,
+) -> Result<String, String> {
     use std::process::{Command, Stdio};
+    if cancel.is_cancelled() {
+        return Err("service handler cancelled: the session ended before it started".to_string());
+    }
     // Reuse ct_common's own slug derivation (now `pub`, #382 follow-up) rather than a second,
     // driftable copy of this match here -- this is the SAME name the `service/<slug>` MCP tool
     // this call is answering was registered under, including the Custom(name) case.
@@ -1087,34 +1175,31 @@ pub(crate) fn run_service_handler_with_timeout_to(
         let stderr = err.join().unwrap_or_default();
         let _ = tx.send(status.map(|status| std::process::Output { status, stdout, stderr }));
     });
-    let output = match rx.recv_timeout(timeout) {
-        Ok(result) => result.map_err(|e| format!("service handler wait failed: {e}"))?,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            // #183: kill the whole process GROUP so a grandchild (the LLM CLI) can't survive the
-            // timeout as an orphan. `process_group(0)` above made pgid == pid, and a NEGATIVE pid to
-            // kill(2) signals every process in that group. Done via libc, not `Command::new("kill")`:
-            // minimal images ship no `kill` binary, so the old spawn silently no-op'd there.
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    // Wait in short slices so a cancel (ct-agent#354) is noticed promptly; the overall `timeout`
+    // is a deadline across the slices.
+    let deadline = std::time::Instant::now() + timeout;
+    let output = loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left.min(HANDLER_CANCEL_POLL)) {
+            Ok(result) => break result.map_err(|e| format!("service handler wait failed: {e}"))?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.is_cancelled() {
+                    kill_handler_tree(pid);
+                    return Err(format!("service handler cancelled: the session ended (pid {pid} killed)"));
+                }
+                if std::time::Instant::now() >= deadline {
+                    // #183: kill the whole process GROUP so a grandchild (the LLM CLI) can't
+                    // survive the timeout as an orphan.
+                    kill_handler_tree(pid);
+                    return Err(format!(
+                        "service handler timed out after {}s (pid {pid} killed)",
+                        timeout.as_secs()
+                    ));
+                }
             }
-            // Windows: no raw kill-by-pid in std and no process-group equivalent (see the
-            // process_group comment above) -- shell out to the always-present taskkill,
-            // which only reaches the immediate child, not any grandchild the handler
-            // script spawned.
-            #[cfg(not(unix))]
-            {
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/F", "/PID", &pid.to_string()])
-                    .status();
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("service handler: wait thread disconnected unexpectedly".to_string())
             }
-            return Err(format!(
-                "service handler timed out after {}s (pid {pid} killed)",
-                timeout.as_secs()
-            ));
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            return Err("service handler: wait thread disconnected unexpectedly".to_string())
         }
     };
     forward_handler_stderr(diag, slug.as_ref(), &output.stderr);
@@ -1215,12 +1300,24 @@ const HANDLER_STDERR_REDACT_LOOKBACK: usize = 1024;
 
 /// [`run_service_handler_with_timeout`] bound to the real [`SERVICE_HANDLER_TIMEOUT`] — the seam
 /// every non-test call site uses.
+#[cfg(test)]
 pub(crate) fn run_service_handler(
     cmd: &str,
     service: ct_common::channel::ServiceType,
     input: &str,
 ) -> Result<String, String> {
     run_service_handler_with_timeout(cmd, service, input, SERVICE_HANDLER_TIMEOUT)
+}
+
+/// [`run_service_handler`] that is cancelled with its session (ct-agent#354) -- what the serve
+/// registry's service tools call.
+pub(crate) fn run_service_handler_cancellable(
+    cmd: &str,
+    service: ct_common::channel::ServiceType,
+    input: &str,
+    cancel: &HandlerCancel,
+) -> Result<String, String> {
+    run_service_handler_cancellable_to(cmd, service, input, SERVICE_HANDLER_TIMEOUT, &mut std::io::stderr(), cancel)
 }
 
 /// #19 (v0.5.0 default flip): whether `--call-service` holds ONE session and multiplexes
@@ -1947,6 +2044,57 @@ pub(crate) fn enrich_manifest_list(registry_url: &str, body: serde_json::Value) 
     })
 }
 
+/// The serve-mode local for `reg` (#135 L2.3): each framed request is dispatched against the
+/// tool registry on the blocking pool, and the response is the JSON-RPC reply. `cancel` is the
+/// token the registry's service handlers poll; it fires when the returned local is dropped, i.e.
+/// when the session ends (ct-agent#354).
+pub(crate) fn serve_registry_local(
+    reg: ct_common::mcp::ToolRegistry,
+    peer: Option<[u8; 32]>,
+    cancel: HandlerCancel,
+) -> LocalDuplex {
+    let registry = std::sync::Arc::new(reg);
+    let ctx = ct_common::mcp::CallContext { peer };
+    serve_local(move |req: Vec<u8>| {
+        let registry = registry.clone();
+        let ctx = ctx;
+        // #248-follow: `ToolRegistry::dispatch` is synchronous, and when a
+        // `CT_AGENT_SERVICE_HANDLER_CMD` service tool is registered it can block this
+        // call for real wall-clock time (`run_service_handler`'s
+        // `std::process::Command::wait`, up to `SERVICE_HANDLER_TIMEOUT`). Calling it
+        // inline inside this async block used to block whichever Tokio worker thread
+        // was running this connection's task for that whole duration -- starving the
+        // SAME connection's own read/write pump (no bytes flow while the handler runs)
+        // and, on a runtime with few worker threads (this host: 2 CPUs), starving
+        // *other* connections' admission/keepalive handling too. Live-reproduced: a
+        // registered service handler -- even a near-instant one -- made the responder's
+        // reply never reach the initiator (seen as a clean, fast "early eof"), and under
+        // slightly different timing a completely unrelated fresh channel's own admission
+        // exchange stalled for the full #140 window while this one was blocked. Moving
+        // the actual dispatch onto Tokio's dedicated blocking-thread pool fixes both:
+        // the async worker stays free to keep pumping bytes and servicing other
+        // connections while the handler subprocess runs.
+        async move {
+            let req_for_error = req.clone();
+            match tokio::task::spawn_blocking(move || registry.dispatch_ctx(&ctx, &req)).await {
+                // Past the wire ceiling `write_message` would reject the frame and end the
+                // whole session with a bare EOF at the caller; answer this call instead.
+                Ok(resp) if resp.len() > ct_common::a2a::MAX_MESSAGE_BYTES => jsonrpc_error_for(
+                    &req_for_error,
+                    &format!(
+                        "response of {} bytes exceeds the channel message ceiling ({} bytes)",
+                        resp.len(),
+                        ct_common::a2a::MAX_MESSAGE_BYTES
+                    ),
+                ),
+                Ok(resp) => resp,
+                Err(_) => jsonrpc_error_for(&req_for_error, "tool handler panicked"),
+            }
+        }
+    })
+    .with_handler_cancel(cancel.guard())
+}
+
 /// Build the channel session's local app duplex from the environment (#135 L2.x). `CT_CHANNEL_CALL=<method>`
 /// → one-shot MCP **client** (invoke a peer's tool, print the reply, exit). `CT_CHANNEL_SERVE=1` → the
 /// persistent MCP **service** (JSON-RPC `tools/list`/`tools/call` via the tool registry). Neither → the
@@ -2175,6 +2323,7 @@ pub(crate) fn channel_local(peer: Option<[u8; 32]>) -> ChannelLocal {
         // registered); when unset with an offer, the declared catalog itself is the list (one knob).
         // With no offer configured there is no cryptographic ceiling and `CT_AGENT_SERVICES` stands
         // alone — the unchanged self-asserted regime.
+        let handler_cancel = HandlerCancel::default();
         if let Ok(handler_cmd) = std::env::var("CT_AGENT_SERVICE_HANDLER_CMD") {
             let requested: Vec<ct_common::channel::ServiceType> = match std::env::var("CT_AGENT_SERVICES") {
                 Ok(s) => s.split(',').filter_map(|t| parse_service_type(t.trim())).collect(),
@@ -2197,8 +2346,10 @@ pub(crate) fn channel_local(peer: Option<[u8; 32]>) -> ChannelLocal {
             };
             if !services.is_empty() {
                 let n = services.len();
+                // ct-agent#354: the handler dies with the session (see `serve_registry_local`).
+                let cancel = handler_cancel.clone();
                 ct_common::mcp::register_service_tools(&mut reg, &services, move |service, input| {
-                    run_service_handler(&handler_cmd, service, input)
+                    run_service_handler_cancellable(&handler_cmd, service, input, &cancel)
                 });
                 // ct-agent#17: same Once + honest wording as the auction line above.
                 static SERVICE_LINE: std::sync::Once = std::sync::Once::new();
@@ -2279,45 +2430,7 @@ pub(crate) fn channel_local(peer: Option<[u8; 32]>) -> ChannelLocal {
                 }
             }
         }
-        let registry = std::sync::Arc::new(reg);
-        let ctx = ct_common::mcp::CallContext { peer };
-        ChannelLocal::Serve(serve_local(move |req: Vec<u8>| {
-            let registry = registry.clone();
-            let ctx = ctx;
-            // #248-follow: `ToolRegistry::dispatch` is synchronous, and when a
-            // `CT_AGENT_SERVICE_HANDLER_CMD` service tool is registered it can block this
-            // call for real wall-clock time (`run_service_handler`'s
-            // `std::process::Command::wait`, up to `SERVICE_HANDLER_TIMEOUT`). Calling it
-            // inline inside this async block used to block whichever Tokio worker thread
-            // was running this connection's task for that whole duration -- starving the
-            // SAME connection's own read/write pump (no bytes flow while the handler runs)
-            // and, on a runtime with few worker threads (this host: 2 CPUs), starving
-            // *other* connections' admission/keepalive handling too. Live-reproduced: a
-            // registered service handler -- even a near-instant one -- made the responder's
-            // reply never reach the initiator (seen as a clean, fast "early eof"), and under
-            // slightly different timing a completely unrelated fresh channel's own admission
-            // exchange stalled for the full #140 window while this one was blocked. Moving
-            // the actual dispatch onto Tokio's dedicated blocking-thread pool fixes both:
-            // the async worker stays free to keep pumping bytes and servicing other
-            // connections while the handler subprocess runs.
-            async move {
-                let req_for_error = req.clone();
-                match tokio::task::spawn_blocking(move || registry.dispatch_ctx(&ctx, &req)).await {
-                    // Past the wire ceiling `write_message` would reject the frame and end the
-                    // whole session with a bare EOF at the caller; answer this call instead.
-                    Ok(resp) if resp.len() > ct_common::a2a::MAX_MESSAGE_BYTES => jsonrpc_error_for(
-                        &req_for_error,
-                        &format!(
-                            "response of {} bytes exceeds the channel message ceiling ({} bytes)",
-                            resp.len(),
-                            ct_common::a2a::MAX_MESSAGE_BYTES
-                        ),
-                    ),
-                    Ok(resp) => resp,
-                    Err(_) => jsonrpc_error_for(&req_for_error, "tool handler panicked"),
-                }
-            }
-        }))
+        ChannelLocal::Serve(serve_registry_local(reg, peer, handler_cancel))
     } else {
         ChannelLocal::Pipe(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()))
     }
