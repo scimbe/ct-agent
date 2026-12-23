@@ -262,15 +262,85 @@ function Import-DotEnv {
 function Install-Template {
   if (-not $Template) { return }
   Log "fetching the starter site template"
-  New-Item -ItemType Directory -Force -Path template | Out-Null
-  $zip = Join-Path 'template' 'hello-world-pipeline.zip'
+  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ct-template-" + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
   try {
-    Invoke-WebRequest -Uri "$($env:CT_AGENT_CP_URL.TrimEnd('/'))/downloads/hello-world-pipeline.zip" -OutFile $zip -UseBasicParsing
-    Expand-Archive -Path $zip -DestinationPath template -Force
-    Remove-Item $zip
-    Ok "template unpacked into ./template"
-  } catch {
-    Warn "template download failed -- skipping"
+    $zip = Join-Path $tmp 'template.zip'
+    # No hash pin on purpose: a self-hosted control plane serves its own template, so there is no
+    # single digest to compare with. The archive is treated as untrusted instead (Expand-TemplateZip).
+    try {
+      Invoke-WebRequest -Uri "$($env:CT_AGENT_CP_URL.TrimEnd('/'))/downloads/hello-world-pipeline.zip" -OutFile $zip -UseBasicParsing
+    } catch {
+      Warn "template download failed -- skipping"
+      return
+    }
+    try { Expand-TemplateZip -Zip $zip -Destination 'template' } catch { Warn "template not installed: $($_.Exception.Message)" }
+  } finally {
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+  }
+}
+
+# Unpack an untrusted template archive into $Destination:
+#  * every entry is checked first: an absolute or drive path, a `..` component, a control
+#    character or a symlink refuses the whole archive (nothing is written);
+#  * entries are extracted into a fresh temp directory, never straight into $Destination;
+#  * only regular files are then moved over, and a file that already exists there with different
+#    content is kept, not overwritten (a warning names it).
+function Expand-TemplateZip([string]$Zip, [string]$Destination) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("ct-template-stage-" + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $stage | Out-Null
+  try {
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($Zip)
+    try {
+      $files = @()
+      foreach ($e in $archive.Entries) {
+        $name = $e.FullName
+        if ($name -match '[\x00-\x1f]') { throw "an entry name has control characters" }
+        $norm = $name.Replace('\', '/')
+        if ($norm.StartsWith('/') -or $norm -match '^[A-Za-z]:' -or [System.IO.Path]::IsPathRooted($name)) { throw "unsafe entry name ($name)" }
+        if (@($norm.Split('/')) -contains '..') { throw "unsafe entry name ($name)" }
+        # Unix mode in the high 16 bits of the external attributes: S_IFLNK is 0xA000.
+        if ((($e.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000) { throw "the archive contains a symlink ($name)" }
+        if ($norm.EndsWith('/')) { continue }
+        $target = [System.IO.Path]::GetFullPath((Join-Path $stage $norm))
+        if (-not $target.StartsWith($stage + [System.IO.Path]::DirectorySeparatorChar)) { throw "unsafe entry name ($name)" }
+        New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $false)
+        $files += $norm
+      }
+    } finally { $archive.Dispose() }
+    if ((Test-Path $Destination) -and ((Get-Item $Destination -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw "$Destination is a link -- refusing to unpack into it"
+    }
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    $placed = 0; $kept = 0
+    foreach ($rel in $files) {
+      $src = Join-Path $stage $rel
+      $dst = Join-Path $Destination $rel
+      # No directory on the way may be a link that was already there.
+      $blocked = $false
+      $dir = Split-Path $dst -Parent
+      while ($dir -and ($dir.Length -gt $Destination.Length)) {
+        if ((Test-Path $dir) -and ((Get-Item $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { $blocked = $true; break }
+        $dir = Split-Path $dir -Parent
+      }
+      if ($blocked -or ((Test-Path $dst) -and ((Get-Item $dst -Force).Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        Warn "kept $dst (a link is in the way)"; $kept++; continue
+      }
+      if (Test-Path $dst) {
+        if ((Get-FileHash $src -Algorithm SHA256).Hash -ne (Get-FileHash $dst -Algorithm SHA256).Hash) {
+          Warn "kept your existing $dst (the template's version was not written)"; $kept++
+        }
+        continue
+      }
+      New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
+      Move-Item -LiteralPath $src -Destination $dst
+      $placed++
+    }
+    Ok "template unpacked into $Destination ($placed files written, $kept kept as they were)"
+  } finally {
+    Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
   }
 }
 
