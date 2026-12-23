@@ -420,6 +420,37 @@ CT_ACME_CERT_OUT_DIR=./ct-agent-cert
 # CT_AGENT_TLS_KEY=/etc/ssl/site/privkey.pem
 ```
 
+### Recorded end-to-end run: HTTPS origin behind the agent, through the production edge
+
+Run on 2026-12-23 with ct-agent v0.8.2 (release build of tag `v0.8.2`) against the running production
+edge, in `passthrough` mode (the default). Setup: a Caddy origin that holds the hostname's Let's
+Encrypt certificate, bound to the agent's container network only; the agent with
+`CT_AGENT_MODE=browser`, `CT_AGENT_ORIGIN=<origin>:443`, `CT_AGENT_ORIGIN_PROTO=tcp`.
+
+```bash
+# 1. the agent registers (agent log)
+#    ct-agent event: registered conn=1 edge=<edge>:4433 hostname_bound=true transport=quic
+# 2. a client reaches the origin through the edge
+curl -s -o /dev/null -w '%{http_code}\n' https://<hostname>/          # 200
+# 3. the certificate the client sees is the origin's own (the edge and the agent do not terminate)
+echo | openssl s_client -connect <hostname>:443 -servername <hostname> 2>/dev/null \
+  | openssl x509 -noout -fingerprint -sha256
+echo | openssl s_client -connect <origin-ip>:443 -servername <hostname> 2>/dev/null \
+  | openssl x509 -noout -fingerprint -sha256                               # same fingerprint
+```
+
+Result: HTTP 200 through the edge; both fingerprints identical (issuer Let's Encrypt), i.e. the TLS
+session runs end to end between the browser and the origin. The same check passed for six further
+origins behind v0.8.2 agents on the same edge (status codes as before the upgrade, channel count
+unchanged).
+
+Limits of this run:
+
+- It covers `passthrough` only. `terminate` (the agent holds the certificate) was not run against
+  the production edge; no agent there uses it. Its behaviour is covered by the unit and integration
+  tests, not by a recorded production run.
+- One edge, QUIC transport. The framed TCP fallback was not forced for this run.
+
 ## Protecting an origin that has no authentication of its own: authenticate at the edge ([#292](https://github.com/scimbe/ct-agent/issues/292))
 
 An origin that is reachable on the same network as the agent, and has no login of its own, is
