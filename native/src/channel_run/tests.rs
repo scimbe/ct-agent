@@ -14851,3 +14851,21 @@ async fn a_local_duplex_reports_the_end_its_engine_chose_as_an_error_only_502() 
         }
     }
 }
+
+/// F13: a brokered member without a front-door certificate gets one warning that names what
+/// still binds it to a partner; anything with the certificate, or without a broker, stays quiet.
+#[test]
+fn a_brokered_member_without_a_front_door_cert_is_warned_once_f13() {
+    let lk = |pairs: &'static [(&'static str, &'static str)]| {
+        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    };
+    let broker: &'static [(&str, &str)] = &[("CT_CHANNEL_BROKER", "edge.example:4433")];
+    let w = unauthenticated_broker_notice(&lk(broker), false).expect("warned");
+    assert!(w.contains("CT_CHANNEL_FRONT_DOOR_CERT") && w.contains("WITHOUT verifying") && w.contains("PEER_PIN"), "{w}");
+    assert!(unauthenticated_broker_notice(&lk(broker), true).unwrap().contains("checks the peer's grant"));
+    let pinned: &'static [(&str, &str)] = &[("CT_CHANNEL_BROKER", "edge.example:4433"), ("CT_CHANNEL_PEER_PIN", "link")];
+    assert!(unauthenticated_broker_notice(&lk(pinned), false).unwrap().contains("binds this member to its partner"));
+    let with_cert: &'static [(&str, &str)] = &[("CT_CHANNEL_BROKER", "edge.example:4433"), ("CT_CHANNEL_FRONT_DOOR_CERT", "3082")];
+    assert_eq!(unauthenticated_broker_notice(&lk(with_cert), false), None, "the front-door cert is set");
+    assert_eq!(unauthenticated_broker_notice(&lk(&[]), false), None, "not brokered");
+}

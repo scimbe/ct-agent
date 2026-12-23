@@ -523,12 +523,18 @@ pub fn parse_basic_auth(buf: &[u8]) -> Option<(String, Vec<u8>)> {
     let end = find_subslice(scan, b"\r\n\r\n")?;
     let head = std::str::from_utf8(&scan[..end]).ok()?;
     for line in head.split("\r\n").skip(1) {
-        let (name, value) = line.split_once(':')?;
+        // A line that is not a header (a stray fold) is skipped, as `parse_request_head` does.
+        let Some((name, value)) = line.split_once(':') else { continue };
         if !name.trim().eq_ignore_ascii_case("authorization") {
             continue;
         }
+        // The auth scheme is case-insensitive (RFC 9110 11.1): `basic`, `BASIC` and `Basic` all count.
         let value = value.trim();
-        let b64 = value.strip_prefix("Basic ")?;
+        let (scheme, b64) = value.split_once([' ', '\t'])?;
+        if !scheme.eq_ignore_ascii_case("basic") {
+            continue;
+        }
+        let b64 = b64.trim();
         let decoded = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
         let decoded_str = String::from_utf8(decoded).ok()?;
         let (user, pass) = decoded_str.split_once(':')?;
@@ -1464,6 +1470,21 @@ mod tests {
         let (user, pass) = parse_basic_auth(req.as_bytes()).expect("header present");
         assert_eq!(user, "alice");
         assert_eq!(pass, b"s3cret");
+    }
+
+    #[test]
+    fn parse_basic_auth_takes_the_scheme_in_any_case_and_skips_a_line_that_is_no_header() {
+        let ok = base64::engine::general_purpose::STANDARD.encode("u:p");
+        for scheme in ["Basic", "basic", "BASIC", "bAsIc"] {
+            let req = format!("GET / HTTP/1.1\r\nHost: x\r\nAuthorization: {scheme}  {ok}\r\n\r\n");
+            let (user, pass) = parse_basic_auth(req.as_bytes()).unwrap_or_else(|| panic!("{scheme} was not accepted"));
+            assert_eq!((user.as_str(), pass.as_slice()), ("u", &b"p"[..]));
+        }
+        // Another scheme is not Basic; a line without a colon does not hide the header after it.
+        let req = format!("GET / HTTP/1.1\r\nAuthorization: Bearer {ok}\r\n\r\n");
+        assert!(parse_basic_auth(req.as_bytes()).is_none());
+        let req = format!("GET / HTTP/1.1\r\n folded line\r\nAuthorization: basic {ok}\r\n\r\n");
+        assert!(parse_basic_auth(req.as_bytes()).is_some());
     }
 
     #[test]

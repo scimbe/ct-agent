@@ -460,12 +460,20 @@ outE="$(run_qs "$T/wq" tunnel --yes --no-demo-origin 2>&1)"; rc=$?
 check "an answer without tokens fails" [ "$rc" -ne 0 ]
 check "it says the answer holds no tokens" grep -q 'holds no tokens' <<<"$outE"
 check "it does not blame the characters" ! grep -q 'unexpected characters' <<<"$outE"
-# plain http:// to a non-local host warns loudly (no abort); to localhost it stays quiet
+# plain http:// to a non-loopback host is refused (R3-2); CT_QS_ALLOW_INSECURE_CP=1 is the named lab opt-out and
+# warns; loopback stays quiet
 reset
 E=(CT_AGENT_HOSTNAME=demo.example.test "CT_BOOTSTRAP=$SECRET_BOOT" CT_AGENT_ORIGIN=127.0.0.1:9 CT_AGENT_CP_URL=http://cp.example.test)
 outH="$(run_qs "$T/wu" tunnel --yes --no-demo-origin 2>&1)"; rc=$?
-check "http:// to a non-local host warns about clear text" grep -q 'plain http://' <<<"$outH"
-check "the warning is not an abort" [ "$rc" -eq 0 ]
+check "http:// to a non-local host is refused" [ "$rc" -ne 0 ]
+check "the refusal names https and the lab opt-out" grep -q 'Use https://.*CT_QS_ALLOW_INSECURE_CP=1' <<<"$outH"
+check "nothing was written for the refused control plane" [ ! -e "$T/wu/.env" ]
+killrec
+reset
+E=(CT_AGENT_HOSTNAME=demo.example.test "CT_BOOTSTRAP=$SECRET_BOOT" CT_AGENT_ORIGIN=127.0.0.1:9 CT_AGENT_CP_URL=http://cp.example.test CT_QS_ALLOW_INSECURE_CP=1)
+outHL="$(run_qs "$T/wu2" tunnel --yes --no-demo-origin 2>&1)"; rc=$?
+check "the lab opt-out lets it proceed" [ "$rc" -eq 0 ]
+check "and it still warns about clear text" grep -q 'plain http://' <<<"$outHL"
 killrec
 reset
 E=(CT_AGENT_HOSTNAME=demo.example.test "CT_BOOTSTRAP=$SECRET_BOOT" CT_AGENT_ORIGIN=127.0.0.1:9 CT_AGENT_CP_URL=http://127.0.0.1:8080)
