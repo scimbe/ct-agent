@@ -446,10 +446,9 @@ fn keys_worker_csp(place: &Place) -> String {
 /// frame it (a script of the application cannot overlay or restyle it) and nothing that opened it
 /// keeps a handle on it.
 fn forget_page_csp(_place: &Place) -> String {
-    format!(
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; worker-src 'self'; \
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; worker-src 'self'; \
 base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-    )
+        .to_string()
 }
 
 // The worker follows the application's redirects to other origins on behalf of the page, so
