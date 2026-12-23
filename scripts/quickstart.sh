@@ -58,6 +58,7 @@ Every question has a variable of the same name; a variable that is set is never 
                            (default https://auth.bunsenbrenner.org/realms/ct-demo)
   CT_QS_GRANT_HOURS        grant lifetime in hours               (default 24)
   CT_QS_WORKDIR            working directory                     (default ./ct-quickstart)
+  CT_QS_ALLOW_INSECURE_CP  1 = accept a plain http:// control plane on a non-local host (labs only; refused otherwise)
   CT_QS_SIDE               accept | initiate (several machines: which member this is)
   CT_QS_MESSAGE            test line sent from the initiating side
   CT_QS_SSH_USER           login name on the ssh target          (default: current user)
@@ -180,11 +181,19 @@ RE_TOKEN='^[A-Za-z0-9._~+/=-]+$'
 need() { # label value regex
   [[ "$2" =~ $3 ]] || die "$1 holds characters it should not (allowed pattern: $3) -- nothing was written"
 }
-check_cp() { # CP URL: shape, and a loud warning for clear-text http to a non-local host
+# Plain http:// to a non-loopback control plane is refused: the tokens would travel in clear text AND the
+# edge CA (the only trust anchor of every later connection) would be taken from that unauthenticated answer.
+# CT_QS_ALLOW_INSECURE_CP=1 is the explicit opt-out for a lab; it warns instead.
+check_cp() { # CP URL: shape; refuse clear-text http to a non-loopback host unless CT_QS_ALLOW_INSECURE_CP=1
   need "CT_AGENT_CP_URL" "$1" "$RE_URL"
   case "$1" in
     http://127.0.0.1|http://127.0.0.1[:/]*|http://localhost|http://localhost[:/]*|"http://[::1]"*) ;;
-    http://*) warn "the control plane URL uses plain http:// to a non-local host -- tokens would travel in clear text. Use https://" ;;
+    http://*)
+      if [ "${CT_QS_ALLOW_INSECURE_CP:-0}" = 1 ]; then
+        warn "CT_QS_ALLOW_INSECURE_CP=1: the control plane URL uses plain http:// to a non-local host -- tokens travel in clear text and the edge CA is taken from an unauthenticated answer. Lab use only"
+      else
+        die "the control plane URL uses plain http:// to a non-local host: tokens would travel in clear text and the edge CA would be taken from an answer anyone on the path can forge. Use https://. (A lab with no TLS can set CT_QS_ALLOW_INSECURE_CP=1.)"
+      fi ;;
   esac
 }
 env_kv() { # NAME VALUE -> a line safe to source
@@ -229,12 +238,32 @@ redact() {
 }
 
 # --- the CLI ------------------------------------------------------------------------
+# SHA-256 of scripts/setup.sh as it is in the same commit as this file. It is checked when setup.sh
+# has to be downloaded (this script was fetched on its own, no setup.sh next to it): without it
+# whatever the mutable main branch serves at that moment would be run. scripts/tests/test-quickstart-sh.sh
+# fails when the two drift, so a change to setup.sh must update this line in the same commit. A
+# quickstart.sh older than main's setup.sh therefore refuses to run it; fetch a fresh quickstart.sh.
+# (Pinning a release tag instead is not possible: releases publish binaries and manifests, not the
+# installer scripts.) CT_QS_SETUP_URL plus CT_QS_SETUP_SHA256 point at a setup.sh of your own.
+SETUP_SH_SHA256="8fe6e02981a5cdccec6d4615d25d0e6355b680bc952016dc0227cd39e53ac6eb"
+
+sha256_of_file() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
 setup_sh() {
   if [ -n "${CT_QS_SETUP_SH:-}" ]; then printf '%s' "$CT_QS_SETUP_SH"; return; fi
   local here; here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
   if [ -n "$here" ] && [ -f "$here/setup.sh" ]; then printf '%s' "$here/setup.sh"; return; fi
+  local want="${CT_QS_SETUP_SHA256:-$SETUP_SH_SHA256}" got
   curl -fsSL "${CT_QS_SETUP_URL:-https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.sh}" \
     -o "$WORK/setup.sh" || die "could not download setup.sh"
+  got="$(sha256_of_file "$WORK/setup.sh")"
+  if [ "$got" != "$want" ]; then
+    rm -f "$WORK/setup.sh"
+    die "the downloaded setup.sh does not match the one this quickstart.sh was written for (sha256 $got, expected $want); not running it. Fetch a current quickstart.sh, or clone the repository and run scripts/quickstart.sh from there"
+  fi
   printf '%s' "$WORK/setup.sh"
 }
 

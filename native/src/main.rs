@@ -205,6 +205,13 @@ Phase 5 -- K8s remains a reserved, unexecuted schema slot) reads:
               (one per line); optional CT_MANIFEST_ENV_FILE (KEY=value secrets, supplied
               locally, never from the manifest) and CT_MANIFEST_PROTECTED_NAMES (comma-
               separated substrings this install must never collide with).
+              An env_template entry the env file does not set is read from the process
+              environment only if its name starts with CT_APP_ or is listed in
+              CT_MANIFEST_ENV_PASSTHROUGH (comma-separated, operator-set); other CT_* names
+              never. A manifest location on a private/loopback address is refused unless
+              CT_MANIFEST_ALLOW_PRIVATE_FETCH=1; a local bundle path named by the manifest must lie
+              inside the directory the manifest itself was loaded from (an https:// manifest
+              may only name an https:// bundle).
               CT_MANIFEST_WORK_DIR is the PARENT directory: each activation unpacks into
               <CT_MANIFEST_WORK_DIR>/<CT_MANIFEST_PROJECT_NAME>, which must not exist yet or
               must be empty -- a bundle is never unpacked over existing files (#165) -- and
@@ -1055,6 +1062,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             eprintln!("ct-agent channel: {e}");
             std::process::exit(1);
         }
+        ct_agent::channel_run::warn_peer_grant_check_off();
+        ct_agent::channel_run::warn_unauthenticated_broker();
         // SIGTERM/SIGINT end this process after a bounded drain, with status 0 unless the drain
         // cut a one-shot transfer -- without a handler, a container's PID 1 ignored SIGTERM and
         // every pod stop waited for SIGKILL -- and CT_CHANNEL_HEALTH_LISTEN serves /healthz and
@@ -1387,10 +1396,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // control plane's published /pki/ca (#11 C2) — self-serve cross-host, no
     // out-of-band copy. Otherwise wait for it on the shared-volume path.
     let edge_cert = if let Some(url) = ct_agent::envflag::env_value_nonempty("CT_AGENT_EDGE_CERT_URL") {
-        let der = ct_control_plane::client::ControlPlaneClient::new(url.clone())
-            .fetch_edge_cert()
+        // F22: the trust root is fetched here, not by the control-plane client: https only (loopback
+        // and the lab opt-out excepted), no leaving the origin, a size cap, a parse check and an
+        // optional SHA-256 pin. See edge_cert.rs.
+        let der = ct_agent::edge_cert::fetch(&url)
             .await
-            .map_err(|e| format!("ct-agent: fetch edge cert from {url}: {e:?}"))?;
+            .map_err(|e| format!("ct-agent: fetch edge cert from {url}: {e}"))?;
         eprintln!(
             "ct-agent: fetched edge cert from {url} ({} bytes)",
             der.len()

@@ -524,6 +524,47 @@ pub(crate) fn check_revocation_config_from(
     Ok(())
 }
 
+/// Prints the startup warning of [`peer_grant::peer_grant_check_off_notice`] when it applies.
+/// Never an error: the peer-grant check stays opt-in (it is a protocol change between members).
+pub fn warn_peer_grant_check_off() {
+    let env = |k: &str| std::env::var(k).ok();
+    if let Some(w) = peer_grant::peer_grant_check_off_notice(env, forward_session_configured()) {
+        eprintln!("ct-agent channel: {w}");
+    }
+}
+
+/// F13: the one startup warning of a brokered member without `CT_CHANNEL_FRONT_DOOR_CERT`. The
+/// broker and the relay are then dialed over QUIC by a dialer that accepts any certificate, so a
+/// network attacker between this member and the edge can play the broker and hand out a peer of
+/// its own. What still binds the session to the right peer is `CT_CHANNEL_PEER_PIN` and the
+/// peer-grant check (always on for a forward). Never an error: existing setups keep starting.
+pub(crate) fn unauthenticated_broker_notice(env: &dyn Fn(&str) -> Option<String>, forward: bool) -> Option<String> {
+    let set = |k: &str| env(k).is_some_and(|v| !v.trim().is_empty());
+    if !set("CT_CHANNEL_BROKER") || set("CT_CHANNEL_FRONT_DOOR_CERT") {
+        return None;
+    }
+    let pinned = set(peer_pin::PEER_PIN_ENV);
+    let binding = match (pinned, forward) {
+        (true, _) => " (CT_CHANNEL_PEER_PIN binds this member to its partner)",
+        (false, true) => " (this forward checks the peer's grant, but is not pinned to one partner: set CT_CHANNEL_PEER_PIN)",
+        (false, false) => " (nothing binds this member to a partner: set CT_CHANNEL_PEER_PIN and CT_CHANNEL_REQUIRE_PEER_GRANT)",
+    };
+    Some(format!(
+        "WARNING: CT_CHANNEL_FRONT_DOOR_CERT is not set, so the edge broker and relay are dialed over QUIC \
+         WITHOUT verifying the edge's certificate: a network attacker between this member and the edge can \
+         play the broker and choose the peer{binding}. Set CT_CHANNEL_FRONT_DOOR_CERT to the edge CA (hex DER) \
+         to authenticate the edge"
+    ))
+}
+
+/// Prints [`unauthenticated_broker_notice`] when it applies.
+pub fn warn_unauthenticated_broker() {
+    let env = |k: &str| std::env::var(k).ok();
+    if let Some(w) = unauthenticated_broker_notice(&env, forward_session_configured()) {
+        eprintln!("ct-agent channel: {w}");
+    }
+}
+
 /// Whether this process runs a TCP forward session, on either side.
 fn forward_session_configured() -> bool {
     forward_session_configured_from(&|k: &str| std::env::var(k).ok())
@@ -691,6 +732,9 @@ pub async fn join_via_relay_without_dcutr<P>(
     role: ChannelRole,
     own_noise_private: &[u8; 32],
     local: P,
+    // #292: CT_CHANNEL_PEER_PIN, checked right after the relay admission, before the relay stream
+    // (the start line promises it on every path; this one used to skip it).
+    peer_pin: Option<&PeerPin>,
 ) -> Result<(), BoxError>
 where
     P: AsyncRead + AsyncWrite + Unpin,
@@ -716,6 +760,12 @@ where
             return Err(ParkExpired::boxed("edge relay park expired with no partner within the park window (#21) -- re-park the relay leg"))
         }
     };
+    // #292: as on the DCUtR joins, the admission IS the relay leg: a refusal closes it at once,
+    // before the relay stream and the Noise handshake.
+    if let Err(refused) = check_peer_pin(peer_pin, request, &peer_holder, &peer_noise) {
+        close_refused_relay_conn(relay_conn);
+        return Err(refused);
+    }
     let local = gate_local(local, request, role, peer_holder, holder)?;
     let (relay_send, relay_recv) = open_relay_channel_streams(relay_conn, role).await?;
     run_relay_session_declining_upgrades(relay_send, relay_recv, local, role, own_noise_private, &peer_noise).await
@@ -964,6 +1014,7 @@ pub async fn run_channel_join_command(cfg: ChannelJoinCliConfig) -> Result<(), B
                         cfg.role,
                         &cfg.own_noise_private,
                         local,
+                        cfg.peer_pin.as_ref(),
                     )
                     .await);
                 }
@@ -1010,6 +1061,7 @@ pub async fn run_channel_join_command(cfg: ChannelJoinCliConfig) -> Result<(), B
                         cfg.role,
                         &cfg.own_noise_private,
                         local,
+                        cfg.peer_pin.as_ref(),
                     )
                     .await);
                 }

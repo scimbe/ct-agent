@@ -15,6 +15,10 @@ on:
       tag:
         description: "Existing tag to (re)build assets for"
         required: true
+      replace_assets:
+        description: "Backfill only: REPLACE assets of an already published release that have the same name (default: add missing ones, never overwrite)"
+        type: boolean
+        default: false
 
 # On a tag push `inputs.tag` is empty and this falls back to the pushed tag.
 env:
@@ -60,7 +64,7 @@ jobs:
     outputs:
       sha: ${{ steps.tag.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
@@ -115,7 +119,7 @@ jobs:
           - { os: windows-latest, target: i686-pc-windows-msvc,        asset: ct-agent-windows-i686.exe }
           - { os: windows-latest, target: aarch64-pc-windows-msvc,     asset: ct-agent-windows-aarch64.exe }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The commit the tag pointed at when the run started -- not the tag name, so
           # the legs cannot build different trees if the tag moves mid-run.
@@ -164,7 +168,7 @@ jobs:
           ls -l dist
 
       - name: Hand the binaries to the sign/publish jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.asset }}
           path: dist/*
@@ -219,7 +223,7 @@ jobs:
       CT_RELEASE_SIGNING_KEY: ${{ secrets.CT_RELEASE_SIGNING_KEY }}
     steps:
       - name: Collect the build legs' binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: ct-agent-*
           path: dist
@@ -292,7 +296,7 @@ jobs:
           rm -f sig.bin
 
       - name: Hand the checksums, manifest and signature to publish
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-meta
           path: meta/*
@@ -311,14 +315,14 @@ jobs:
       contents: write   # create/fill/publish the release
     steps:
       - name: Collect binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: ct-agent-*
           path: dist
           merge-multiple: true
 
       - name: Collect checksums, manifest and signature
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-meta
           path: dist
@@ -349,15 +353,41 @@ jobs:
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
+          REPLACE_ASSETS: ${{ inputs.replace_assets }}
         run: |
           # No checkout here, so gh is told the repo explicitly (v0.7.28 release run).
           R=(-R "$GITHUB_REPOSITORY")
-          # First run for a tag: a draft. Re-run / workflow_dispatch backfill of an
-          # existing release: replace its assets in place (--clobber).
+          # First run for a tag: a draft. A re-run or workflow_dispatch backfill of an existing
+          # release adds the assets that are missing and never overwrites one: a published
+          # release is what installers have verified against, so its files do not change under
+          # them. Replacing same-named assets of a PUBLISHED release is a separate, explicit
+          # decision: a dispatch with replace_assets=true (reviewer-gated like every run).
           if ! gh release view "$RELEASE_TAG" "${R[@]}" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" "${R[@]}" --draft --verify-tag --generate-notes
           fi
-          gh release upload "$RELEASE_TAG" "${R[@]}" ./* --clobber
+          draft="$(gh release view "$RELEASE_TAG" "${R[@]}" --json isDraft -q .isDraft)"
+          if [ "$draft" = "true" ]; then
+            # A draft is ours to fill, and to refill after a failed run.
+            gh release upload "$RELEASE_TAG" "${R[@]}" ./* --clobber
+          elif [ "${REPLACE_ASSETS:-false}" = "true" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "::warning::replace_assets=true: replacing same-named assets of the PUBLISHED release $RELEASE_TAG"
+            gh release upload "$RELEASE_TAG" "${R[@]}" ./* --clobber
+          else
+            # Names that exist stay as they are; only a file with the SAME bytes is fine.
+            gh release view "$RELEASE_TAG" "${R[@]}" --json assets -q '.assets[].name' | sort > "$RUNNER_TEMP/existing"
+            for f in ./*; do
+              n="${f#./}"
+              if grep -qxF "$n" "$RUNNER_TEMP/existing"; then
+                gh release download "$RELEASE_TAG" "${R[@]}" --pattern "$n" --dir "$RUNNER_TEMP/have" --clobber
+                if ! cmp -s "$f" "$RUNNER_TEMP/have/$n"; then
+                  echo "::error::$RELEASE_TAG is published and its asset $n differs from this run's. It is not overwritten; dispatch with replace_assets=true to replace it on purpose."
+                  exit 1
+                fi
+              else
+                gh release upload "$RELEASE_TAG" "${R[@]}" "$f"
+              fi
+            done
+          fi
           # Only a draft is flipped public; an already published (possibly older)
           # release is left as it is, so a backfill never re-marks it "latest".
           if [ "$(gh release view "$RELEASE_TAG" "${R[@]}" --json isDraft -q .isDraft)" = "true" ]; then

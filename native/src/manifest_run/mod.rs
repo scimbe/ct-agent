@@ -1005,6 +1005,15 @@ pub fn pre_activation_refusals(allowlist: &TrustAllowlist, manifest: &ServiceMan
     if !allowlist.contains(&manifest.publisher_pubkey) {
         refusals.push(format!("publisher_not_on_trust_allowlist: {}", hex_encode(&manifest.publisher_pubkey)));
     }
+    // installer-engine step 6b: `verify.script` is run by the installer, so like `compose_file`
+    // it must stay inside the unpacked bundle (plain relative components only).
+    let script = std::path::Path::new(&manifest.verify.script);
+    if !script.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+        refusals.push(format!(
+            "verify.script: {} is an absolute path or contains '..' components, refusing to use it as a path inside the bundle",
+            manifest.verify.script
+        ));
+    }
     refusals
 }
 
@@ -1743,7 +1752,7 @@ mod tests {
 
     #[test]
     fn plan_exit_code_maps_would_refuse_to_1_183() {
-        let clean = Plan { backend: None, argv_preview: Vec::new(), compose_overrides: Vec::new(), refusals: Vec::new() };
+        let clean = Plan { backend: None, argv_preview: Vec::new(), compose_overrides: Vec::new(), refusals: Vec::new(), capabilities: Vec::new() };
         assert_eq!(plan_exit_code(&clean), 0);
         let refused = Plan { refusals: vec!["guardrail_violations: web[F.16-missing-read-only]: x".to_string()], ..clean };
         assert!(refused.would_refuse());

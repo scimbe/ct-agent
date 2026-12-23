@@ -666,13 +666,28 @@ pub async fn await_ping_phase_end<S>(stream: &mut S) -> Result<(), BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    await_ping_phase_end_within(stream, PING_PHASE_READ_TIMEOUT).await
+}
+
+/// The longest the ping phase may hear nothing from the Edge (F7). The Edge pings every 8 s, so
+/// this is more than seven missed pings; a silent Edge or a middlebox that swallowed the
+/// connection used to hold the worker until TCP keepalive gave up (about 200 s).
+const PING_PHASE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn await_ping_phase_end_within<S>(stream: &mut S, silence: Duration) -> Result<(), BoxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let silent = || -> BoxError {
+        format!("edge sent nothing for {} s during the ping phase; connection dropped", silence.as_secs_f64()).into()
+    };
     loop {
         let mut disc = [0u8; 1];
-        stream.read_exact(&mut disc).await?;
+        tokio::time::timeout(silence, stream.read_exact(&mut disc)).await.map_err(|_| silent())??;
         match disc[0] {
             TCP_PING_MAGIC => {
                 let mut counter = [0u8; 8];
-                stream.read_exact(&mut counter).await?;
+                tokio::time::timeout(silence, stream.read_exact(&mut counter)).await.map_err(|_| silent())??;
                 let mut pong = [0u8; 9];
                 pong[0] = TCP_PONG_MAGIC;
                 pong[1..].copy_from_slice(&counter);
@@ -1846,6 +1861,36 @@ mod tests {
             .await
             .expect("ping phase ends cleanly on STOP");
         edge.await.unwrap();
+    }
+
+    /// F7: an Edge that goes silent in the ping phase (or stops halfway through a PING) ends the
+    /// worker after the silence bound instead of leaving it to TCP keepalive; a live Edge that
+    /// pings within the bound is not affected.
+    #[tokio::test(start_paused = true)]
+    async fn ping_phase_gives_up_on_a_silent_edge() {
+        let (mut agent_side, mut edge_side) = tokio::io::duplex(1024);
+        let silence = Duration::from_secs(60);
+        let agent = tokio::spawn(async move { await_ping_phase_end_within(&mut agent_side, silence).await });
+        // A ping inside the bound resets the clock ...
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        let mut ping = vec![TCP_PING_MAGIC];
+        ping.extend_from_slice(&7u64.to_be_bytes());
+        edge_side.write_all(&ping).await.unwrap();
+        let mut pong = [0u8; 9];
+        edge_side.read_exact(&mut pong).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        assert!(!agent.is_finished(), "50 s after a ping is inside the bound");
+        // ... and then the Edge says nothing at all.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let err = agent.await.unwrap().expect_err("a silent edge ends the ping phase");
+        assert!(err.to_string().contains("sent nothing"), "{err}");
+
+        // Silence in the middle of a PING (the counter never arrives) is silence too.
+        let (mut agent_side, mut edge_side) = tokio::io::duplex(1024);
+        let agent = tokio::spawn(async move { await_ping_phase_end_within(&mut agent_side, silence).await });
+        edge_side.write_all(&[TCP_PING_MAGIC, 0, 0]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert!(agent.await.unwrap().is_err());
     }
 
     #[tokio::test]

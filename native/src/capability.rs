@@ -137,6 +137,26 @@ fn resolve_primary_identity(
             {
                 None
             }
+            // F17: the key was renamed into place and the process died before the capability
+            // was. Nothing was ever distributed for that key (the capability is what is shared),
+            // so the pair is completed from the key instead of failing every later start: the
+            // public half is derived from the private one and the capability minted again.
+            (Ok(key), Err(ce)) if ce.kind() == std::io::ErrorKind::NotFound && key.len() == 32 => {
+                let mut private = [0u8; 32];
+                private.copy_from_slice(&key);
+                let secret = zeroize::Zeroizing::new(x25519_dalek::StaticSecret::from(private));
+                let public = x25519_dalek::PublicKey::from(&*secret);
+                let cap = mint(OriginIdentity(*public.as_bytes()));
+                let cap_tmp = format!("{cap_path}.new");
+                write_owner_only(&cap_tmp, &cap.encode())?;
+                std::fs::rename(&cap_tmp, cap_path)?;
+                crate::secret_file::sync_parent_dir(std::path::Path::new(cap_path))?;
+                eprintln!(
+                    "ct-agent: the origin key at {kp} had no capability (an earlier start was interrupted); \
+                     minted the capability from the key"
+                );
+                return Ok((cap, private));
+            }
             (Err(e), _) | (_, Err(e)) => return Err(format!("reading the current origin identity: {e}").into()),
         };
         if let Some((key, capb)) = loaded {
@@ -149,9 +169,9 @@ fn resolve_primary_identity(
         }
         // First agent: generate the identity and persist both for peers to share.
         // Staged the same way as `rotate_origin_key` (#51): a crash between the two
-        // renames below can leave `kp` without `cap_path`; since #359 that half-written
-        // state is an error on the next start (an operator removes the stray key), not a
-        // silent regeneration. Staging keeps the window to the two renames and stops a
+        // renames below can leave `kp` without `cap_path`; since #359 that was an error on the
+        // next start, and since F17 the capability is minted again from the key (see above),
+        // never a silent regeneration of the key. Staging keeps the window to the two renames and stops a
         // peer sharing these paths (#8 R4) from racing to generate its OWN fresh identity.
         let origin_key = OriginKey::generate();
         let cap = mint(origin_key.origin_identity());
@@ -527,24 +547,31 @@ mod tests {
     }
 
     #[test]
-    fn exactly_one_of_the_pair_missing_is_an_error_not_a_silent_fresh_identity() {
-        // ct-agent#359: only BOTH files absent is first boot. Exactly one present
-        // (the other deleted, e.g. by an operator mistake) must error.
+    fn a_key_without_its_capability_is_completed_and_a_capability_without_its_key_is_an_error() {
+        // ct-agent#359: only BOTH files absent is first boot, and a lone capability is an error
+        // (its key is gone for good). F17: a lone KEY is what a crash between the two renames
+        // leaves (the key is renamed first); it is completed from the key, never regenerated.
         let key = tmp("onemissing-origin.key");
         let cap = tmp("onemissing-cap.bin");
         let _ = std::fs::remove_file(&key);
         let _ = std::fs::remove_file(&cap);
-        resolve_serving_identity(Some(&key), &cap, "edge:443", None).unwrap();
+        let first = resolve_serving_identity(Some(&key), &cap, "edge:443", None).unwrap();
+        let (first_cap, first_priv) = (first.cap, first.origin_keys[0]);
         let key_before = std::fs::read(&key).unwrap();
         std::fs::remove_file(&cap).unwrap();
 
-        let err = match resolve_serving_identity(Some(&key), &cap, "edge:443", None) {
-            Err(e) => e,
-            Ok(_) => panic!("exactly one file of the pair present must be an error"),
-        };
-        assert!(!err.to_string().contains("not 32 bytes"), "{err}");
-        assert_eq!(std::fs::read(&key).unwrap(), key_before, "surviving key untouched");
+        let again = resolve_serving_identity(Some(&key), &cap, "edge:443", None).unwrap();
+        let (again_cap, again_priv) = (again.cap, again.origin_keys[0]);
+        assert_eq!(std::fs::read(&key).unwrap(), key_before, "the surviving key is untouched");
+        assert_eq!(again_priv, first_priv, "the same key serves");
+        assert_eq!(again_cap.origin, first_cap.origin, "the capability carries the key's public half");
+        assert!(std::path::Path::new(&cap).exists(), "the capability was written again");
 
+        std::fs::remove_file(&key).unwrap();
+        assert!(
+            resolve_serving_identity(Some(&key), &cap, "edge:443", None).is_err(),
+            "a capability without its key is an error, not a silent fresh identity"
+        );
         let _ = std::fs::remove_file(&key);
         let _ = std::fs::remove_file(&cap);
     }

@@ -234,6 +234,14 @@ pub fn format_line(ev: &Event, json: bool) -> String {
 /// from the network (a QUIC close reason is the peer's bytes), and a raw newline or escape
 /// sequence would forge log lines or drive the operator's terminal. The JSON forms are already
 /// escaped by serde.
+/// `s` with every control character escaped (`\n`, `\u{1b}`, ...): for text that came from a peer
+/// or a remote listener and is printed to the operator's terminal or journal (F20).
+pub(crate) fn escape_control(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_escaped(&mut out, s);
+    out
+}
+
 fn push_escaped(line: &mut String, s: &str) {
     for c in s.chars() {
         if c.is_control() {
@@ -624,6 +632,15 @@ pub fn ring_write_errors() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn escape_control_leaves_no_raw_control_character_in_peer_text() {
+        let hostile = "ok\x1b[2J\x1b]0;title\x07\nforged: line\r\u{85}tail";
+        let out = escape_control(hostile);
+        assert!(!out.chars().any(char::is_control), "{out:?}");
+        assert!(out.contains("forged: line") && out.starts_with("ok"), "{out:?}");
+        assert_eq!(escape_control("plain ünïcode text"), "plain ünïcode text");
+    }
+
     #[test]
     fn a_compact_line_escapes_control_characters_from_the_peer() {
         // A QUIC close reason is the peer's bytes: a newline must not forge a second event line,
