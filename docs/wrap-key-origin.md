@@ -115,6 +115,13 @@ partitioning exist), the claim in its commit message is corrected here.
   navigation with no open tab of A and a non-HTML answer (a download link typed or opened from
   outside) errors, while a link opened in a new tab from an open tab works: the worker asks the
   open tab's relay.
+  Measured on the current shell (demo application, Chromium, loopback, labor-de): first
+  enrolment + wasm start + handshake + first page 0.6-0.75 s; a second tab loads in 30-70 ms with
+  no further session at the provider (one worker session serves all tabs); a navigation with no
+  tab open 40-60 ms, same session. With a key origin each tab pays its own handshake: bounded by
+  the 0.6-0.75 s above (handshake alone not measured separately), and one provider session per
+  open tab instead of one per browser, which counts against the provider's rate limit and
+  session cap.
 
 ### Naming and the provider
 
