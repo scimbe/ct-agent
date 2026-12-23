@@ -31,7 +31,7 @@ use crate::local_auth;
 use crate::task_guard::{tracked, LiveGauge, TaskGuard, TASKS_LIVE};
 use crate::transport::{
     await_ping_phase_end, bind_hostname, dial_quic, dial_quic_or_blocked_error,
-    is_registration_refusal, register_tunnel, register_tunnel_stream,
+    is_registration_refusal, register_tunnel_stream,
     register_tunnel_stream_browser,
     register_tunnel_stream_browser_framed_capable, register_tunnel_stream_browser_ping_capable,
     register_tunnel_stream_ping_capable,
@@ -2388,6 +2388,10 @@ pub async fn run_agent(
     // #16 escape hatch: CT_AGENT_REGISTER_TCP_ONLY pins the agent to the TLS-TCP
     // fallback permanently — no QUIC dial, no probing, no upgrade. For operators
     // whose UDP path is known-flaky and who prefer the stable transport outright.
+    // scimbe/ct-agent#524: `'V'` when there is an agent key and the edge takes it, `'A'` as before
+    // otherwise; one gate for the whole run, so the loop and the pool's QUIC reprobe share the
+    // memory of a failed proof.
+    let proof_gate = Arc::new(crate::agent_key::ProofGate::new(config.agent_key.clone()));
     let fallback_ctx = FallbackCtx {
         config: config.clone(),
         edge_cert: edge_cert.clone(),
@@ -2397,6 +2401,7 @@ pub async fn run_agent(
         revocation: Arc::clone(&revocation),
         terminator: terminator.clone(),
         metrics: Arc::clone(&metrics),
+        proof_gate: Arc::clone(&proof_gate),
     };
     if config.register_tcp_only {
         eprintln!(
@@ -2523,7 +2528,7 @@ pub async fn run_agent(
             // ct-agent#178: one connection id per registration attempt; every event
             // until the next attempt carries it.
             crate::events::next_conn_id();
-            if let Err(e) = register_tunnel(&conn, &token).await {
+            if let Err(e) = proof_gate.register(&conn, &token).await {
                 // #45 slice 3: a wire `NO` here means the token is revoked at the
                 // plane; a dial/stream error means nothing about the token.
                 revocation_tracker.note(RevocationTracker::classify_failure(&e, true));
@@ -3119,6 +3124,7 @@ async fn quic_reprobe(
     edge_cert: CertificateDer<'static>,
     token: RoutingToken,
     register: bool,
+    proof_gate: Arc<crate::agent_key::ProofGate>,
 ) -> ReprobeOutcome {
     let edge = config.resolve_edge_or(config.edge).await;
     let conn = match tokio::time::timeout(QUIC_REPROBE_TIMEOUT, dial_quic(edge, edge_cert)).await {
@@ -3135,8 +3141,8 @@ async fn quic_reprobe(
     // while every TCP slot is still parked. Only once the edge has accepted that
     // registration does the pool let the parked slots go.
     crate::events::next_conn_id();
-    match register_tunnel(&conn, &token).await {
-        Ok(()) => ReprobeOutcome::Registered(edge, conn),
+    match proof_gate.register(&conn, &token).await {
+        Ok(_) => ReprobeOutcome::Registered(edge, conn),
         Err(e) => {
             conn.close(0u32.into(), b"quic registration failed - staying on the tcp fallback");
             ReprobeOutcome::RegisterFailed(edge, e)
@@ -3193,6 +3199,8 @@ pub(crate) struct FallbackCtx {
     pub(crate) revocation: Arc<RevocationView>,
     pub(crate) terminator: Option<Arc<OriginTerminator>>,
     pub(crate) metrics: Arc<TunnelMetrics>,
+    /// Role `'V'` or `'A'` for the QUIC registration made by a reprobe (scimbe/ct-agent#524).
+    pub(crate) proof_gate: Arc<crate::agent_key::ProofGate>,
 }
 
 #[cfg(test)]
@@ -3214,6 +3222,7 @@ impl FallbackCtx {
             revocation: Arc::new(RevocationView::default()),
             terminator: None,
             metrics: Arc::new(TunnelMetrics::new()),
+            proof_gate: Arc::new(crate::agent_key::ProofGate::new(config.agent_key.clone())),
         }
     }
 }
@@ -3418,6 +3427,7 @@ pub(crate) async fn run_tcp_fallback_pool_on(
                     ctx.edge_cert.clone(),
                     ctx.token.clone(),
                     register,
+                    Arc::clone(&ctx.proof_gate),
                 )));
             }
             outcome = async {
@@ -8747,6 +8757,7 @@ mod tests {
             masque_fallback: None,
             direct_require_token: false,
             origin_tls: crate::config::OriginTls::Passthrough,
+            agent_key: None,
         };
         let token_a = token.clone();
         let origin_priv = origin_kp.private;
