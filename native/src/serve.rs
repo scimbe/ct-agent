@@ -142,7 +142,13 @@ pub async fn serve_stream_to_origin(
     origin: impl Into<DialTarget>,
     terminator: Option<Arc<OriginTerminator>>,
 ) -> Result<(), BoxError> {
-    serve_duplex_to_origin(join(quic_recv, quic_send), origin, terminator).await
+    serve_duplex_to_origin_within(
+        join(quic_recv, quic_send),
+        origin.into(),
+        terminator,
+        Some(RELAYED_FIRST_READ_TIMEOUT),
+    )
+    .await
 }
 
 /// How often [`OriginTerminator::acceptor`] is willing to stat the certificate and key
@@ -449,16 +455,41 @@ where
 /// as without a terminator -- unless the terminator requires SSH owner auth (#214), in which
 /// case it is refused; `None` never inspects the bytes beyond the read it always did.
 pub async fn serve_duplex_to_origin<T>(
-    mut client: T,
+    client: T,
     origin: impl Into<DialTarget>,
     terminator: Option<Arc<OriginTerminator>>,
 ) -> Result<(), BoxError>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    let origin = origin.into();
+    serve_duplex_to_origin_within(client, origin.into(), terminator, None).await
+}
+
+/// How long a QUIC stream the Edge opened may stay silent before its first byte (F10). The Edge
+/// opens one when a client has arrived, and a TLS ClientHello follows within round trips.
+const RELAYED_FIRST_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// [`serve_duplex_to_origin`] with a bound on the wait for the client's first bytes. `None` waits
+/// as long as it takes -- right for a parked fallback worker, which sits here until a client is
+/// paired with it (#229); `Some` for a stream that only exists because a client arrived.
+async fn serve_duplex_to_origin_within<T>(
+    mut client: T,
+    origin: DialTarget,
+    terminator: Option<Arc<OriginTerminator>>,
+    first_read_limit: Option<Duration>,
+) -> Result<(), BoxError>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
     let mut first = [0u8; 4096];
-    let n = client.read(&mut first).await?;
+    let n = match first_read_limit {
+        None => client.read(&mut first).await?,
+        Some(limit) => tokio::time::timeout(limit, client.read(&mut first))
+            .await
+            .map_err(|_| -> BoxError {
+                format!("relayed stream sent nothing within {} s; closed", limit.as_secs_f64().max(1.0)).into()
+            })??,
+    };
     if n == 0 {
         return Ok(()); // Client closed before ever sending anything -- nothing to relay.
     }
@@ -1816,12 +1847,88 @@ where
     // credential (the Authorization header lives in that same request) -- it
     // must still reach the Origin, just via this explicit write instead of
     // noise_pump's own inbound loop, which starts fresh from here.
+    let gate_prefix_sent = gate_prefix.is_some();
     if let Some(prefix) = gate_prefix {
         tcp.write_all(&prefix).await?;
     }
     let cipher = join(recv, send);
-    noise_pump(transport, cipher, tcp).await?;
+    if preauth_deadline.is_none() {
+        // The relayed path: the Edge decides when a stream exists, and bounds it.
+        noise_pump(transport, cipher, tcp).await?;
+        return Ok(());
+    }
+    // The direct path (F6): the deadline above ended with the handshake and the gate, and the
+    // Origin is already dialed. A peer that replays a captured opening, or only connects, and
+    // then says nothing would keep the slot and the Origin connection for as long as the
+    // connection lives. So the first data -- from the client, or the Origin's own greeting --
+    // has to come within `DIRECT_FIRST_DATA_TIMEOUT`; after it the tunnel is as long-lived as
+    // ever. (A server-first Origin that greets a silent peer still counts as data.)
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(gate_prefix_sent));
+    let pump = noise_pump(transport, FirstData::new(cipher, seen.clone()), FirstData::new(tcp, seen.clone()));
+    tokio::pin!(pump);
+    tokio::select! {
+        done = &mut pump => done?,
+        () = first_data_missing(&seen, DIRECT_FIRST_DATA_TIMEOUT) => {
+            return Err(format!(
+                "direct tunnel carried no data within {} s of its handshake; closed",
+                DIRECT_FIRST_DATA_TIMEOUT.as_secs()
+            )
+            .into());
+        }
+    }
     Ok(())
+}
+
+/// How long a direct tunnel may stay silent in both directions after the handshake (F6).
+const DIRECT_FIRST_DATA_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Resolves when `limit` has passed and `seen` is still unset; stays pending for good once it is set.
+async fn first_data_missing(seen: &std::sync::atomic::AtomicBool, limit: Duration) {
+    let end = tokio::time::Instant::now() + limit;
+    loop {
+        if seen.load(std::sync::atomic::Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
+        if tokio::time::Instant::now() >= end {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250).min(end - tokio::time::Instant::now())).await;
+    }
+}
+
+/// Sets a flag the first time anything is read from the wrapped stream.
+struct FirstData<T> {
+    inner: T,
+    seen: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<T> FirstData<T> {
+    fn new(inner: T, seen: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { inner, seen }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for FirstData<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.seen.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        poll
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for FirstData<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// Serve one relayed stream as the Origin's Noise responder bridging to a **UDP**
@@ -8775,6 +8882,111 @@ mod tests {
             "landed on B, not stuck dialing the dead A"
         );
         let _ = accepted.await;
+    }
+
+    /// F10: a stream the Edge opened and that never sends is closed, not held; the same function
+    /// without a limit (a parked fallback worker) keeps waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_relayed_stream_that_never_sends_is_closed_after_the_first_read_limit() {
+        let (_client_side, agent_side) = tokio::io::duplex(1024);
+        let origin_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let bounded = tokio::spawn(async move {
+            serve_duplex_to_origin_within(agent_side, DialTarget::literal(origin_addr), None, Some(Duration::from_secs(30))).await
+        });
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        let err = bounded.await.unwrap().expect_err("closed, not held");
+        assert!(err.to_string().contains("sent nothing"), "{err}");
+
+        let (_c2, agent2) = tokio::io::duplex(1024);
+        let parked = tokio::spawn(async move { serve_duplex_to_origin(agent2, origin_addr, None).await });
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(!parked.is_finished(), "an unbounded (parked) worker keeps waiting");
+        parked.abort();
+    }
+
+    /// F6, through the real serve function: a direct-path tunnel whose peer finishes the handshake
+    /// and then says nothing is ended with the first-data error, and the Origin was dialed (so it
+    /// is the clock, not a refusal, that ends it).
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_direct_tunnel_is_ended_by_serve_noise_stream_with_policy() {
+        use ct_common::noise::{client_handshake_for, generate_static_keypair};
+        use ct_common::{Capability, OriginIdentity, RoutingToken};
+        let origin_kp = generate_static_keypair();
+        let client_kp = generate_static_keypair();
+        let cap = Capability {
+            token: RoutingToken([0u8; 32]),
+            origin: OriginIdentity(origin_kp.public),
+            edge_addr: "edge:443".into(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = listener.local_addr().unwrap();
+        let dialed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = dialed.clone();
+        tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap(); // accepts and stays silent
+            d.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        });
+        let (ini_cipher, agent_cipher) = tokio::io::duplex(64 * 1024);
+        let metrics = Arc::new(ct_common::metrics::TunnelMetrics::new());
+        let (a_read, a_write) = tokio::io::split(agent_cipher);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let agent = tokio::spawn(async move {
+            let (gate, _) = local_auth::LocalAuthGate::from_env(None, |_| None).unwrap();
+            serve_noise_stream_with_policy(
+                a_write,
+                a_read,
+                origin_addr,
+                &[origin_kp.private],
+                metrics,
+                &gate,
+                None,
+                Some(deadline),
+                Some("127.0.0.1".parse().unwrap()),
+            )
+            .await
+        });
+        let (mut i_read, mut i_write) = tokio::io::split(ini_cipher);
+        let mut hs = client_handshake_for(&client_kp.private, &cap).unwrap();
+        let mut buf = vec![0u8; 65535];
+        let mut tmp = vec![0u8; 65535];
+        let n = hs.write_message(&[], &mut buf).unwrap();
+        i_write.write_all(&frame(&buf[..n])).await.unwrap();
+        let m2 = read_frame(&mut i_read).await.unwrap();
+        hs.read_message(&m2, &mut tmp).unwrap();
+        // The handshake is done; the peer now says nothing.
+        tokio::time::sleep(DIRECT_FIRST_DATA_TIMEOUT + Duration::from_secs(5)).await;
+        let err = agent.await.unwrap().expect_err("a silent tunnel is closed");
+        assert!(err.to_string().contains("no data within"), "{err}");
+        assert!(dialed.load(std::sync::atomic::Ordering::SeqCst), "the Origin had been dialed");
+    }
+
+    /// F6: a direct tunnel that carries nothing in either direction after its handshake is closed
+    /// after DIRECT_FIRST_DATA_TIMEOUT; one that carries data is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_direct_tunnel_with_no_first_data_is_closed_and_one_with_data_is_not() {
+        let seen_idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = tokio::spawn({
+            let s = seen_idle.clone();
+            async move { first_data_missing(&s, DIRECT_FIRST_DATA_TIMEOUT).await }
+        });
+        tokio::time::sleep(DIRECT_FIRST_DATA_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(waiter.is_finished(), "silence for the whole limit fires");
+
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = tokio::spawn({
+            let s = seen.clone();
+            async move { first_data_missing(&s, DIRECT_FIRST_DATA_TIMEOUT).await }
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (mut a, b) = tokio::io::duplex(64);
+        let mut watched = FirstData::new(b, seen.clone());
+        a.write_all(b"x").await.unwrap();
+        let mut one = [0u8; 1];
+        watched.read_exact(&mut one).await.unwrap();
+        tokio::time::sleep(DIRECT_FIRST_DATA_TIMEOUT * 4).await;
+        assert!(!waiter.is_finished(), "once data was seen the tunnel is no longer on the clock");
+        waiter.abort();
     }
 
     #[tokio::test]
