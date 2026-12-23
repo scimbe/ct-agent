@@ -147,6 +147,42 @@ complete binary; the replaced one stays beside it until the next update, and `--
 exchanges the two (a second `--rollback` goes forward again). `ct-agent update --help` has the
 details, including the variables for a private release stream.
 
+## Agent key (#524)
+
+Knowing a tunnel's routing token is enough to register for it, and the newest registration gets the
+traffic. The **agent key** closes that: the agent holds its own key pair, the control plane binds the
+*first* public key it sees to your tunnel, and from then on registering needs a proof signed with
+that key. The token alone stops being enough.
+
+* **You do nothing to start.** With a control-plane address (`CT_AGENT_CP_URL`) and a state
+  directory, the agent creates its key (`agent-key.key`, owner-only) on first start, enrols it by
+  itself and renews the binding (`agent-key.binding`, valid 14 days by default) well before it
+  expires. Where the control plane or the edge does not know agent keys, nothing changes and the
+  agent registers as before. Edges only start to *require* the proof tunnel by tunnel, once the
+  operator enforces it.
+* **Back up `<state dir>/agent-key.key`** (32 bytes, the same kind of file as `identity.key`). The
+  binding is issued again at any time; the key is not. Keep it as private as the routing token.
+* **Lost the key, or think it leaked?** On the tunnel's "Agent key" page in the portal press *Reset the
+  agent key*: the old key is burned for good and a one-time code appears (shown once, valid 24
+  hours). Then, on the agent's machine:
+
+  ```sh
+  ct-agent agent-key init --force                       # a new key; the old file is kept beside it
+  ct-agent agent-key enrol --reset-code-file <file>     # the code from the portal, in a file (or --reset-code-stdin)
+  ```
+
+  Never put the code on a command line. A container mounts the file and sets
+  `CT_AGENT_KEY_RESET_CODE_FILE`; the running agent uses it when its plain request is refused.
+* **Redundant agents of one token share one key file.** The tunnel pins one key; a second agent with a
+  key of its own stays on the old registration. Mount the same `agent-key.key` into every agent of
+  the token (or set `CT_AGENT_KEY_FILE`).
+* **A container's state directory must persist** (`CT_AGENT_STATE_DIR` on a volume). A directory that
+  is empty after every restart makes a new key each time, and only the first key a tunnel ever
+  sees is accepted: the tunnel keeps registering without the proof until you reset the key.
+
+`ct-agent agent-key show` prints the public key and the binding's validity; `ct-agent --help` lists
+every `agent-key` subcommand and variable.
+
 ## `ct-agent-supervisor` (#331)
 
 A second binary ships beside `ct-agent`: a thin external wrapper that spawns the real agent
