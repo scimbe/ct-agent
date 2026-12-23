@@ -105,7 +105,7 @@ hyper-util = { version = "0.1", features = ["server", "http1", "service", "tokio
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 # local_auth (operator-directed hardening pass): serve.rs's gate needs to name
 # snow::TransportState explicitly (ct_common::noise already depends on it at
 # the same version -- this makes the already-transitive dependency direct so
