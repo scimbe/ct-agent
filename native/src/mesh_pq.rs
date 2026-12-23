@@ -25,7 +25,7 @@
 //! | `CT_MESH_PQ_PEERS` | file with one `ct-mesh-pq-peer:v1:...` line per channel peer; required when `CT_MESH_E2E` is not `classic` |
 //! | `CT_TUNNEL_PQ_CLIENTS` | optional file of client descriptors: the Origin then answers only these clients under `ct-e2e/1`; without it every client that holds the capability, as in the classic tunnel |
 //! | `CT_MESH_PQ_REKEY_BYTES`, `CT_MESH_PQ_REKEY_SECS` | a `ct-e2e/1` channel session is ended, to be rebuilt with fresh keys, after this many bytes or seconds (default 1 GiB and 3600 s; `0` switches that limit off) |
-//! | `CT_TUNNEL_PQ_HANDSHAKES_PER_10S` | ceiling on `ct-e2e/1` tunnel handshakes this Origin answers per 10 s (default 200) |
+//! | `CT_TUNNEL_PQ_HANDSHAKES_PER_10S` | ceiling on `ct-e2e/1` tunnel handshakes this Origin answers per 10 s, for relayed streams and, as a separate bucket, for the direct listener (default 200); one direct client address (an IPv6 /64) gets an eighth of it |
 //!
 //! Rollout of a mesh, node by node: `classic` → `pq-accept` everywhere → `pq-prefer`
 //! everywhere → `pq-required` everywhere; rollback is the same list backwards. Two nodes one
@@ -75,6 +75,10 @@ pub struct MeshPqSettings {
     tunnel_clients: Option<MeshPqPeers>,
     rekey: Option<RekeyLimits>,
     tunnel_gate: WindowKemGate<fn() -> u64>,
+    /// The same budget for the direct listener (F1): keyed by the client's address, so one
+    /// anonymous client can use up only its own share; `per_window` stays its bound in all, and
+    /// it is a bucket of its own, so a flood at the direct port cannot starve relayed streams.
+    direct_gate: WindowKemGate<fn() -> u64>,
 }
 
 impl std::fmt::Debug for MeshPqSettings {
@@ -190,6 +194,11 @@ impl MeshPqSettings {
             // A relayed tunnel stream has no source this agent could tell apart (the Edge is
             // the peer of every stream), so the per-source limit is the total.
             tunnel_gate: WindowKemGate::new(per_window, per_window, ten_second_window as fn() -> u64),
+            direct_gate: WindowKemGate::new(
+                (per_window / DIRECT_SHARE_DIVISOR).max(1),
+                per_window,
+                ten_second_window as fn() -> u64,
+            ),
         }))
     }
 
@@ -662,6 +671,38 @@ pub enum TunnelOpening {
     Pq(TransportState),
 }
 
+/// One direct-listener source gets this fraction of `CT_TUNNEL_PQ_HANDSHAKES_PER_10S` (at least 1).
+const DIRECT_SHARE_DIVISOR: u32 = 8;
+
+/// Where a tunnel stream came from, as far as the PQ admission gate can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelSource {
+    /// Through the Edge: every stream has the Edge as its peer, so there is one source.
+    Relayed,
+    /// Straight to the direct listener, from this address.
+    Direct(std::net::IpAddr),
+}
+
+impl TunnelSource {
+    /// The gate key. An IPv6 client is keyed by its /64 (one subscriber holds a whole /64, and
+    /// would otherwise get a fresh key for every handshake); an IPv4-mapped one by its IPv4.
+    fn gate_key(self) -> GateKey {
+        match self {
+            TunnelSource::Relayed => GateKey::source(b"relayed tunnel stream"),
+            TunnelSource::Direct(ip) => {
+                let ip = match ip {
+                    std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+                    v4 => v4,
+                };
+                match ip {
+                    std::net::IpAddr::V4(v4) => GateKey::source(&[&b"direct4"[..], &v4.octets()].concat()),
+                    std::net::IpAddr::V6(v6) => GateKey::source(&[&b"direct6"[..], &v6.octets()[..8]].concat()),
+                }
+            }
+        }
+    }
+}
+
 /// Read the opening of a tunnel stream as the Origin.
 ///
 /// With `settings` absent or the tunnel mode `classic` this is `read_frame` and nothing else.
@@ -674,6 +715,7 @@ pub async fn read_tunnel_opening_with<W, R, C>(
     send: &mut W,
     recv: &mut R,
     origin_keys: &[[u8; 32]],
+    source: TunnelSource,
     check_classic_payload: C,
 ) -> Result<TunnelOpening, BoxError>
 where
@@ -702,8 +744,11 @@ where
                 None => TunnelClients::Bearer,
             };
             let admission = TunnelAdmission {
-                gate: &settings.tunnel_gate,
-                source: GateKey::source(b"relayed tunnel stream"),
+                gate: match source {
+                    TunnelSource::Relayed => &settings.tunnel_gate,
+                    TunnelSource::Direct(_) => &settings.direct_gate,
+                },
+                source: source.gate_key(),
                 read_timeout: DEFAULT_HANDSHAKE_READ_TIMEOUT,
             };
             let session =
@@ -721,6 +766,7 @@ pub async fn read_tunnel_opening<W, R, C>(
     send: &mut W,
     recv: &mut R,
     origin_keys: &[[u8; 32]],
+    source: TunnelSource,
     check_classic_payload: C,
 ) -> Result<TunnelOpening, BoxError>
 where
@@ -728,7 +774,7 @@ where
     R: AsyncRead + Unpin,
     C: FnOnce(&[u8]) -> bool,
 {
-    read_tunnel_opening_with(current()?, send, recv, origin_keys, check_classic_payload).await
+    read_tunnel_opening_with(current()?, send, recv, origin_keys, source, check_classic_payload).await
 }
 
 /// `ct-agent mesh-pq keygen`: create the key file `path` (never overwriting one).

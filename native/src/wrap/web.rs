@@ -353,7 +353,8 @@ async fn handle(web: Arc<Web>, peer: SocketAddr, request: Request<Body>, shutdow
                 return provider_answer(400, "bad request");
             };
             let (shared, lifetime) = (web.shared.clone(), web.config.grant_secs());
-            let redeemed = tokio::task::spawn_blocking(move || redeem(&shared, &body, lifetime)).await;
+            let source = socket_source(&web.config, peer, &parts.headers);
+            let redeemed = tokio::task::spawn_blocking(move || redeem(&shared, &body, lifetime, source)).await;
             match redeemed {
                 Ok((status, body)) => provider_answer(status, body),
                 Err(_) => provider_answer(500, "internal error"),
@@ -379,8 +380,8 @@ async fn handle(web: Arc<Web>, peer: SocketAddr, request: Request<Body>, shutdow
 /// for `wrap` (journal, one time), the answer is a short-lived grant for the same keys.
 /// Statuses as the shell expects them: 200 with the grant, 403 for every refusal, 429 and 503
 /// for "later".
-fn redeem(shared: &Shared, body: &[u8], lifetime: u64) -> (u16, Vec<u8>) {
-    let (status, answer) = shared.redeem(body);
+fn redeem(shared: &Shared, body: &[u8], lifetime: u64, source: IpAddr) -> (u16, Vec<u8>) {
+    let (status, answer) = shared.redeem_from(body, Some(source));
     match status {
         StatusCode::OK => {}
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => return (status.as_u16(), answer),

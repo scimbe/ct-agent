@@ -610,6 +610,9 @@ async fn initiator_tcp(
             End::PeerReset(code, detail) | End::Local(code, detail) => (code.label(), detail.as_str()),
             _ => ("session-ended", ""),
         };
+        // The detail is the peer's own text (a RESET frame): escaped, so it cannot forge log lines
+        // or drive this terminal (F20).
+        let detail = crate::events::escape_control(detail);
         eprintln!("ct-agent wrap: {service}: the peer did not open the stream ({code}{}{detail})", if detail.is_empty() { "" } else { ": " });
         if on_refuse.is_empty() {
             reset_on_drop(&socket);

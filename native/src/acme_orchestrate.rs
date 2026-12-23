@@ -426,6 +426,27 @@ fn needs_renewal(path: &Path) -> bool {
     renewal_due(modified, SystemTime::now())
 }
 
+/// F17: `false` only when both files parse and the private key is NOT the key the leaf
+/// certificate certifies. The key and the chain are replaced with two renames, so a crash between
+/// them leaves a new key with the old chain (or the reverse); such a pair would stay until the old
+/// certificate is due, so it counts as "needs issuing". Anything that cannot be read or parsed
+/// keeps the previous answer (renewal is decided by the certificate alone).
+fn key_matches_certificate(key_path: &Path, cert_path: &Path) -> bool {
+    let (Ok(key_pem), Ok(cert_pem)) = (std::fs::read_to_string(key_path), std::fs::read(cert_path)) else {
+        return true;
+    };
+    let Ok(key_pair) = rcgen::KeyPair::from_pem(&key_pem) else {
+        return true;
+    };
+    let Ok((_, block)) = x509_parser::pem::parse_x509_pem(&cert_pem) else {
+        return true;
+    };
+    let Ok(cert) = block.parse_x509() else {
+        return true;
+    };
+    key_pair.public_key_raw() == &*cert.public_key().subject_public_key.data
+}
+
 /// The first certificate's (the leaf's) `notBefore`/`notAfter` in a PEM chain.
 fn leaf_validity(pem: &[u8]) -> Option<(SystemTime, SystemTime)> {
     let (_, block) = x509_parser::pem::parse_x509_pem(pem).ok()?;
@@ -455,12 +476,26 @@ pub(crate) fn renewal_due(issued_at: SystemTime, now: SystemTime) -> bool {
     age >= Duration::from_secs(RENEW_AFTER_DAYS * 24 * 60 * 60)
 }
 
+/// The ACME account key at `path`, generated only when there is none (F19). Any other outcome of
+/// reading it -- a permission error, an I/O error, a file that does not parse -- is an error, not
+/// a reason to write a new key over the old path: the account at the CA, its rate limits and its
+/// EAB binding belong to that key, and a transient read error would burn all three.
 fn load_or_generate_account_key(path: &Path) -> Result<AccountKey, BoxError> {
-    if let Ok(der) = std::fs::read(path) {
-        if let Ok(key) = AccountKey::from_pkcs8(&der) {
-            return Ok(key);
+    match std::fs::read(path) {
+        Ok(der) => {
+            return AccountKey::from_pkcs8(&der).map_err(|e| -> BoxError {
+                format!(
+                    "the acme account key at {} exists but does not parse ({e}); not replacing it. Restore it \
+                     from a backup, or delete the file yourself to start a new CA account",
+                    path.display()
+                )
+                .into()
+            })
         }
-        eprintln!("ct-agent: acme account key at {} unreadable, generating a fresh one", path.display());
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("cannot read the acme account key at {}: {e}; not replacing it", path.display()).into())
+        }
     }
     let key = AccountKey::generate()?;
     if let Some(parent) = path.parent() {
@@ -489,7 +524,7 @@ fn load_or_generate_account_key(path: &Path) -> Result<AccountKey, BoxError> {
 /// hostname's own certificate ever comes from, and that decision must never
 /// be second-guessed client-side.
 pub async fn obtain_or_renew(config: &AcmeCertConfig) -> Result<bool, BoxError> {
-    if !needs_renewal(&config.cert_path()) {
+    if !needs_renewal(&config.cert_path()) && key_matches_certificate(&config.key_path(), &config.cert_path()) {
         return Ok(false);
     }
     let http = crate::http::shared();
@@ -685,6 +720,50 @@ async fn admission_poll_interval(config: &AcmeCertConfig) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// F19: only a missing file produces a new account key; a bad or unreadable one is kept.
+    /// F17: a key that is not the leaf's key (the state a crash between the two renames leaves)
+    /// is "needs issuing"; a matching pair, and files that do not parse, are left to the
+    /// certificate's own age.
+    #[test]
+    fn a_key_that_is_not_the_leafs_key_is_detected() {
+        let a = rcgen::generate_simple_self_signed(vec!["a.example".to_string()]).unwrap();
+        let b = rcgen::generate_simple_self_signed(vec!["a.example".to_string()]).unwrap();
+        let dir = std::env::temp_dir().join(format!("ct-acme-pair-{}-{}", std::process::id(), crate::codec::now_unix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (key, cert) = (dir.join("privkey.pem"), dir.join("fullchain.pem"));
+        std::fs::write(&cert, a.cert.pem()).unwrap();
+        std::fs::write(&key, a.key_pair.serialize_pem()).unwrap();
+        assert!(key_matches_certificate(&key, &cert), "the pair that belongs together");
+        std::fs::write(&key, b.key_pair.serialize_pem()).unwrap();
+        assert!(!key_matches_certificate(&key, &cert), "the new key with the old chain");
+        std::fs::write(&key, "not a pem").unwrap();
+        assert!(key_matches_certificate(&key, &cert), "unparseable: decided by the certificate alone");
+        std::fs::remove_file(&key).unwrap();
+        assert!(key_matches_certificate(&key, &cert), "no key file: unchanged behaviour");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_account_key_is_generated_only_when_missing() {
+        let dir = std::env::temp_dir().join(format!("ct-acme-key-{}-{}", std::process::id(), crate::codec::now_unix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("account.der");
+        let first = load_or_generate_account_key(&path).expect("missing: generated");
+        let again = load_or_generate_account_key(&path).expect("present: reused");
+        assert_eq!(first.pkcs8_der(), again.pkcs8_der(), "the same key is read back");
+        let garbage = b"not a key".to_vec();
+        std::fs::write(&path, &garbage).unwrap();
+        let err = load_or_generate_account_key(&path).err().expect("a file that does not parse is refused");
+        assert!(err.to_string().contains("not replacing"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), garbage, "the file was left alone");
+        // A path that cannot be read as a file (a directory) is an error too, never a new key.
+        let as_dir = dir.join("is-a-dir");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(load_or_generate_account_key(&as_dir).is_err());
+        assert!(as_dir.is_dir(), "nothing replaced the directory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use axum::extract::{Json as AxJson, Path, State as AxState};
     use axum::http::{HeaderMap, StatusCode};

@@ -467,7 +467,8 @@ pub async fn start_expose(shared: Arc<Shared>, tuning: Tuning, shutdown: watch::
                         }
                     }
                 };
-                if let Err(e) = axum::serve(http, app).with_graceful_shutdown(stop).await {
+                if let Err(e) = axum::serve(http, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                    .with_graceful_shutdown(stop).await {
                     eprintln!("ct-agent expose: byte store listener ended: {e}");
                 }
             }));

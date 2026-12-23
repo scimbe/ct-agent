@@ -438,12 +438,13 @@ pub async fn run_status_command() -> Result<(), String> {
     let http_status = resp.status();
     let body = resp.text().await.map_err(|e| format!("GET {url}: reading the body: {e}"))?;
     if !http_status.is_success() {
-        return Err(format!("GET {url}: HTTP {http_status}: {}", body.trim()));
+        // The listener may be someone else's: its text is printed escaped (F20).
+        return Err(format!("GET {url}: HTTP {http_status}: {}", crate::events::escape_control(body.trim())));
     }
     let pretty = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|v| serde_json::to_string_pretty(&v).ok())
-        .unwrap_or_else(|| body.trim_end().to_string());
+        .unwrap_or_else(|| crate::events::escape_control(body.trim_end()));
     println!("{pretty}");
     Ok(())
 }
