@@ -2302,12 +2302,17 @@ pub(crate) fn channel_local(peer: Option<[u8; 32]>) -> ChannelLocal {
         let offer_cfg = AgentOfferCliConfig::from_env().ok();
         if let Some(cfg) = &offer_cfg {
             let offer = cfg.build_offer(now_secs());
-            ct_common::mcp::register_auction_tools(
+            // ct-agent#505: the capacity tally lives in a `CapacityEscrow`, so a buyer's locked
+            // escrow keeps its hold past ct-common's 600 s. The agent keeps no buyer balances and
+            // has no wire tool that locks escrow, so today every hold is unpaid and behaves as in
+            // ct-common's own tool.
+            let _book = auction::register_auction_tools(
                 &mut reg,
                 offer,
                 now_secs,
                 cfg.max_bids_per_window,
                 cfg.window_secs,
+                std::collections::BTreeMap::new(),
             );
             // ct-agent#17: ONCE per process, and worded as the config report it is --
             // channel_local() is rebuilt on every (re-)admission attempt, and the old
@@ -2548,5 +2553,340 @@ mod handler_secret_env_tests {
         assert_eq!(quoted_names(&src), [new_secret.clone(), "CT_A".to_string()]);
         assert!(looks_secret(&new_secret) && looks_secret(&["CT", "X", "KEY"].join("_")));
         assert!(!looks_secret(&["CT", "REKEY", "MAX", "BYTES"].join("_")) && !looks_secret("CT_OIDC_TOKEN_FILE"));
+    }
+}
+
+/// The seller-side auction tools over one capacity book (ct-agent#505).
+///
+/// `ct_common::mcp::register_auction_tools` keeps its capacity tally private, and a hold in it
+/// ends after `min(bid expiry, 600 s)` (CADS-Tunnel#1237). A buyer who has locked escrow for the
+/// match must not lose the capacity that way, and ct-common joins the two only in
+/// `settlement::CapacityEscrow` (#1239). So the two tools are registered here over a
+/// `CapacityEscrow` owned by the registry's session: same tool names, argument shape, result and
+/// error texts, order of checks and tally lifetime as the ct-common tool, so a buyer sees the same
+/// bytes as before as long as no escrow is locked.
+mod auction {
+    use ct_common::channel::{CapacityBid, CapacityOffer, UnixSeconds, UsageReceipt};
+    use ct_common::mcp::ToolRegistry;
+    use ct_common::ratelimit::KeyedRateLimiter;
+    use ct_common::settlement::{Account, Amount, CapacityEscrow, CapacityEscrowError, Hold};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    /// Same bound as ct-common's own (its constant is private): with `window_secs == 0` there is
+    /// one all-time window, and without a cap every distinct peer ever seen would accumulate.
+    const MAX_TRACKED_RATE_LIMIT_PEERS: usize = 100_000;
+
+    pub(super) type SharedAuctionBook = Arc<Mutex<AuctionBook>>;
+
+    /// Capacity holds, bookings and locked escrow of the offer a session serves.
+    pub(super) struct AuctionBook {
+        capacity: CapacityEscrow,
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    impl AuctionBook {
+        pub(super) fn new(buyer_balances: BTreeMap<Account, Amount>) -> Self {
+            AuctionBook { capacity: CapacityEscrow::new(buyer_balances) }
+        }
+
+        /// Reserve capacity for a cleared match, after giving back the capacity of every escrow
+        /// that has run out by `now` (so no timer is needed).
+        pub(super) fn commit(
+            &mut self,
+            offer: &CapacityOffer,
+            match_ref: [u8; 32],
+            units: u64,
+            bid_expires_at: UnixSeconds,
+            now: UnixSeconds,
+        ) -> bool {
+            self.capacity.refund_expired(now);
+            self.capacity.commit(offer, match_ref, units, bid_expires_at, now)
+        }
+
+        /// Lock the buyer's escrow for a match that still holds capacity and turn the hold into a
+        /// booking that no longer ends after 600 s.
+        pub(super) fn lock(&mut self, offer: &CapacityOffer, hold: &Hold, now: UnixSeconds) -> Result<(), CapacityEscrowError> {
+            self.capacity.refund_expired(now);
+            self.capacity.lock(offer, hold, now)
+        }
+
+        pub(super) fn release(&mut self, receipt: &UsageReceipt, now: UnixSeconds) -> Result<(), CapacityEscrowError> {
+            self.capacity.release(receipt, now)
+        }
+
+        pub(super) fn refund(&mut self, match_ref: &[u8; 32], now: UnixSeconds) -> Result<(), CapacityEscrowError> {
+            self.capacity.refund(match_ref, now)
+        }
+
+        pub(super) fn remaining(&self, offer: &CapacityOffer, now: UnixSeconds) -> u64 {
+            self.capacity.commitments().remaining(offer, now)
+        }
+    }
+
+    pub(super) fn register_auction_tools(
+        reg: &mut ToolRegistry,
+        offer: CapacityOffer,
+        now_fn: impl Fn() -> UnixSeconds + Send + Sync + 'static,
+        max_bids_per_window: u32,
+        window_secs: u64,
+        buyer_balances: BTreeMap<Account, Amount>,
+    ) -> SharedAuctionBook {
+        let book: SharedAuctionBook = Arc::new(Mutex::new(AuctionBook::new(buyer_balances)));
+        let offer_for_get = offer.clone();
+        reg.register(
+            "auction/offer",
+            "the agent's holder-signed CapacityOffer — its advertised idle capacity + floor terms",
+            move |_| serde_json::to_value(&offer_for_get).map_err(|e| e.to_string()),
+        );
+        let limiter = Mutex::new(KeyedRateLimiter::<[u8; 32]>::with_max_tracked_keys(
+            max_bids_per_window,
+            MAX_TRACKED_RATE_LIMIT_PEERS,
+        ));
+        let tally = book.clone();
+        reg.register_ctx(
+            "auction/bid",
+            "submit a signed CapacityBid; returns the cleared CapacityMatch, or a no-match tool error",
+            move |ctx, args| {
+                let peer = ctx.peer.ok_or("auction/bid requires an authenticated channel peer")?;
+                let bid_val = args.get("bid").ok_or("missing `bid` object")?;
+                let bid: CapacityBid =
+                    serde_json::from_value(bid_val.clone()).map_err(|e| format!("malformed bid: {e}"))?;
+                let now = now_fn();
+                if !bid.is_valid(now) {
+                    return Err("bid signature invalid or expired".to_string());
+                }
+                let window = now.checked_div(window_secs).unwrap_or(0);
+                if !limiter
+                    .lock()
+                    .map_err(|_| "auction rate limiter lock poisoned")?
+                    .allow(&peer, window)
+                {
+                    return Err("bid rate limit exceeded for this consumer — slow down".to_string());
+                }
+                match ct_common::channel::match_offer(&offer, &bid, now) {
+                    Some(m) => {
+                        if !tally
+                            .lock()
+                            .map_err(|_| "auction commitments lock poisoned")?
+                            .commit(&offer, m.match_ref, m.units, bid.expires_at, now)
+                        {
+                            return Err(
+                                "offer capacity already committed to prior matches (or this bid's hold expired) — not enough units remain"
+                                    .to_string(),
+                            );
+                        }
+                        serde_json::to_value(m).map_err(|e| e.to_string())
+                    }
+                    None => Err(
+                        "bid does not clear against this offer (kind/model/units/floor/expiry)".to_string(),
+                    ),
+                }
+            },
+        );
+        book
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use ct_common::channel::{CapacityKind, CapacityMatch};
+        use ct_common::mcp::{default_registry, CallContext};
+        use ed25519_dalek::SigningKey;
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const T0: u64 = 1_000;
+        const UNITS: u64 = 100;
+        /// One second past the 600 s a hold lives in ct-common.
+        const LATE: u64 = T0 + 601;
+
+        fn key(n: u8) -> SigningKey {
+            SigningKey::from_bytes(&[n; 32])
+        }
+        fn acct(k: &SigningKey) -> Account {
+            k.verifying_key().to_bytes()
+        }
+
+        struct Fixture {
+            reg: ToolRegistry,
+            book: SharedAuctionBook,
+            clock: Arc<AtomicU64>,
+            offer: CapacityOffer,
+            provider: SigningKey,
+            buyer_a: SigningKey,
+            buyer_b: SigningKey,
+        }
+
+        fn offer_of(provider: &SigningKey) -> CapacityOffer {
+            CapacityOffer::sign_new(provider, CapacityKind::CloudApiQuota, vec!["m".into()], UNITS, 100, "c".into(), T0, T0 + 90_000)
+        }
+
+        fn fixture() -> Fixture {
+            let (provider, buyer_a, buyer_b) = (key(2), key(1), key(3));
+            let offer = offer_of(&provider);
+            let clock = Arc::new(AtomicU64::new(T0));
+            let mut reg = default_registry();
+            let c = clock.clone();
+            let book = register_auction_tools(
+                &mut reg,
+                offer.clone(),
+                move || c.load(Ordering::SeqCst),
+                1_000,
+                1,
+                BTreeMap::from([(acct(&buyer_a), 1_000)]),
+            );
+            Fixture { reg, book, clock, offer, provider, buyer_a, buyer_b }
+        }
+
+        fn bid(buyer: &SigningKey, units: u64) -> CapacityBid {
+            CapacityBid::sign_new(buyer, CapacityKind::CloudApiQuota, "m".into(), units, 150, T0, 80_000)
+        }
+
+        fn call(reg: &ToolRegistry, peer: Option<Account>, name: &str, args: Value) -> Vec<u8> {
+            let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": args } });
+            reg.dispatch_ctx(&CallContext { peer }, req.to_string().as_bytes())
+        }
+
+        fn call_bid(reg: &ToolRegistry, buyer: &SigningKey, bid: &CapacityBid) -> Result<CapacityMatch, String> {
+            let raw = call(reg, Some(acct(buyer)), "auction/bid", json!({ "bid": serde_json::to_value(bid).unwrap() }));
+            let resp: Value = serde_json::from_slice(&raw).unwrap();
+            match resp.get("error") {
+                Some(e) => Err(e["message"].as_str().unwrap_or_default().to_string()),
+                None => Ok(serde_json::from_value(resp["result"].clone()).expect("a cleared match")),
+            }
+        }
+
+        fn lock_hold(f: &Fixture, m: &CapacityMatch, now: u64, until: u64) -> Result<(), CapacityEscrowError> {
+            let hold = Hold::sign_new(&f.buyer_a, acct(&f.provider), 40, m.match_ref, 0, until);
+            f.book.lock().unwrap().lock(&f.offer, &hold, now)
+        }
+
+        #[test]
+        fn locked_escrow_keeps_the_whole_offer_booked_past_600s_505() {
+            let f = fixture();
+            let m = call_bid(&f.reg, &f.buyer_a, &bid(&f.buyer_a, UNITS)).expect("the bid clears");
+            f.clock.store(T0 + 10, Ordering::SeqCst);
+            lock_hold(&f, &m, T0 + 10, T0 + 5_000).expect("escrow locks on the live hold");
+
+            f.clock.store(LATE, Ordering::SeqCst);
+            assert_eq!(f.book.lock().unwrap().remaining(&f.offer, LATE), 0, "the booking does not lapse");
+            assert!(
+                call_bid(&f.reg, &f.buyer_b, &bid(&f.buyer_b, UNITS)).is_err(),
+                "a second buyer must not be able to overbook a locked offer"
+            );
+        }
+
+        #[test]
+        fn an_unpaid_hold_still_ends_after_600s_505() {
+            let f = fixture();
+            call_bid(&f.reg, &f.buyer_a, &bid(&f.buyer_a, UNITS)).expect("the bid clears");
+            f.clock.store(LATE, Ordering::SeqCst);
+            call_bid(&f.reg, &f.buyer_b, &bid(&f.buyer_b, UNITS)).expect("capacity nobody paid for is bookable again");
+        }
+
+        #[test]
+        fn escrow_cannot_be_locked_after_the_hold_ended_505() {
+            let f = fixture();
+            let m = call_bid(&f.reg, &f.buyer_a, &bid(&f.buyer_a, UNITS)).expect("the bid clears");
+            f.clock.store(LATE, Ordering::SeqCst);
+            call_bid(&f.reg, &f.buyer_b, &bid(&f.buyer_b, UNITS)).expect("another buyer takes the freed capacity");
+            assert_eq!(
+                lock_hold(&f, &m, LATE, LATE + 5_000),
+                Err(CapacityEscrowError::NotHeld { match_ref: m.match_ref })
+            );
+            assert_eq!(f.book.lock().unwrap().remaining(&f.offer, LATE), 0, "the other buyer's units count once");
+        }
+
+        #[test]
+        fn the_escrow_deadline_gives_the_capacity_back_exactly_once_505() {
+            let f = fixture();
+            let m = call_bid(&f.reg, &f.buyer_a, &bid(&f.buyer_a, UNITS)).expect("the bid clears");
+            lock_hold(&f, &m, T0, T0 + 5_000).expect("escrow locks");
+            f.clock.store(T0 + 4_999, Ordering::SeqCst);
+            assert!(call_bid(&f.reg, &f.buyer_b, &bid(&f.buyer_b, UNITS)).is_err(), "still booked before the deadline");
+            f.clock.store(T0 + 5_000, Ordering::SeqCst);
+            call_bid(&f.reg, &f.buyer_b, &bid(&f.buyer_b, UNITS)).expect("freed by the sweep in the bid handler");
+            assert!(f.book.lock().unwrap().refund(&m.match_ref, T0 + 5_001).is_err(), "a replayed refund is refused");
+            assert_eq!(f.book.lock().unwrap().remaining(&f.offer, T0 + 5_001), 0, "freed once, not twice");
+        }
+
+        #[test]
+        fn a_receipt_releases_the_capacity_once_505() {
+            let f = fixture();
+            let m = call_bid(&f.reg, &f.buyer_a, &bid(&f.buyer_a, UNITS)).expect("the bid clears");
+            lock_hold(&f, &m, T0, T0 + 5_000).expect("escrow locks");
+            let receipt = UsageReceipt::co_sign(
+                &f.provider,
+                &f.buyer_a,
+                CapacityKind::CloudApiQuota,
+                "m".into(),
+                UNITS,
+                m.match_ref,
+                T0 + 5,
+            );
+            f.book.lock().unwrap().release(&receipt, T0 + 6).expect("the receipt releases");
+            assert_eq!(f.book.lock().unwrap().remaining(&f.offer, T0 + 6), UNITS);
+            call_bid(&f.reg, &f.buyer_b, &bid(&f.buyer_b, UNITS)).expect("freed units are bookable");
+            assert!(f.book.lock().unwrap().release(&receipt, T0 + 7).is_err(), "a replayed receipt is refused");
+            assert_eq!(f.book.lock().unwrap().remaining(&f.offer, T0 + 7), 0);
+        }
+
+        /// With no escrow locked the tools answer byte for byte like ct-common's own: the same
+        /// calls against both registries, same clock, same offer, compared as raw responses.
+        #[test]
+        fn without_locked_escrow_the_answers_are_ct_commons_505() {
+            let f = fixture();
+            let mut theirs = default_registry();
+            let c = f.clock.clone();
+            ct_common::mcp::register_auction_tools(&mut theirs, f.offer.clone(), move || c.load(Ordering::SeqCst), 1_000, 1);
+            let bid_args = |b: &CapacityBid| json!({ "bid": serde_json::to_value(b).unwrap() });
+            let low = CapacityBid::sign_new(&f.buyer_a, CapacityKind::CloudApiQuota, "m".into(), 10, 50, T0, 80_000);
+            let other_model = CapacityBid::sign_new(&f.buyer_b, CapacityKind::CloudApiQuota, "x".into(), 1, 150, T0, 80_000);
+            let expired = CapacityBid::sign_new(&f.buyer_b, CapacityKind::CloudApiQuota, "m".into(), 1, 150, 1, 2);
+            let mut steps: Vec<(u64, Option<Account>, &str, Value)> = vec![
+                (T0, Some(acct(&f.buyer_a)), "auction/offer", json!({})),
+                (T0, None, "auction/offer", json!({})),
+                (T0, None, "auction/bid", bid_args(&bid(&f.buyer_a, 1))),
+                (T0, Some(acct(&f.buyer_a)), "auction/bid", json!({})),
+                (T0, Some(acct(&f.buyer_a)), "auction/bid", json!({ "bid": 7 })),
+                (T0, Some(acct(&f.buyer_a)), "auction/bid", bid_args(&low)),
+                (T0, Some(acct(&f.buyer_b)), "auction/bid", bid_args(&other_model)),
+                (T0, Some(acct(&f.buyer_b)), "auction/bid", bid_args(&expired)),
+                (T0, Some(acct(&f.buyer_a)), "auction/bid", bid_args(&bid(&f.buyer_a, 60))),
+                // the identical bid again is idempotent
+                (T0 + 1, Some(acct(&f.buyer_a)), "auction/bid", bid_args(&bid(&f.buyer_a, 60))),
+                // not enough units left for a second buyer
+                (T0 + 2, Some(acct(&f.buyer_b)), "auction/bid", bid_args(&bid(&f.buyer_b, 60))),
+                (T0 + 2, Some(acct(&f.buyer_b)), "auction/bid", bid_args(&bid(&f.buyer_b, 40))),
+                // the first hold ends after 600 s, the identical bid is then refused
+                (LATE, Some(acct(&f.buyer_a)), "auction/bid", bid_args(&bid(&f.buyer_a, 60))),
+                (LATE, Some(acct(&f.buyer_b)), "auction/bid", bid_args(&bid(&f.buyer_b, 60))),
+                (LATE, Some(acct(&f.buyer_b)), "auction/bid", bid_args(&bid(&f.buyer_b, 61))),
+                (T0 + 90_001, Some(acct(&f.buyer_b)), "auction/offer", json!({})),
+            ];
+            steps.sort_by_key(|s| s.0);
+            for (now, peer, name, args) in steps {
+                f.clock.store(now, Ordering::SeqCst);
+                assert_eq!(
+                    call(&f.reg, peer, name, args.clone()),
+                    call(&theirs, peer, name, args.clone()),
+                    "{name} at {now} with {args}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_bid_tool_keeps_ct_commons_checks_and_error_texts_505() {
+            let f = fixture();
+            let anon = call(&f.reg, None, "auction/bid", json!({ "bid": serde_json::to_value(bid(&f.buyer_a, 1)).unwrap() }));
+            let resp: Value = serde_json::from_slice(&anon).unwrap();
+            assert!(resp["error"]["message"].as_str().unwrap().contains("authenticated"));
+            let low = CapacityBid::sign_new(&f.buyer_a, CapacityKind::CloudApiQuota, "m".into(), 10, 50, T0, 80_000);
+            assert!(call_bid(&f.reg, &f.buyer_a, &low).unwrap_err().contains("does not clear"));
+            call_bid(&f.reg, &f.buyer_a, &bid(&f.buyer_a, UNITS)).expect("clears");
+            assert!(call_bid(&f.reg, &f.buyer_b, &bid(&f.buyer_b, 1)).unwrap_err().contains("already committed"));
+        }
     }
 }
