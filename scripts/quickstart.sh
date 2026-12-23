@@ -58,6 +58,7 @@ Every question has a variable of the same name; a variable that is set is never 
                            (default https://auth.bunsenbrenner.org/realms/ct-demo)
   CT_QS_GRANT_HOURS        grant lifetime in hours               (default 24)
   CT_QS_WORKDIR            working directory                     (default ./ct-quickstart)
+  CT_QS_ALLOW_INSECURE_CP  1 = accept a plain http:// control plane on a non-local host (labs only; refused otherwise)
   CT_QS_SIDE               accept | initiate (several machines: which member this is)
   CT_QS_MESSAGE            test line sent from the initiating side
   CT_QS_SSH_USER           login name on the ssh target          (default: current user)
@@ -180,11 +181,19 @@ RE_TOKEN='^[A-Za-z0-9._~+/=-]+$'
 need() { # label value regex
   [[ "$2" =~ $3 ]] || die "$1 holds characters it should not (allowed pattern: $3) -- nothing was written"
 }
-check_cp() { # CP URL: shape, and a loud warning for clear-text http to a non-local host
+# Plain http:// to a non-loopback control plane is refused: the tokens would travel in clear text AND the
+# edge CA (the only trust anchor of every later connection) would be taken from that unauthenticated answer.
+# CT_QS_ALLOW_INSECURE_CP=1 is the explicit opt-out for a lab; it warns instead.
+check_cp() { # CP URL: shape; refuse clear-text http to a non-loopback host unless CT_QS_ALLOW_INSECURE_CP=1
   need "CT_AGENT_CP_URL" "$1" "$RE_URL"
   case "$1" in
     http://127.0.0.1|http://127.0.0.1[:/]*|http://localhost|http://localhost[:/]*|"http://[::1]"*) ;;
-    http://*) warn "the control plane URL uses plain http:// to a non-local host -- tokens would travel in clear text. Use https://" ;;
+    http://*)
+      if [ "${CT_QS_ALLOW_INSECURE_CP:-0}" = 1 ]; then
+        warn "CT_QS_ALLOW_INSECURE_CP=1: the control plane URL uses plain http:// to a non-local host -- tokens travel in clear text and the edge CA is taken from an unauthenticated answer. Lab use only"
+      else
+        die "the control plane URL uses plain http:// to a non-local host: tokens would travel in clear text and the edge CA would be taken from an answer anyone on the path can forge. Use https://. (A lab with no TLS can set CT_QS_ALLOW_INSECURE_CP=1.)"
+      fi ;;
   esac
 }
 env_kv() { # NAME VALUE -> a line safe to source

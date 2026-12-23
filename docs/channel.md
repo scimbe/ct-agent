@@ -1100,3 +1100,15 @@ needed exactly once, at `sign`, so an operator can review the unsigned skeleton 
 [#314]: https://github.com/scimbe/ct-agent/issues/314
 [#502]: https://github.com/scimbe/ct-agent/issues/502
 [#308]: https://github.com/scimbe/ct-agent/issues/308
+
+## The edge trust root and the broker dial
+
+- **`CT_AGENT_EDGE_CERT_URL`** (the tunnel agent fetches the edge CA from `<url>/pki/ca`): the URL must be `https`
+  (a loopback host excepted). A lab without TLS can set `CT_AGENT_EDGE_CERT_INSECURE=1`. The fetch follows only
+  same-origin redirects that stay on https, accepts at most 16 KiB, and requires a DER X.509 certificate.
+  `CT_AGENT_EDGE_CERT_SHA256` (64 hex) additionally pins the certificate's SHA-256 for setups that can hand out a
+  fingerprint out of band; a malformed pin is an error, never "no pin".
+- **`CT_CHANNEL_FRONT_DOOR_CERT` not set**: the broker and the relay are dialed over QUIC without verifying the
+  edge's certificate, so a network attacker between the member and the edge can play the broker. The agent prints
+  one warning at start and still starts. `CT_CHANNEL_PEER_PIN` and the peer-grant check are what still bind the
+  session to the right partner; set `CT_CHANNEL_FRONT_DOOR_CERT` to the edge CA to authenticate the edge itself.
