@@ -11,7 +11,7 @@
 # tag it built the image from); the default `latest` takes the newest release. Either way the
 # binary is verified (checksum + signed release manifest) before it is installed.
 
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 # Must match the glibc the release binaries are actually linked against: the
 # release workflow (.github/workflows/release.yml) builds every Linux target on
 # ubuntu-latest (GLIBC 2.39) -- debian:bookworm-slim's older GLIBC 2.36 makes the

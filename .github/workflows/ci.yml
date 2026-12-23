@@ -20,7 +20,12 @@ jobs:
       RUSTFLAGS: "-D warnings"
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: CI actions, base image and tools are pinned to exact content and covered by Dependabot
+        run: |
+          python3 scripts/check-pinned-ci.py
+          bash scripts/tests/test-check-pinned-ci.sh
 
       - name: Lockfile guard -- exactly one ct-common and one ct-control-plane
         # Phase-2 consolidation (CADS-Tunnel/ct-agent, design §4): this crate pins FIVE
@@ -53,7 +58,7 @@ jobs:
 
       - name: Dependency audit
         run: |
-          cargo install cargo-audit --locked || true
+          cargo install cargo-audit --locked --version 0.22.2
           # Every --ignore below (except the LAST one, see its own comment) pins to the SAME
           # unreachable dependency instance: hickory-proto 0.25.2 / hickory-resolver 0.25.2,
           # resolved into Cargo.lock only as an optional transitive dependency of libp2p-mdns
@@ -131,7 +136,7 @@ jobs:
       RUSTFLAGS: "-D warnings"
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Add clippy
         run: rustup component add clippy
       - name: Clippy (panic-free gate, -D warnings)
@@ -154,7 +159,7 @@ jobs:
       RUSTFLAGS: "-D warnings"
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Soak (simulated weeks under paused time)
         run: "cargo test --locked -p ct-agent --lib -- soak:: --test-threads=1"
 
@@ -170,7 +175,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Add wasm32 target
         run: rustup target add wasm32-unknown-unknown
       - name: Build ct-agent-wasm for wasm32
@@ -189,7 +194,7 @@ jobs:
     # both real customer-facing scripts get exercised, not just one.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: setup.sh ensure_env() regression test
         run: bash scripts/tests/test-setup-sh-ensure-env.sh
       - name: setup.sh secret-argv + --docker env passthrough regression test
