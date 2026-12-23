@@ -273,7 +273,7 @@ fn build_edge_rustls_config(
     install_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(edge_cert)?;
-    let mut cfg = rustls::ClientConfig::builder()
+    let mut cfg = crate::tls_config::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.alpn_protocols = alpns.iter().map(|a| a.to_vec()).collect();
@@ -1468,7 +1468,7 @@ mod tests {
             alpns: Vec<Vec<u8>>,
         ) -> tokio_rustls::client::TlsStream<TcpStream> {
             let (cert, key) = self_signed().unwrap();
-            let mut sc = rustls::ServerConfig::builder()
+            let mut sc = crate::tls_config::server_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.clone()], key)
                 .unwrap();
@@ -2475,7 +2475,7 @@ mod tests {
         ) -> Self {
             install_crypto_provider();
             let sessions = CountingSessions::new();
-            let mut sc = rustls::ServerConfig::builder_with_protocol_versions(versions)
+            let mut sc = crate::tls_config::server_builder_with_versions(versions)
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap();
@@ -2563,7 +2563,7 @@ mod tests {
         fn start(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> Self {
             install_crypto_provider();
             let sessions = CountingSessions::new();
-            let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            let mut tls = crate::tls_config::server_builder_with_versions(&[&rustls::version::TLS13])
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap();
@@ -2716,7 +2716,7 @@ mod tests {
         // every handshake, resumed or not.
         install_crypto_provider();
         let (cert, key) = self_signed().unwrap();
-        let mut sc = rustls::ServerConfig::builder()
+        let mut sc = crate::tls_config::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .unwrap();

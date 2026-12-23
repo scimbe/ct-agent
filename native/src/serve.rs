@@ -298,7 +298,7 @@ fn build_origin_server_config(cert: &Path, key: &Path) -> Result<Arc<rustls::Ser
     }
     let key_der =
         PrivateKeyDer::from_pem_file(key).map_err(|e| format!("cannot read private key {}: {e}", key.display()))?;
-    let config = rustls::ServerConfig::builder()
+    let config = crate::tls_config::server_builder()
         .with_no_client_auth()
         .with_single_cert(chain, key_der)
         .map_err(|e| format!("certificate {} and key {} rejected: {e}", cert.display(), key.display()))?;
@@ -8784,7 +8784,7 @@ mod tests {
         let origin_cert = certified.cert.der().clone();
         let origin_key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = crate::tls_config::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![origin_cert.clone()], origin_key)
             .unwrap();
@@ -8825,7 +8825,7 @@ mod tests {
         let stream = tokio::io::join(recv, send);
         let mut roots = rustls::RootCertStore::empty();
         roots.add(origin_cert).unwrap();
-        let ccfg = rustls::ClientConfig::builder()
+        let ccfg = crate::tls_config::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
@@ -9158,7 +9158,7 @@ mod origin_tls_tests {
         crate::transport::install_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca.clone()).unwrap();
-        let cfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let cfg = crate::tls_config::client_builder().with_root_certificates(roots).with_no_client_auth();
         tokio_rustls::TlsConnector::from(Arc::new(cfg))
     }
 

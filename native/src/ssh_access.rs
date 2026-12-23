@@ -332,7 +332,7 @@ pub fn build_client_config(ca: Option<&Path>) -> Result<Arc<rustls::ClientConfig
             return Err(format!("--ca {}: no certificate found in the file", path.display()));
         }
     }
-    let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let config = crate::tls_config::client_builder().with_root_certificates(roots).with_no_client_auth();
     Ok(Arc::new(config))
 }
 
@@ -700,7 +700,7 @@ mod tests {
         let chain: Vec<CertificateDer<'static>> =
             CertificateDer::pem_slice_iter(pki.leaf_pem.as_bytes()).map(|c| c.unwrap()).collect();
         let key = PrivateKeyDer::from_pem_slice(pki.key_pem.as_bytes()).unwrap();
-        let scfg = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        let scfg = crate::tls_config::server_builder().with_no_client_auth().with_single_cert(chain, key).unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(scfg));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -730,7 +730,7 @@ mod tests {
         crate::transport::install_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca.clone()).unwrap();
-        Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
+        Arc::new(crate::tls_config::client_builder().with_root_certificates(roots).with_no_client_auth())
     }
 
     #[tokio::test]
@@ -787,7 +787,7 @@ mod tests {
         let chain: Vec<CertificateDer<'static>> =
             CertificateDer::pem_slice_iter(pki.leaf_pem.as_bytes()).map(|c| c.unwrap()).collect();
         let key = PrivateKeyDer::from_pem_slice(pki.key_pem.as_bytes()).unwrap();
-        let scfg = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        let scfg = crate::tls_config::server_builder().with_no_client_auth().with_single_cert(chain, key).unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(scfg));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -827,7 +827,7 @@ mod tests {
         let chain: Vec<CertificateDer<'static>> =
             CertificateDer::pem_slice_iter(pki.leaf_pem.as_bytes()).map(|c| c.unwrap()).collect();
         let pkey = PrivateKeyDer::from_pem_slice(pki.key_pem.as_bytes()).unwrap();
-        let scfg = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(chain, pkey).unwrap();
+        let scfg = crate::tls_config::server_builder().with_no_client_auth().with_single_cert(chain, pkey).unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(scfg));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

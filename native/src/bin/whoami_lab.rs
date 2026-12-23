@@ -173,7 +173,7 @@ async fn run_echo_server(listen: SocketAddr) -> Result<(), Box<dyn std::error::E
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let cert_der = cert.cert.der().clone();
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
-    let server_crypto = rustls::ServerConfig::builder()
+    let server_crypto = ct_agent::tls_config::server_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)?;
     let server_config = quinn::ServerConfig::with_crypto(std::sync::Arc::new(

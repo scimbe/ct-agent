@@ -32,6 +32,7 @@ pub mod dns01_propagation;
 pub mod doctor;
 pub mod edge_cert;
 pub mod envflag;
+pub mod tls_config;
 pub mod events;
 pub mod harness_run;
 pub mod http;
