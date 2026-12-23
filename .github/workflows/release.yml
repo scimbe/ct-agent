@@ -78,7 +78,7 @@ jobs:
       sha: ${{ steps.tag.outputs.sha }}
       candidate: ${{ steps.tag.outputs.candidate }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
@@ -145,7 +145,7 @@ jobs:
           - { os: windows-latest, target: i686-pc-windows-msvc,        asset: ct-agent-windows-i686.exe }
           - { os: windows-latest, target: aarch64-pc-windows-msvc,     asset: ct-agent-windows-aarch64.exe }
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The commit the tag pointed at when the run started -- not the tag name, so
           # the legs cannot build different trees if the tag moves mid-run.
@@ -194,7 +194,7 @@ jobs:
           ls -l dist
 
       - name: Hand the binaries to the sign/publish jobs
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
           path: dist/*
@@ -249,7 +249,7 @@ jobs:
       CT_RELEASE_SIGNING_KEY: ${{ secrets.CT_RELEASE_SIGNING_KEY }}
     steps:
       - name: Collect the build legs' binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ct-agent-*
           path: dist
@@ -322,7 +322,7 @@ jobs:
           rm -f sig.bin
 
       - name: Hand the checksums, manifest and signature to publish
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-meta
           path: meta/*
@@ -376,14 +376,14 @@ jobs:
       SIGNER_SHA256: 8204a20d518034f783e45dc7ea9e7f932ae5f169e19729e70938acb2ec8fa60b
     steps:
       - name: Collect the build legs' binaries (data to be hashed, never run)
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ct-agent-*
           path: dist
           merge-multiple: true
 
       - name: Check out the tagged commit (the pinned key and the independent verifier)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version-matches-tag.outputs.sha }}
           persist-credentials: false
@@ -454,7 +454,7 @@ jobs:
 
       - name: Hand the hybrid manifest and its signature to publish
         if: steps.pinned.outputs.count != '0'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-meta-hybrid
           path: meta/*
@@ -479,14 +479,14 @@ jobs:
       contents: write   # create/fill/publish the release
     steps:
       - name: Collect binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ct-agent-*
           path: dist
           merge-multiple: true
 
       - name: Collect checksums, manifests and signatures
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-meta*
           path: dist
@@ -625,7 +625,7 @@ jobs:
           - { os: macos-15,         name: darwin-x86_64, as: "arch -x86_64" }
           - { os: windows-latest,   name: windows-x86_64 }
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version-matches-tag.outputs.sha }}
           persist-credentials: false
