@@ -74,7 +74,7 @@ jobs:
       sha: ${{ steps.tag.outputs.sha }}
       candidate: ${{ steps.tag.outputs.candidate }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
@@ -141,7 +141,7 @@ jobs:
           - { os: windows-latest, target: i686-pc-windows-msvc,        asset: ct-agent-windows-i686.exe }
           - { os: windows-latest, target: aarch64-pc-windows-msvc,     asset: ct-agent-windows-aarch64.exe }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The commit the tag pointed at when the run started -- not the tag name, so
           # the legs cannot build different trees if the tag moves mid-run.
@@ -190,7 +190,7 @@ jobs:
           ls -l dist
 
       - name: Hand the binaries to the sign/publish jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.asset }}
           path: dist/*
@@ -245,7 +245,7 @@ jobs:
       CT_RELEASE_SIGNING_KEY: ${{ secrets.CT_RELEASE_SIGNING_KEY }}
     steps:
       - name: Collect the build legs' binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: ct-agent-*
           path: dist
@@ -318,7 +318,7 @@ jobs:
           rm -f sig.bin
 
       - name: Hand the checksums, manifest and signature to publish
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-meta
           path: meta/*
@@ -356,7 +356,7 @@ jobs:
     permissions: {}
     steps:
       - name: Collect the build legs' binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: ct-agent-*
           path: dist
@@ -393,7 +393,7 @@ jobs:
 
       - name: Hand the hybrid manifest and its signature to publish
         if: steps.pinned.outputs.count != '0'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-meta-hybrid
           path: meta/*
@@ -418,14 +418,14 @@ jobs:
       contents: write   # create/fill/publish the release
     steps:
       - name: Collect binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: ct-agent-*
           path: dist
           merge-multiple: true
 
       - name: Collect checksums, manifests and signatures
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-meta*
           path: dist
@@ -538,7 +538,7 @@ jobs:
           - { os: macos-15,         name: darwin-x86_64, as: "arch -x86_64" }
           - { os: windows-latest,   name: windows-x86_64 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.version-matches-tag.outputs.sha }}
           persist-credentials: false
