@@ -45,7 +45,6 @@ mod tests {
     /// The builders offer what the deprecated ones did: the provider's groups, in its order.
     #[test]
     fn the_builders_use_the_process_provider() {
-        ct_common::tls_provider::install_default();
         let want: Vec<_> = ct_common::tls_provider::provider().kx_groups.iter().map(|g| g.name()).collect();
         let cfg = client_builder().with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth();
         let got: Vec<_> = cfg.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
