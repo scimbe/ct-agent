@@ -20,7 +20,7 @@ ct-wrap = ["ct-common/ct-wrap", "dep:x25519-dalek", "dep:sha2", "dep:zeroize", "
 ct-common.workspace = true
 wasm-bindgen = "0.2"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
-rand = "0.8"
+rand = "0.10"
 # Same version ct-common itself pins -- needed as a direct dependency (not just
 # transitive) so this crate can name snow::HandshakeState/TransportState in its
 # own NoiseHandshake/NoiseTransport wrapper types below.
