@@ -269,3 +269,11 @@ jobs:
         run: pwsh -File scripts/tests/test-setup-ps1-release-signature.ps1
       - name: setup.ps1 release selection and pinned pre-hybrid digests
         run: pwsh -File scripts/tests/test-setup-ps1-version.ps1
+      - name: setup.sh treats the starter template as an untrusted archive
+        run: bash scripts/tests/test-setup-sh-template.sh
+      - name: setup.sh sends the routing token in a header, not in the URL
+        run: bash scripts/tests/test-setup-sh-admission-poll.sh
+      - name: setup.ps1 treats the starter template as an untrusted archive
+        run: pwsh -File scripts/tests/test-setup-ps1-template.ps1
+      - name: setup.ps1 sends the routing token in a header, not in the URL
+        run: pwsh -File scripts/tests/test-setup-ps1-admission-poll.ps1

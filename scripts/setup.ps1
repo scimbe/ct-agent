@@ -290,6 +290,9 @@ function Expand-TemplateZip([string]$Zip, [string]$Destination) {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("ct-template-stage-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
+  # Windows PowerShell expands an 8.3 name in %TEMP% (C:\Users\LONGNA~1) in GetFullPath below; take
+  # the same form here, or the containment check would refuse every entry for such an account.
+  $stage = [System.IO.Path]::GetFullPath($stage)
   try {
     $archive = [System.IO.Compression.ZipFile]::OpenRead($Zip)
     try {
