@@ -524,6 +524,15 @@ pub(crate) fn check_revocation_config_from(
     Ok(())
 }
 
+/// Prints the startup warning of [`peer_grant::peer_grant_check_off_notice`] when it applies.
+/// Never an error: the peer-grant check stays opt-in (it is a protocol change between members).
+pub fn warn_peer_grant_check_off() {
+    let env = |k: &str| std::env::var(k).ok();
+    if let Some(w) = peer_grant::peer_grant_check_off_notice(env, forward_session_configured()) {
+        eprintln!("ct-agent channel: {w}");
+    }
+}
+
 /// Whether this process runs a TCP forward session, on either side.
 fn forward_session_configured() -> bool {
     forward_session_configured_from(&|k: &str| std::env::var(k).ok())

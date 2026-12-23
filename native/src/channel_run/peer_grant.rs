@@ -134,6 +134,25 @@ impl PeerGrantPolicy {
     }
 }
 
+/// The one startup warning for a likely half-finished setup: a brokered member that was given the
+/// operator public key (so it can verify grants) but runs without the peer-grant check, because
+/// `CT_CHANNEL_REQUIRE_PEER_GRANT` is off and the session is not a forward. The check is opt-in
+/// because it is a protocol change between members (see the module doc), so this only says so; it
+/// never switches anything on. `None` when nothing is worth saying.
+pub fn peer_grant_check_off_notice(f: impl Fn(&str) -> Option<String>, forward: bool) -> Option<String> {
+    let brokered = f("CT_CHANNEL_BROKER").is_some_and(|v| !v.trim().is_empty());
+    let keyed = f(OPERATOR_PUBKEY_ENV).is_some_and(|v| !v.trim().is_empty());
+    let on = forward || crate::envflag::flag_named(REQUIRE_PEER_GRANT_ENV, f(REQUIRE_PEER_GRANT_ENV).as_deref(), false);
+    (brokered && keyed && !on).then(|| {
+        format!(
+            "WARNING: {OPERATOR_PUBKEY_ENV} is set but the peer-grant check is OFF ({REQUIRE_PEER_GRANT_ENV} is not on \
+             and this is not a forward): this member does not verify the peer's channel grant, so a revoked or \
+             forged grant is not noticed. Set {REQUIRE_PEER_GRANT_ENV}=1 on every member of the channel together \
+             (it is a protocol change between members, so it is not switched on for you)"
+        )
+    })
+}
+
 /// Everything one session needs to check its peer: the policy, this member's own grant (sent to
 /// the peer, and the channel to compare with), the peer holder admission attested, and this
 /// member's role.
@@ -1424,6 +1443,24 @@ mod tests {
         let ended = std::future::poll_fn(|cx| Poll::Ready(life.poll_ended(cx))).await;
         assert!(ended);
         assert!(life.reason().contains("re-check stopped") && life.reason().contains("failing closed"), "{}", life.reason());
+    }
+
+    /// A brokered, non-forward member that has the operator key but no opt-in gets one warning;
+    /// every configuration where the check is on, or no key is given, or it is not brokered stays quiet.
+    #[test]
+    fn a_keyed_brokered_member_without_the_peer_grant_check_gets_one_warning() {
+        fn lk<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        }
+        let key = "07".repeat(32);
+        let base = [("CT_CHANNEL_BROKER", "https://edge.example"), (OPERATOR_PUBKEY_ENV, key.as_str())];
+        let warn = peer_grant_check_off_notice(lk(&base), false).expect("keyed + brokered + check off warns");
+        assert!(warn.contains(OPERATOR_PUBKEY_ENV) && warn.contains(REQUIRE_PEER_GRANT_ENV), "{warn}");
+        let on = [base[0], base[1], (REQUIRE_PEER_GRANT_ENV, "1")];
+        assert_eq!(peer_grant_check_off_notice(lk(&on), false), None, "check on");
+        assert_eq!(peer_grant_check_off_notice(lk(&base), true), None, "a forward always checks");
+        assert_eq!(peer_grant_check_off_notice(lk(&base[..1]), false), None, "no key");
+        assert_eq!(peer_grant_check_off_notice(lk(&base[1..]), false), None, "not brokered");
     }
 
     /// A forward never runs without the peer's grant, whatever the opt-in says; without an
