@@ -1,6 +1,6 @@
 # ct-wrap in the browser: the key origin (design)
 
-Status: proposed for 0.9.0. The ADR text for CADS-Tunnel (ADR-0028, "Browser path") is at the end.
+Status: implemented for 0.9.0 (see "As built" for what differs from the plan). The ADR text for CADS-Tunnel (ADR-0028, "Browser path") is at the end.
 
 ## Problem
 
@@ -122,6 +122,41 @@ partitioning exist), the claim in its commit message is corrected here.
   the 0.6-0.75 s above (handshake alone not measured separately), and one provider session per
   open tab instead of one per browser, which counts against the provider's rate limit and
   session cap.
+
+### As built (deviations, limits, costs)
+
+Tests: `wasm/tests/keys.mjs` (K alone), `isolation.mjs` (a script in A's origin against K, flow control,
+large transfers), `browser.mjs`, `agent.mjs`, `interop.mjs`; `cost.mjs` measures against main.
+
+- **A's worker is not verified.** K verifies the signed build (`verifyShell` at K's start and at enrolment,
+  anchored in the stored channel id); the worker on A is stateless and holds nothing, so a changed worker
+  can read what A's application reads and nothing more. Whoever controls what A delivers sees the
+  application's plaintext, not the keys. `shell.js` checks `sw.js` against the hash in K's signed `k.js`
+  header before it enrols.
+- **Relay discovery is by ping.** The worker takes the first ready relay. Any script of A can answer
+  and then sees the requests routed to it (it could read them anyway: it runs in A). It cannot reach K's
+  secrets through that.
+- **`scriptCookies`** (provider option, off by default): K returns the `visible` cookie lines for cookies
+  the application declared script-readable. This is the one place cookie content passes K's boundary.
+- **Forget in WebKit, and in a cross-site K with partitioning**: the top-level forget page of K cannot reach
+  the store of the *framed* K. There, the user clears the website data of K's host, or the provider's
+  kill switch (which K executes from inside the frame) does it. The tests assert this for WebKit.
+- **Every page navigation starts K again** (a K iframe lives and dies with its page; a SharedWorker is
+  excluded by the design): one handshake and one provider session per navigation, not per browser.
+  Measured with `wasm/tests/cost.mjs` (Chromium, loopback, median of 5; main -> key origin): first load
+  from the invitation 581 -> 580 ms; a second tab opened from the open page 159 -> 115 ms, 0 new sessions
+  (it uses the opening page's relay); a download in a new tab 254 -> 238 ms, 0 sessions; a navigation in
+  the same tab 101 -> 278 ms with 0 -> 19 provider sessions per 20 navigations; the first request with no
+  tab of the application open 60 -> 38 ms (the worker answers with the bootstrap page, the page follows).
+  A navigation from a page that is no relay (a non-HTML document) waits 300 ms before it starts its own.
+  The provider's session cap and rate limit now count per navigation, not per browser.
+- **Not supported:** WebSocket (a worker cannot intercept them; as on main), 307/308 redirects that
+  carry a body, an application CSP without `script-src 'self'` or without `frame-src` for K
+  (the page says `csp_incompatible`).
+- **Cold start** keeps the original cross-site standing of the navigation in worker memory
+  (`boots`); a third bootstrap of one address within 20 s ends in an error page.
+- **Tests whose meaning changed**: the framed-application test of #540 now asserts a foreign frame gets
+  nothing at all; the A-side worker-forgery tests were replaced by K-side ones.
 
 ### Naming and the provider
 

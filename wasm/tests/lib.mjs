@@ -85,7 +85,7 @@ async function startAgentStack(options) {
   // one on the application's leg keep what they carry.
   const front = await recorder(port);
   const back = options.record ? await recorder(appPort) : null;
-  const names = LAYOUTS[options.layout || 'sibling'];
+  const names = LAYOUTS[options.layout || process.env.CT_WRAP_LAYOUT || 'sibling'];
   const origin = (options.tls ? 'https' : 'http') + '://' + names.app + ':' + front.port;
   let child = null;
   let build = null;
@@ -196,7 +196,7 @@ export async function startStack(options = {}) {
     '--bundle', bundle, '--grant-secs', String(options.grantSecs || 900)];
   if (options.scriptCookies) args.push('--script-cookies');
   if (options.signedBy) args.push('--signed-by', options.signedBy);
-  const names = LAYOUTS[options.layout || 'sibling'];
+  const names = LAYOUTS[options.layout || process.env.CT_WRAP_LAYOUT || 'sibling'];
   args.push('--public-url', 'http://' + names.app + ':' + publicPort);
   const prov = start(provider, args, log);
   const stop = () => {
@@ -239,6 +239,8 @@ export async function startStack(options = {}) {
     kill: () => admin('POST', '/kill'),
     unkill: () => admin('POST', '/unkill'),
     drop: () => admin('POST', '/drop'),
+    // How many tunnel sockets are open now (reference provider only): the oracle for "nothing holds the keys any more".
+    sockets: async () => Number(await admin('GET', '/sockets')),
     revoke: () => admin('POST', '/revoke'),
     sessions: async () => (await admin('GET', '/sessions')).split('\n').filter(Boolean),
   };

@@ -95,7 +95,7 @@ function withOrigin(origin) {
 
 async function redeem(stack, w) {
   const get = async (what, init) => {
-    const response = await fetch(stack.origin + '/.ct-wrap/' + what, init);
+    const response = await fetch(stack.keysOrigin + '/.ct-wrap/' + what, init);
     assert.equal(response.status, 200, what);
     return new Uint8Array(await response.arrayBuffer());
   };
@@ -113,18 +113,18 @@ async function redeem(stack, w) {
   // One code is one grant: the same request again returns the same grant, other keys nothing.
   assert.deepEqual(await get('redeem', { method: 'POST', body: request }), grant);
   const thief = w.WrapIdentity.generate();
-  const again = await fetch(stack.origin + '/.ct-wrap/redeem', { method: 'POST', body: invite.redeemRequest(thief, descriptor, invitation, now) });
+  const again = await fetch(stack.keysOrigin + '/.ct-wrap/redeem', { method: 'POST', body: invite.redeemRequest(thief, descriptor, invitation, now) });
   assert.equal(again.status, 403, 'a used code does not issue a grant for other keys');
   return { identity, channel, descriptor, grant };
 }
 
 test('a live session against the native responder: same handshake hash, HTTP through a stream', async () => {
   const stack = await startStack();
-  const restore = withOrigin(stack.origin);
+  const restore = withOrigin(stack.keysOrigin);
   try {
     const w = CtWrap.wasm;
     const member = await redeem(stack, w);
-    const url = 'ws://' + stack.host + '/.ct-wrap/ws';
+    const url = 'ws://' + stack.keysHost + '/.ct-wrap/ws';
     const session = await CtWrap.Channel.connect(url, member.grant, member);
     const ours = hex(session.handshakeHash);
     assert.deepEqual(await stack.sessions(), [ours], 'the native side derived the same handshake hash');
@@ -174,14 +174,14 @@ test('a live session against the native responder: same handshake hash, HTTP thr
 test('the SDK refuses what does not belong to the channel', async () => {
   const stack = await startStack();
   const other = await startStack();
-  const restore = withOrigin(stack.origin);
+  const restore = withOrigin(stack.keysOrigin);
   try {
     const w = CtWrap.wasm;
     const member = await redeem(stack, w);
-    const url = 'ws://' + stack.host + '/.ct-wrap/ws';
+    const url = 'ws://' + stack.keysHost + '/.ct-wrap/ws';
 
     // Another provider's descriptor under this channel's id: refused before any byte is sent.
-    const foreign = new Uint8Array(await (await fetch(other.origin + '/.ct-wrap/channel')).arrayBuffer());
+    const foreign = new Uint8Array(await (await fetch(other.keysOrigin + '/.ct-wrap/channel')).arrayBuffer());
     await assert.rejects(CtWrap.Channel.connect(url, member.grant, { ...member, descriptor: foreign }), (e) => e.code === 'channel_id_mismatch');
     // Another member's grant with this identity.
     const second = await redeem(stack, w);
@@ -189,10 +189,10 @@ test('the SDK refuses what does not belong to the channel', async () => {
     // A member the responder does not know (its grant is from another provider): the native
     // side refuses, no session.
     restore();
-    const undo = withOrigin(other.origin);
+    const undo = withOrigin(other.keysOrigin);
     const stranger = await redeem(other, w);
     undo();
-    const again = withOrigin(stack.origin);
+    const again = withOrigin(stack.keysOrigin);
     await assert.rejects(
       CtWrap.Channel.connect(url, stranger.grant, { identity: stranger.identity, descriptor: member.descriptor, channel: member.channel }),
       (e) => e.code === 'grant_invalid',

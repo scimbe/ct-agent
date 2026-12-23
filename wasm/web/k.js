@@ -34,7 +34,6 @@
   };
   const MAX_CONCURRENT = 30;
   const CONTROL_INTERVAL_MS = 15000;
-  const COOKIE_SAVE_DELAY_MS = 300;
   const DEFAULT_MAX_BODY = 64 * 1024 * 1024;
   // Flow control of an answer's body towards the page: bytes sent but not yet credited.
   const BODY_WINDOW = 512 * 1024;
@@ -165,7 +164,6 @@
   let booting = null;
   let pool = null;
   let jar = null;
-  let cookieTimer = null;
   let jarStale = false;
   let active = 0;
   const waiting = [];
@@ -181,7 +179,8 @@
         await refreshControl(true);
         if (killed) throw Object.assign(new Error('switched off'), { code: 'killed' });
         const sdk = CtWrap();
-        if (!sdk) throw Object.assign(new Error('the SDK was not loaded'), { code: 'integrity' });
+        /* global wasm_bindgen */
+        if (!sdk || typeof wasm_bindgen === 'undefined') throw Object.assign(new Error('a script of the key origin was not loaded'), { code: 'integrity' });
         await sdk.init({ wasm: BASE + 'ct-wrap.wasm', sha256: BUILD.wasmSha256 });
         const record = await sdk.Store.get('member');
         if (record) {
@@ -214,20 +213,6 @@
     pool = new sdk.Pool({ url: scheme + location.host + BASE + 'ws', session: { maxStreams: MAX_CONCURRENT + 2 } });
   }
 
-  function saveCookiesSoon() {
-    if (cookieTimer || killed) return;
-    cookieTimer = setTimeout(async () => {
-      cookieTimer = null;
-      if (killed || !jar) return;
-      try {
-        await CtWrap().Store.saveCookies(jar.export(true, nowSecs()));
-        broadcast({ t: 'jar' });
-      } catch (_) {
-        // the next change saves again
-      }
-    }, COOKIE_SAVE_DELAY_MS);
-  }
-
   // Other framed pages of this origin (other tabs) share one sealed jar in the store: a sign-in
   // in one tab is seen by the next request of another.
   let channel = null;
@@ -236,6 +221,20 @@
       if (channel) channel.postMessage(message);
     } catch (_) {
       // nobody to tell
+    }
+  }
+
+  // The jar is saved before the answer that changed it is handed to the page: the page may navigate
+  // at once, and this frame goes with it; a save that waited would be lost, and the next page's key
+  // origin would start without the cookie (a login would not hold).
+  async function saveCookiesNow() {
+    if (killed) return;
+    if (!jar) return;
+    try {
+      await CtWrap().Store.saveCookies(jar.export(true, nowSecs()));
+      broadcast({ t: 'jar' });
+    } catch (_) {
+      // the next change saves again
     }
   }
 
@@ -395,7 +394,7 @@
         if (RESPONSE_DROP.has(lower)) continue;
         out.push([name, value]);
       }
-      if (changed) saveCookiesSoon();
+      if (changed) await saveCookiesNow();
       const head = { t: 'head', status: answer.status, reason: answer.reason, headers: out, hasBody: !!answer.body && !NULL_BODY.has(answer.status) && method !== 'HEAD' };
       // The cookies a page script may see (not HttpOnly), only if the provider allows it.
       if (control.scriptCookies) head.visible = jar.scriptVisible(nowSecs());

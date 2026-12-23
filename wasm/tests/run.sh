@@ -4,7 +4,7 @@
 # provider: the reference provider of the shell crate, and the product, `ct-agent expose
 # --web` (plus agent.mjs, which tests what only the product has).
 #
-#   wasm/tests/run.sh [interop|browser|keys|all]      default: all
+#   wasm/tests/run.sh [interop|browser|keys|isolation|all]      default: all
 #
 #   CT_WRAP_PROVIDERS="reference agent"   which providers (default: both)
 #   CT_WRAP_AGENT=/path/to/ct-agent       use this binary as the product instead of building one
@@ -60,6 +60,10 @@ for provider in $providers; do
   fi
   if [ "$what" = keys ] || [ "$what" = all ]; then
     timeout 900 node --test --test-reporter=spec keys.mjs || status=1
+  fi
+  if [ "$provider" = reference ] && { [ "$what" = isolation ] || [ "$what" = all ]; }; then
+    # (the oracle for "no access remains" is the reference provider's count of open tunnel sockets)
+    timeout 1800 node --test --test-reporter=spec isolation.mjs || status=1
   fi
   if [ "$what" = browser ] || [ "$what" = all ]; then
     timeout 1200 node --test --test-reporter=spec browser.mjs || status=1

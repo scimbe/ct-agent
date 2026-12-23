@@ -15,20 +15,17 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import { connect as connectTcp } from 'node:net';
 import path from 'node:path';
-import { chromium } from 'playwright-core';
 import { pattern, startStack, websocketPayloads } from './lib.mjs';
+import { launch } from './harness.mjs';
+
+const chromium = { launch: (options) => launch('chromium', options) };
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const GRANT_SECS = 24;
 
 const inPage = {
-  status: () =>
-    new Promise((resolve, reject) => {
-      const channel = new MessageChannel();
-      channel.port1.onmessage = (event) => resolve(event.data);
-      setTimeout(() => reject(new Error('the worker did not answer')), 15000);
-      navigator.serviceWorker.controller.postMessage({ type: 'ct-wrap-status', connect: true }, [channel.port2]);
-    }),
+  // The key origin's status, asked through the relay of the page (what the shell's own page does).
+  status: async () => (await CtWrapRelay.call('status', { connect: true })).status,
   registrations: async () => (await navigator.serviceWorker.getRegistrations()).length,
   databases: async () => (await indexedDB.databases()).map((d) => d.name),
   json: async (url) => (await fetch(url)).json(),
@@ -173,16 +170,22 @@ test('an unchanged web application through the shell', async (t) => {
     assert.match(who.cookie, /sid=/);
   });
 
-  await t.test('the worker is stopped: keys, grant and cookies come back from sealed storage', async () => {
-    const before = (await stack.sessions()).length;
+  await t.test('the worker is stopped: the login survives; the page is reloaded: the keys come back from sealed storage in the key origin', async () => {
     const cdp = await context.newCDPSession(page);
     await cdp.send('ServiceWorker.enable');
     await cdp.send('ServiceWorker.stopAllWorkers');
     const who = await page.evaluate(inPage.json, '/api/whoami');
-    assert.equal(who.user, 'alice', 'still logged in after the restart');
-    assert.ok((await stack.sessions()).length > before, 'the restarted worker built a new session');
-    // What is stored is sealed: no key material in the clear in IndexedDB.
-    const stored = await page.evaluate(async () => {
+    assert.equal(who.user, 'alice', 'still logged in after the worker restarted: it holds nothing');
+    // A new page: a new key origin frame that loads keys, grant and cookies from sealed storage and builds a session.
+    const before = (await stack.sessions()).length;
+    await page.reload();
+    await page.waitForFunction(() => document.getElementById('who') && document.getElementById('who').textContent === 'alice');
+    assert.equal((await page.evaluate(inPage.json, '/api/whoami')).user, 'alice', 'still logged in after the page was reloaded');
+    assert.ok((await stack.sessions()).length > before, 'the new key origin frame built a new session');
+    // What is stored is sealed: no key material in the clear in the key origin's IndexedDB, and nothing at all in the application's.
+    assert.deepEqual(await page.evaluate(inPage.databases), [], 'the application\'s origin stores nothing');
+    const keysFrame = page.frames().find((f) => f.url().startsWith(stack.keysOrigin));
+    const stored = await keysFrame.evaluate(async () => {
       const db = await new Promise((resolve) => {
         const r = indexedDB.open('ct-wrap');
         r.onsuccess = () => resolve(r.result);
@@ -228,31 +231,35 @@ test('an unchanged web application through the shell', async (t) => {
     assert.ok((await stack.sessions()).includes(status.handshakeHash));
   });
 
-  await t.test('status page, and the user\'s own kill switch deletes keys, cookies and the worker', async () => {
+  await t.test('status page, and the user\'s own sign-out (a page of the key origin, opened by itself) deletes keys, cookies and the worker', async () => {
     await page.goto(stack.origin + '/.ct-wrap/');
     await page.waitForSelector('html[data-ct-wrap=ready]');
     assert.match(await page.textContent('#fingerprint'), /^\S{5}( \S{5}){3}$|^\S+$/);
     assert.match(await page.textContent('#session'), /^established, [0-9a-f]{16}$/);
-    await page.click('#forget');
+    assert.equal(await page.getAttribute('#forget', 'href'), stack.keysOrigin + '/.ct-wrap/forget');
+    const [forget] = await Promise.all([context.waitForEvent('page'), page.click('#forget')]);
+    await forget.waitForSelector('html[data-ct-wrap=forget]');
+    await forget.click('#forget');
+    await forget.waitForSelector('html[data-ct-wrap=forgotten]');
+    await forget.close();
+    // The shell page learns of it from the key origin and shows the invitation form again.
     await page.waitForSelector('html[data-ct-wrap=invite]');
-    assert.equal(await page.evaluate(inPage.registrations), 0, 'the worker is unregistered');
-    const names = await page.evaluate(inPage.databases);
-    const member = names.includes('ct-wrap')
-      ? await page.evaluate(() => new Promise((resolve) => {
-          const r = indexedDB.open('ct-wrap');
-          r.onsuccess = () => {
-            const s = r.result.objectStoreNames.contains('kv') ? r.result.transaction('kv').objectStore('kv').get('member') : null;
-            if (!s) return resolve(null);
-            s.onsuccess = () => resolve(s.result || null);
-          };
-        }))
-      : null;
-    assert.equal(member, null, 'no member state is left');
+    await poll('the worker is unregistered', async () => (await page.evaluate(inPage.registrations)) === 0);
+    const keysFrame = page.frames().find((f) => f.url().startsWith(stack.keysOrigin));
+    const member = await keysFrame.evaluate(() => new Promise((resolve) => {
+      const r = indexedDB.open('ct-wrap');
+      r.onsuccess = () => {
+        const s = r.result.objectStoreNames.contains('kv') ? r.result.transaction('kv').objectStore('kv').get('member') : null;
+        if (!s) return resolve(null);
+        s.onsuccess = () => resolve(s.result || null);
+      };
+    }));
+    assert.equal(member, null, 'no member state is left in the key origin');
     assert.doesNotMatch(await page.evaluate(() => document.cookie), /csrftoken|pref/, 'mirrored cookies are gone');
     assert.equal((await fetch(stack.origin + '/api/whoami')).status, 503);
   });
 
-  await t.test('the provider\'s kill switch removes a running worker and its keys', async () => {
+  await t.test('the provider\'s kill switch removes a running worker and the keys of the key origin', async () => {
     await page.goto(stack.origin + '/#' + (await stack.invite()));
     await page.waitForURL(stack.origin + '/login');
     assert.equal(await page.evaluate(inPage.registrations), 1);
@@ -261,21 +268,49 @@ test('an unchanged web application through the shell', async (t) => {
     // script and the provider's answer clears the origin's storage.
     await page.goto(stack.origin + '/login').catch(() => {});
     await poll('the worker is unregistered after the kill switch', async () => (await page.evaluate(inPage.registrations)) === 0);
-    // The open page has lost its worker with that: what it asks now goes to the provider,
-    // which answers nothing of the application.
-    const after = await page.evaluate(async () => ({
-      controlled: !!navigator.serviceWorker.controller,
-      status: (await fetch('/api/whoami')).status,
-    }));
-    assert.deepEqual(after, { controlled: false, status: 503 });
+    // What the application's address answers now comes from the provider, which answers nothing of the application.
+    assert.equal((await fetch(stack.origin + '/api/whoami')).status, 503, 'the provider answers nothing of the application');
     assert.equal((await page.goto(stack.origin + '/')).status(), 503);
     assert.match(await page.content(), /switched off/);
-    const names = await page.evaluate(inPage.databases);
-    assert.ok(!names.includes('ct-wrap'), 'the key database is deleted: ' + names);
+    // The kill page frames the key origin, which deletes its own database (no Clear-Site-Data in WebKit).
+    await poll('the key origin deleted its database', async () => {
+      const frame = page.frames().find((f) => f.url().startsWith(stack.keysOrigin));
+      return frame && !(await frame.evaluate(() => indexedDB.databases())).map((d) => d.name).includes('ct-wrap');
+    });
     await stack.unkill();
   });
 
-  assert.deepEqual(consoleErrors.filter((e) => !/503|Failed to load resource/.test(e)), [], 'no unexpected console errors');
+  // (The kill switch makes the provider answer the key origin's files with errors and Clear-Site-Data.)
+  assert.deepEqual(consoleErrors.filter((e) => !/503|Failed to load resource|Clear-Site-Data|MIME type/.test(e)), [], 'no unexpected console errors');
+});
+
+// A browser set up by a pre-release build kept its keys in the application's origin. The shell deletes them,
+// says so, and asks for a new invitation; the old worker is gone.
+test('a browser set up by a pre-release build is reset once, with a message, and can enrol again', async (t) => {
+  const stack = await startStack();
+  const browser = await launch('chromium');
+  t.after(async () => {
+    await browser.close();
+    stack.stop();
+  });
+  const page = await (await browser.newContext()).newPage();
+  await page.goto(stack.origin + '/.ct-wrap/nothing-here').catch(() => {});
+  // What the pre-release left in this origin: a database `ct-wrap` with a member record.
+  await page.evaluate(() => new Promise((resolve) => {
+    const r = indexedDB.open('ct-wrap', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => {
+      const tx = r.result.transaction('kv', 'readwrite');
+      tx.objectStore('kv').put({ old: true }, 'member');
+      tx.oncomplete = () => { r.result.close(); resolve(); };
+    };
+  }));
+  await page.goto(stack.origin + '/');
+  await page.waitForSelector('html[data-ct-wrap=invite]');
+  assert.match(await page.textContent('html'), /set up with a pre-release version/);
+  assert.equal((await page.evaluate(() => indexedDB.databases())).some((d) => d.name === 'ct-wrap'), false, 'the old keys are deleted');
+  await page.goto(stack.origin + '/#' + (await stack.invite()));
+  await page.waitForSelector('input[name=user]', { timeout: 30000 });
 });
 
 // A bundle in which one file was changed after the build. The manifest is adjusted so that
@@ -296,6 +331,7 @@ const cases = [
   ['ct-wrap.wasm', (b) => Buffer.concat([b, Buffer.from([0])]), 'integrity'],
   ['sw.js', appendComment, 'integrity'],
   ['shell.js', appendComment, null],
+  ['k.js', appendComment, 'keys_unavailable'],
   ['ct-wrap.js', appendComment, null],
   ['ct-wrap-wasm.js', appendComment, null],
 ];
@@ -324,7 +360,7 @@ for (const [file, change, code] of cases) {
       if (file === 'shell.js') {
         assert.equal(await page.textContent('#state'), 'Starting.', 'the shell itself did not run');
       } else {
-        // The shell ran without the refused script and stops there.
+        // The shell ran; the key origin did without the refused script and says so.
         await page.waitForSelector('html[data-ct-wrap=error]');
         assert.equal(await page.evaluate(() => document.documentElement.dataset.ctWrapError), 'integrity');
       }
@@ -427,7 +463,8 @@ test('a recording in the middle of the tunnel socket holds ciphertext only: the 
   const page = await (await browser.newContext()).newPage();
   const canary = 'canary' + randomBytes(12).toString('hex');
   await page.goto(stack.origin + '/#' + (await stack.invite()));
-  await page.waitForURL(stack.origin + '/login');
+  // (the login form, not the load event: the page that follows the enrolment is already loaded when this is asked)
+  await page.waitForSelector('input[name=user]', { timeout: 30000 });
   await page.fill('input[name=user]', canary);
   await page.fill('input[name=password]', 'correct horse');
   await page.click('#go');
@@ -485,10 +522,11 @@ test('a recording in the middle of the tunnel socket holds ciphertext only: the 
 
 const sri = (bytes) => 'sha384-' + createHash('sha384').update(bytes).digest('base64');
 
-async function inTheMiddle(upstream, replaced) {
+async function inTheMiddle(stack, replaced) {
   const seen = [];
+  const port = new URL(stack.origin).port;
   const server = createHttpServer(async (request, response) => {
-    const url = new URL(request.url, upstream);
+    const url = new URL(request.url, 'http://x');
     seen.push(request.method + ' ' + url.pathname);
     try {
       const mine = replaced.get(url.pathname);
@@ -497,11 +535,14 @@ async function inTheMiddle(upstream, replaced) {
         response.end(mine.bytes);
         return;
       }
-      // Passed on as it came, but for the hop's own headers (the Host is the provider's).
-      const headers = { ...request.headers, host: url.host };
+      // Passed on as it came, but for the hop's own headers (the Host is the provider's: the same name, its port).
+      const headers = { ...request.headers, host: String(request.headers.host).replace(/:\d+$/, ':' + port) };
       delete headers.connection;
-      const onward = httpRequest(upstream + url.pathname + url.search, { method: request.method, headers }, (answer) => {
-        response.writeHead(answer.statusCode, answer.headers);
+      const onward = httpRequest({ host: '127.0.0.1', port, path: url.pathname + url.search, method: request.method, headers }, (answer) => {
+        // The provider names its own port in the policies it sends (frame-ancestors, frame-src, connect-src): the browser is at this one.
+        const out = { ...answer.headers };
+        if (out['content-security-policy']) out['content-security-policy'] = out['content-security-policy'].replaceAll(':' + port, ':' + server.address().port);
+        response.writeHead(answer.statusCode, out);
         answer.pipe(response);
       });
       onward.on('error', (e) => {
@@ -514,8 +555,26 @@ async function inTheMiddle(upstream, replaced) {
       response.end(String(e));
     }
   });
+  // The tunnel socket is passed on byte for byte, with the names the provider expects (its own port in Host and Origin).
+  server.on('upgrade', (request, socket, head) => {
+    const onward = connectTcp(Number(port), '127.0.0.1', () => {
+      const lines = [request.method + ' ' + request.url + ' HTTP/1.1'];
+      for (let i = 0; i < request.rawHeaders.length; i += 2) {
+        let value = request.rawHeaders[i + 1];
+        if (/^(host|origin)$/i.test(request.rawHeaders[i])) value = value.replace(/:\d+$/, ':' + port);
+        lines.push(request.rawHeaders[i] + ': ' + value);
+      }
+      onward.write(lines.join('\r\n') + '\r\n\r\n');
+      if (head.length) onward.write(head);
+      socket.pipe(onward);
+      onward.pipe(socket);
+    });
+    onward.on('error', () => socket.destroy());
+    socket.on('error', () => onward.destroy());
+  });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { origin: 'http://127.0.0.1:' + server.address().port, seen, close: () => server.close() };
+  const mid = server.address().port;
+  return { origin: 'http://' + stack.names.app + ':' + mid, keysOrigin: 'http://' + stack.names.keys + ':' + mid, seen, close: () => server.close() };
 }
 
 // What the attacker delivers: `change(files)` edits files of the published bundle; the page,
@@ -524,15 +583,19 @@ async function inTheMiddle(upstream, replaced) {
 // manifest's list. The one thing the attacker cannot make is the operator's signature.
 function forgedShell(change, rewriteManifest) {
   const dir = process.env.CT_WRAP_BUNDLE;
-  const names = ['index.html', 'shell.js', 'shell.css', 'ct-wrap.js', 'ct-wrap-wasm.js', 'ct-wrap.wasm', 'sw.js'];
+  const names = ['index.html', 'k.html', 'k.js', 'relay.js', 'shell.js', 'shell.css', 'ct-wrap.js', 'ct-wrap-wasm.js', 'ct-wrap.wasm', 'sw.js'];
   const files = Object.fromEntries(names.map((n) => [n, readFileSync(path.join(dir, n))]));
   const before = Object.fromEntries(names.map((n) => [n, { sha256: sha256(files[n]), sri: sri(files[n]) }]));
   change(files);
   const text = (n) => files[n].toString('utf8');
-  // shell.js names the worker and the wasm module by SHA-256.
-  for (const n of ['sw.js', 'ct-wrap.wasm']) files['shell.js'] = Buffer.from(text('shell.js').replaceAll(before[n].sha256, sha256(files[n])));
-  // index.html names the scripts and the style sheet by SRI.
-  for (const n of ['shell.css', 'ct-wrap-wasm.js', 'ct-wrap.js', 'shell.js']) files['index.html'] = Buffer.from(text('index.html').replaceAll(before[n].sri, sri(files[n])));
+  // shell.js names the worker, k.js the wasm module, by SHA-256.
+  for (const n of ['sw.js', 'ct-wrap.wasm']) {
+    for (const user of ['shell.js', 'k.js']) files[user] = Buffer.from(text(user).replaceAll(before[n].sha256, sha256(files[n])));
+  }
+  // The pages name their scripts and the style sheet by SRI.
+  for (const n of ['shell.css', 'ct-wrap-wasm.js', 'ct-wrap.js', 'k.js', 'relay.js', 'shell.js']) {
+    for (const page of ['index.html', 'k.html']) files[page] = Buffer.from(text(page).replaceAll(before[n].sri, sri(files[n])));
+  }
   const manifest = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
   const replaced = new Map();
   for (const n of names) {
@@ -551,16 +614,16 @@ function forgedShell(change, rewriteManifest) {
 }
 
 const forgeries = [
-  ['a worker with one more line, everything else made consistent with it, the manifest too', (f) => { f['sw.js'] = appendComment(f['sw.js']); }, true, /operator did not sign/],
-  ['a worker with one more line, the signed manifest passed on unchanged', (f) => { f['sw.js'] = appendComment(f['sw.js']); }, false, /not the signed one/],
-  ['a style sheet with one more rule, the page made consistent with it', (f) => { f['shell.css'] = Buffer.concat([f['shell.css'], Buffer.from('\n#detail{display:none}\n')]); }, false, /not the signed one/],
-  ['an SDK with one more line, the page and the manifest made consistent with it', (f) => { f['ct-wrap.js'] = appendComment(f['ct-wrap.js']); }, true, /operator did not sign/],
+  ['a key origin script with one more line, everything else made consistent with it, the manifest too', (f) => { f['k.js'] = appendComment(f['k.js']); }, true, /operator did not sign/],
+  ['a key origin script with one more line, the signed manifest passed on unchanged', (f) => { f['k.js'] = appendComment(f['k.js']); }, false, /not the signed one/],
+  ['a style sheet with one more rule, the pages made consistent with it', (f) => { f['shell.css'] = Buffer.concat([f['shell.css'], Buffer.from('\n#detail{display:none}\n')]); }, false, /not the signed one/],
+  ['an SDK with one more line, the pages and the manifest made consistent with it', (f) => { f['ct-wrap.js'] = appendComment(f['ct-wrap.js']); }, true, /operator did not sign/],
 ];
 
 for (const [what, change, rewriteManifest, why] of forgeries) {
   test('a shell changed on its way under a valid certificate starts nothing: ' + what, async (t) => {
     const stack = await startStack();
-    const middle = await inTheMiddle(stack.origin, forgedShell(change, rewriteManifest));
+    const middle = await inTheMiddle(stack, forgedShell(change, rewriteManifest));
     const browser = await chromium.launch();
     t.after(async () => {
       await browser.close();
@@ -570,7 +633,7 @@ for (const [what, change, rewriteManifest, why] of forgeries) {
     const page = await (await browser.newContext()).newPage();
     await page.goto(middle.origin + '/#' + (await stack.invite()));
     // No file fails its SRI value or the hash the shell names: the forgery is consistent.
-    // The shell stops at the operator's statement.
+    // The key origin stops at the operator's statement, before the invitation is redeemed.
     await page.waitForSelector('html[data-ct-wrap=error]');
     assert.equal(await page.evaluate(() => document.documentElement.dataset.ctWrapError), 'integrity');
     assert.match(await page.textContent('#detail'), why);
@@ -584,7 +647,7 @@ for (const [what, change, rewriteManifest, why] of forgeries) {
 
 test('the same way without a change: the shell starts (the check refuses forgeries, not the path)', async (t) => {
   const stack = await startStack();
-  const middle = await inTheMiddle(stack.origin, new Map());
+  const middle = await inTheMiddle(stack, new Map());
   const browser = await chromium.launch();
   t.after(async () => {
     await browser.close();
@@ -593,18 +656,21 @@ test('the same way without a change: the shell starts (the check refuses forgeri
   });
   const page = await (await browser.newContext()).newPage();
   await page.goto(middle.origin + '/#' + (await stack.invite()));
-  // This relay carries no WebSocket. What it shows: the shell gets past the operator's
-  // statement and presents the invite code, the step every forgery above was stopped before.
-  await poll('the shell presents the invite code', async () => middle.seen.includes('POST /.ct-wrap/redeem'));
+  // This relay carries no WebSocket. What it shows: the key origin gets past the operator's
+  // statement and redeems the invite code, the step every forgery above was stopped before.
+  await poll('the key origin redeems the invite code', async () => middle.seen.includes('POST /.ct-wrap/redeem'));
   assert.ok(middle.seen.includes('GET /.ct-wrap/shell.sig') && middle.seen.includes('GET /.ct-wrap/manifest.json'));
 });
 
-// A worker is replaced by the browser whenever the origin delivers other bytes for sw.js.
-// A build the operator did not sign must not take over from a running one.
-test('a worker changed on its way does not replace the running one: its install stops at the operator\'s statement', async (t) => {
+// What the browser holds is anchored in the channel id stored with the member: a key origin that
+// starts with a member checks that the build it was delivered is one the operator signed, every start.
+// (The application's own files -- worker, relay, page -- are not part of that check: they hold no keys.
+// A forged worker there sees the application's requests as the provider's own delivery could; it gets
+// nothing of the keys, which tests/isolation.mjs shows from a script in that origin.)
+test('a key origin changed on its way after enrolment does not start: it stops at the operator\'s statement and builds no session', async (t) => {
   const stack = await startStack();
   const replaced = new Map();
-  const middle = await inTheMiddle(stack.origin, replaced);
+  const middle = await inTheMiddle(stack, replaced);
   const browser = await chromium.launch();
   t.after(async () => {
     await browser.close();
@@ -612,47 +678,27 @@ test('a worker changed on its way does not replace the running one: its install 
     stack.stop();
   });
   const page = await (await browser.newContext()).newPage();
+  // Enrol up to the member, through the middle (which passes the tunnel socket on unchanged).
   await page.goto(middle.origin + '/#' + (await stack.invite()));
-  await poll('the signed worker is active', async () =>
-    page.evaluate(async () => { const r = await navigator.serviceWorker.getRegistration('/'); return !!(r && r.active && !r.installing && !r.waiting); }).catch(() => false));
-  // Once its worker is registered the shell loads the application: `location.reload()` in
-  // shell.js, right after the moment the poll above waits for. Through this middle the tunnel
-  // socket cannot work (it forwards the upgrade with another Host, the provider refuses a
-  // foreign Origin), so what the reload ends in is the worker's error page, whose CSP
-  // (`default-src 'none'`) forbids `registration.update()` from that page: the update then
-  // fails before the browser asks for the new worker at all. Which page the question met
-  // depended on the speed of the reload -- the cause of the flaky red. The question is asked
-  // from the status page of the shell instead: no reload there, and a CSP that allows it.
+  await poll('the key origin holds a member', async () => {
+    const frame = page.frames().find((f) => f.url().startsWith(middle.keysOrigin));
+    // (opening a database that does not exist yet would create it empty: look first)
+    return frame && (await frame.evaluate(async () => (await indexedDB.databases()).some((d) => d.name === 'ct-wrap') && await new Promise((resolve) => {
+      const r = indexedDB.open('ct-wrap');
+      r.onsuccess = () => {
+        if (!r.result.objectStoreNames.contains('kv')) return resolve(false);
+        const g = r.result.transaction('kv').objectStore('kv').get('member');
+        g.onsuccess = () => resolve(!!g.result);
+      };
+    })));
+  });
+  const sessions = (await stack.sessions()).length;
+  for (const [key, value] of forgedShell((f) => { f['k.js'] = appendComment(f['k.js']); }, true)) replaced.set(key, value);
   await page.goto(middle.origin + '/.ct-wrap/');
-  await page.waitForSelector('html[data-ct-wrap=error], html[data-ct-wrap=ready]');
-  const ask = async (question) => {
-    for (let reloads = 0; ; reloads += 1) {
-      try {
-        return await page.evaluate(question);
-      } catch (e) {
-        if (reloads >= 3 || !/Execution context was destroyed/.test(String(e))) throw e;
-        await page.waitForLoadState('load').catch(() => {});
-      }
-    }
-  };
-  const who = () => ask(() => new Promise((resolve) => {
-    const channel = new MessageChannel();
-    channel.port1.onmessage = (event) => resolve(event.data);
-    setTimeout(() => resolve('silent'), 1500);
-    navigator.serviceWorker.getRegistration('/').then((r) => r.active.postMessage({ type: 'who' }, [channel.port2]));
-  }));
-  assert.equal(await who(), 'silent', 'the published worker does not know the question');
-
-  // From now on the origin delivers a worker that answers it, consistent in itself.
-  const marker = Buffer.from('\nself.addEventListener("message", (e) => { if (e.data && e.data.type === "who" && e.ports[0]) e.ports[0].postMessage("forged"); });\n');
-  for (const [key, value] of forgedShell((f) => { f['sw.js'] = Buffer.concat([f['sw.js'], marker]); }, true)) replaced.set(key, value);
-  const before = middle.seen.length;
-  await ask(async () => { try { await (await navigator.serviceWorker.getRegistration('/')).update(); } catch (_) { /* a failed install rejects */ } });
-  await poll('the browser fetched the other worker and it asked for the statement', async () =>
-    middle.seen.slice(before).includes('GET /.ct-wrap/sw.js') && middle.seen.slice(before).includes('GET /.ct-wrap/shell.sig'));
-  await new Promise((r) => setTimeout(r, 1500));
-  assert.equal(await who(), 'silent', 'the running worker is still the signed one');
-  assert.deepEqual(await ask(async () => { const r = await navigator.serviceWorker.getRegistration('/'); return [!!r.active, !!r.installing, !!r.waiting]; }), [true, false, false]);
+  await page.waitForSelector('html[data-ct-wrap=error]');
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.ctWrapError), 'integrity');
+  assert.match(await page.textContent('#detail'), /operator did not sign/);
+  assert.equal((await stack.sessions()).length, sessions, 'no session was built by the changed code');
 });
 
 // A site the user did not come from by a link of the application: a navigation without a
@@ -662,7 +708,7 @@ test('a navigation without a referrer is cross-site: another site that suppresse
   const stack = await startStack();
   const browser = await chromium.launch();
   const target = stack.origin + '/headers';
-  // `localhost` is another site than 127.0.0.1.
+  // `foreign.localhost` is another site than the application's.
   const foreign = createHttpServer((request, response) => {
     response.writeHead(200, { 'Content-Type': 'text/html' });
     response.end('<!doctype html><title>elsewhere</title><a id="quiet" rel="noreferrer" href="' + target + '">quiet</a> <a id="loud" href="' + target + '">loud</a>');
@@ -680,7 +726,11 @@ test('a navigation without a referrer is cross-site: another site that suppresse
   await page.fill('input[name=password]', 'correct horse');
   await page.click('#go');
   await page.waitForURL(stack.origin + '/');
-  const seen = async () => JSON.parse(await page.textContent('body'));
+  // (A navigation that found no page of the application open first gets the bootstrap page at the same address.)
+  const seen = async () => {
+    await page.waitForFunction(() => /^\s*\{/.test(document.body.innerText), null, { timeout: 15000 });
+    return JSON.parse(await page.textContent('body'));
+  };
 
   // From a page of the application: same-site, both cookies.
   await page.evaluate(() => { location.href = '/headers'; });
@@ -690,7 +740,7 @@ test('a navigation without a referrer is cross-site: another site that suppresse
   assert.equal(headers['sec-fetch-site'], 'same-origin');
 
   for (const link of ['#quiet', '#loud']) {
-    await page.goto('http://localhost:' + foreign.address().port + '/');
+    await page.goto('http://' + stack.names.foreign + ':' + foreign.address().port + '/');
     await page.click(link);
     await page.waitForURL(target);
     headers = await seen();
@@ -713,9 +763,9 @@ test('a navigation without a referrer is cross-site: another site that suppresse
 // end of the ct-e2e/1 handshake (grant and key confirmation included) is a handshake byte
 // or the end of the socket.
 function rawTunnelSocket(stack, frames) {
-  const url = new URL(stack.origin);
+  const url = new URL(stack.keysOrigin);
   return new Promise((resolve) => {
-    const socket = connectTcp(Number(url.port), url.hostname);
+    const socket = connectTcp(Number(url.port), '127.0.0.1');
     const got = [];
     const done = () => resolve(Buffer.concat(got));
     socket.setTimeout(8000, () => socket.destroy());
@@ -723,7 +773,7 @@ function rawTunnelSocket(stack, frames) {
     socket.on('close', done);
     socket.on('data', (chunk) => got.push(chunk));
     socket.on('connect', () => {
-      socket.write('GET /.ct-wrap/ws HTTP/1.1\r\nHost: ' + url.host + '\r\nOrigin: ' + stack.origin + '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+      socket.write('GET /.ct-wrap/ws HTTP/1.1\r\nHost: ' + url.host + '\r\nOrigin: ' + stack.keysOrigin + '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
         'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ' + randomBytes(16).toString('base64') + '\r\n\r\n');
       for (const payload of frames) {
         // One masked binary frame per payload (a client must mask).
@@ -763,8 +813,9 @@ test('a tunnel socket without the end-to-end handshake carries nothing to the ap
   assert.deepEqual(toApplication(), baseline, 'not one connection and not one byte more went to the application');
 });
 
-// What a script of the wrapped application can ask of the worker. It shares the origin, so
-// it can post to the worker; the kill switch (deletes the keys) answers only to the shell.
+// What a script of the wrapped application can ask for. It shares the origin with the worker and the
+// relay, so it can post to the worker and call the relay; the key origin knows four operations and none
+// of them deletes anything (the sign-out is a page of the key origin, opened by itself).
 test('a script of the application cannot delete the keys; Clear-Site-Data from the application is not passed on', async (t) => {
   const stack = await startStack();
   const browser = await chromium.launch();
@@ -775,19 +826,18 @@ test('a script of the application cannot delete the keys; Clear-Site-Data from t
   const page = await (await browser.newContext()).newPage();
   await page.goto(stack.origin + '/#' + (await stack.invite()));
   await page.waitForURL(stack.origin + '/login');
-  const kill = () =>
-    page.evaluate(
-      () =>
-        new Promise((resolve, reject) => {
-          const channel = new MessageChannel();
-          channel.port1.onmessage = (event) => resolve(event.data);
-          setTimeout(() => reject(new Error('the worker did not answer')), 15000);
-          navigator.serviceWorker.controller.postMessage({ type: 'ct-wrap-kill' }, [channel.port2]);
-        }),
-    );
-  const answer = await kill();
-  assert.equal(answer.ok, false);
-  assert.equal(answer.error.code, 'refused');
+  const answers = await page.evaluate(async () => {
+    const out = [];
+    for (const op of ['forget', 'wipe', 'ct-wrap-kill']) out.push(await CtWrapRelay.call(op));
+    // The old worker message: nothing listens for it.
+    navigator.serviceWorker.controller.postMessage({ type: 'ct-wrap-kill' });
+    return out;
+  });
+  for (const answer of answers) {
+    assert.equal(answer.ok, false);
+    assert.equal(answer.error.code, 'refused');
+  }
+  await new Promise((r) => setTimeout(r, 500));
   const status = await page.evaluate(inPage.status);
   assert.ok(status.enrolled && status.connected, 'keys and worker are still there');
   assert.equal(await page.evaluate(inPage.registrations), 1);
@@ -799,8 +849,7 @@ test('a script of the application cannot delete the keys; Clear-Site-Data from t
   });
   assert.equal(seen.text, 'cleared');
   assert.equal(seen.header, null);
-  assert.ok((await page.evaluate(inPage.databases)).includes('ct-wrap'), 'the key store is still there');
-  assert.ok((await page.evaluate(inPage.status)).enrolled);
+  assert.ok((await page.evaluate(inPage.status)).enrolled, 'the key store is still there');
 });
 
 // Freshness of the signed shell: the browser remembers the highest signed version it has
@@ -815,8 +864,9 @@ test('a signed shell older than one this browser has verified is refused', async
   const page = await (await browser.newContext()).newPage();
   await page.goto(stack.origin + '/#' + (await stack.invite()));
   await page.waitForURL(stack.origin + '/login');
+  const keys = () => page.frames().find((f) => f.url().startsWith(stack.keysOrigin));
   const floor = () =>
-    page.evaluate(
+    keys().evaluate(
       () =>
         new Promise((resolve) => {
           const r = indexedDB.open('ct-wrap');
@@ -829,7 +879,7 @@ test('a signed shell older than one this browser has verified is refused', async
   const running = await floor();
   assert.ok(Number.isSafeInteger(running) && running >= 1, 'a verified start leaves its version as the floor');
   // The operator signed a higher version some time before this browser saw the current one.
-  await page.evaluate(
+  await keys().evaluate(
     (value) =>
       new Promise((resolve) => {
         const r = indexedDB.open('ct-wrap');
@@ -848,13 +898,14 @@ test('a signed shell older than one this browser has verified is refused', async
   assert.equal(await floor(), running + 5, 'a refused build does not lower the floor');
 });
 
-// The worker used to classify every subresource request as same-site on the assumption that
-// only pages of its own origin reach it. Chromium (the one the pinned playwright ships) does
-// NOT give a frame of a third-party page its own worker and storage here: the framed
-// application is served through the member's worker, with the member's keys. So the worker
-// itself must leave behind what a browser withholds from a cross-site frame: SameSite=Strict
-// and Lax cookies, for the frame's navigation and for every request the framed page makes.
-test('a third-party page that frames the application gets no SameSite cookies, nor does anything in the frame', async (t) => {
+// A third-party page that frames the application. The application inside such a frame is cross-site
+// for the browser, and must get nothing of the member's: the key origin's frame-ancestors name the
+// application's origin alone, so a page of the application inside a foreign frame cannot open the
+// key origin at all (the chain of ancestors includes the foreign page), and a browser that partitions
+// storage (Chromium with ThirdPartyStoragePartitioning, which tests/harness.mjs switches on) gives that
+// frame neither the worker nor the keys. What stays from the earlier tests: no SameSite cookie, and
+// nothing of the logged-in application, reaches the frame.
+test('a third-party page that frames the application gets nothing of the member: no cookie, no page, no tunnel', async (t) => {
   const stack = await startStack();
   const browser = await chromium.launch();
   const framing = createHttpServer((request, response) => {
@@ -875,29 +926,25 @@ test('a third-party page that frames the application gets no SameSite cookies, n
   await page.fill('input[name=password]', 'correct horse');
   await page.click('#go');
   await page.waitForURL(stack.origin + '/');
-  const headers = (target) =>
-    target.evaluate(async () => (await (await fetch('/headers')).json()));
-  const own = await headers(page);
+  const headers = (target) => target.evaluate(async () => (await fetch('/headers')).text());
+  const own = JSON.parse(await headers(page));
   assert.match(own.cookie, /sid=[0-9a-f]{32}/, 'in its own tab the application has its session cookie');
   assert.equal(own['sec-fetch-site'], 'same-origin');
+  const sessions = (await stack.sessions()).length;
 
-  // `localhost` is another site than 127.0.0.1: the framing page.
   const other = await context.newPage();
-  await other.goto('http://localhost:' + framing.address().port + '/');
-  const frame = other.frames().find((f) => f.url().startsWith(stack.origin));
-  assert.ok(frame, 'the application frame exists');
-  await frame.waitForLoadState('load');
-  // The frame's own request: cross-site, nothing of SameSite=Strict or Lax with it.
-  const framed = await headers(frame);
-  assert.equal(framed['sec-fetch-site'], 'cross-site');
-  assert.doesNotMatch(framed.cookie || '', /sid=|csrftoken=/, 'no SameSite cookie reaches a request from a cross-site frame');
-  // A click inside the frame (a navigation of the frame to its own page) stays cross-site.
-  await frame.evaluate(() => { location.href = '/headers'; });
-  await poll('the frame navigated', async () => other.frames().some((f) => f.url() === stack.origin + '/headers'));
-  const inner = other.frames().find((f) => f.url() === stack.origin + '/headers');
-  const seen = JSON.parse(await inner.evaluate(() => document.body.innerText));
-  assert.doesNotMatch(seen.cookie || '', /sid=|csrftoken=/, 'a navigation inside the frame carries no SameSite cookie either');
-  assert.equal(seen['sec-fetch-site'], 'cross-site');
+  await other.goto('http://' + stack.names.foreign + ':' + framing.address().port + '/');
+  await new Promise((r) => setTimeout(r, 2500));
+  // Whatever the browser does with the frame (it may refuse to show the shell page in a frame, or give it no
+  // worker and no keys), nothing of the member is in it.
+  for (const frame of other.frames().slice(1)) {
+    const text = await frame.evaluate(() => document.documentElement.outerHTML).catch(() => '');
+    assert.doesNotMatch(text, /sid=|csrftoken=|alice/, 'nothing of the member in the frame ' + frame.url());
+    const sent = await frame.evaluate(async () => (await (await fetch('/headers')).text())).catch(() => '');
+    assert.doesNotMatch(sent, /sid=|csrftoken=|alice/, 'no cookie reaches a request from a cross-site frame');
+  }
+  assert.ok(!other.frames().some((f) => f.url().startsWith(stack.keysOrigin)), 'the key origin is not open inside the foreign frame');
+  assert.equal((await stack.sessions()).length, sessions, 'the frame built no session');
   // Back in the application's own tab nothing changed.
-  assert.match((await headers(page)).cookie, /sid=/);
+  assert.match(JSON.parse(await headers(page)).cookie, /sid=/);
 });

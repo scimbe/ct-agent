@@ -19,7 +19,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import vm from 'node:vm';
-import { chromium } from 'playwright-core';
+import { launch } from './harness.mjs';
+
+const chromium = { launch: (options) => launch('chromium', options) };
 import { freePort, here, startStack } from './lib.mjs';
 
 const agent = process.env.CT_WRAP_AGENT;
@@ -62,7 +64,7 @@ async function poll(what, check, timeoutMs = 15000) {
 async function enrol(stack) {
   const w = CtWrap.wasm;
   const get = async (what, init) => {
-    const response = await fetch(stack.origin + '/.ct-wrap/' + what, init);
+    const response = await fetch(stack.keysOrigin + '/.ct-wrap/' + what, init);
     assert.equal(response.status, 200, what + ': ' + (await response.clone().text()).slice(0, 200));
     return new Uint8Array(await response.arrayBuffer());
   };
@@ -114,12 +116,12 @@ test('a bundle changed after init is refused by `expose run`: exit 65, nothing b
 
 test('a renewed grant belongs to its member: revoking the member ends the session and refuses every grant it ever got', async () => {
   const stack = await startStack({ grantSecs: 12 });
-  const restore = withOrigin(stack.origin);
+  const restore = withOrigin(stack.keysOrigin);
   try {
     const w = CtWrap.wasm;
     const member = await enrol(stack);
     const bystander = await enrol(stack);
-    const url = 'ws://' + stack.host + '/.ct-wrap/ws';
+    const url = 'ws://' + stack.keysHost + '/.ct-wrap/ws';
     const first = w.wrapGrantClaims(member.grant).expiresAt;
     assert.ok(first - Date.now() / 1000 <= 13, 'what the browser holds is short-lived, whatever the invitation said');
 
@@ -145,9 +147,9 @@ test('a renewed grant belongs to its member: revoking the member ends the sessio
     assert.ok(other.alive);
     await other.renewGrant(bystander);
     // The redemption cannot be replayed into a fresh grant either.
-    const replay = await fetch(stack.origin + '/.ct-wrap/redeem', { method: 'POST', body: member.request });
+    const replay = await fetch(stack.keysOrigin + '/.ct-wrap/redeem', { method: 'POST', body: member.request });
     assert.equal(replay.status, 403, 'a revoked member replays its redemption');
-    assert.equal((await fetch(stack.origin + '/.ct-wrap/redeem', { method: 'POST', body: bystander.request })).status, 200);
+    assert.equal((await fetch(stack.keysOrigin + '/.ct-wrap/redeem', { method: 'POST', body: bystander.request })).status, 200);
     assert.equal((await stack.sessions()).length, 3);
 
     // After a restart the journal is all the agent knows: the renewed grant is still refused.
@@ -166,8 +168,8 @@ test('with a certificate the entrance speaks TLS 1.3 with X25519MLKEM768 only, a
   const work = mkdtempSync(path.join(tmpdir(), 'ct-wrap-agent-tls-'));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const [cert, key] = [path.join(work, 'cert.pem'), path.join(work, 'key.pem')];
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '2', '-subj', '/CN=127.0.0.1',
-    '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', key, '-out', cert], { stdio: 'pipe' });
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '2', '-subj', '/CN=app.t.localhost',
+    '-addext', 'subjectAltName=DNS:app.t.localhost,DNS:app-keys.t.localhost,IP:127.0.0.1', '-keyout', key, '-out', cert], { stdio: 'pipe' });
   const stack = await startStack({ tls: { cert, key } });
   const browser = await chromium.launch({ args: ['--ignore-certificate-errors'] });
   t.after(async () => {
@@ -203,20 +205,20 @@ test('with a certificate the entrance speaks TLS 1.3 with X25519MLKEM768 only, a
 
 test('`expose web off` ends the running browser sessions; `on` takes new members again', async (t) => {
   const stack = await startStack();
-  const restore = withOrigin(stack.origin);
+  const restore = withOrigin(stack.keysOrigin);
   t.after(() => {
     restore();
     stack.stop();
   });
   const member = await enrol(stack);
-  const url = 'ws://' + stack.host + '/.ct-wrap/ws';
+  const url = 'ws://' + stack.keysHost + '/.ct-wrap/ws';
   const session = await CtWrap.Channel.connect(url, member.grant, member);
   await stack.kill();
   await poll('the session ends after the kill switch', () => !session.alive, 5000);
   assert.match(stack.log.join(''), /browser session of member [0-9a-f]{16} ended \(switched off\)/);
   await assert.rejects(CtWrap.Channel.connect(url, member.grant, member), (e) => e.code === 'connect_failed');
   for (const what of ['channel', 'redeem', 'invitation/' + '0'.repeat(64)]) {
-    const response = await fetch(stack.origin + '/.ct-wrap/' + what, { method: what === 'redeem' ? 'POST' : 'GET', body: what === 'redeem' ? 'x' : undefined });
+    const response = await fetch(stack.keysOrigin + '/.ct-wrap/' + what, { method: what === 'redeem' ? 'POST' : 'GET', body: what === 'redeem' ? 'x' : undefined });
     assert.equal(response.status, 503, what);
     assert.equal(response.headers.get('clear-site-data'), '"storage"');
   }
@@ -233,7 +235,9 @@ test('one command for the provider: `expose --web` creates the channel, serves i
   const env = { ...process.env, CT_AGENT_STATE_DIR: state };
   const [appPort, port] = [await freePort(), await freePort()];
   const app = spawn('python3', [path.join(here, 'webapp', 'app.py'), String(appPort)], { stdio: 'ignore' });
-  const child = spawn(agent, ['expose', '--web', String(appPort), '--web-listen', '127.0.0.1:' + port, '--web-bundle', bundle], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const origin = 'http://app.t.localhost:' + port;
+  const keysOrigin = 'http://app-keys.t.localhost:' + port;
+  const child = spawn(agent, ['expose', '--web', String(appPort), '--web-listen', '127.0.0.1:' + port, '--web-origin', origin, '--web-bundle', bundle], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let [out, err] = ['', ''];
   child.stdout.on('data', (c) => (out += c));
   child.stderr.on('data', (c) => (err += c));
@@ -245,10 +249,10 @@ test('one command for the provider: `expose --web` creates the channel, serves i
   });
   await poll('the invite code on standard output: ' + err, () => /\n$/.test(out));
   assert.match(out, /^ctw1-\S+\n$/, 'standard output carries the code and nothing else');
-  const origin = 'http://127.0.0.1:' + port;
   assert.ok(err.includes('the member opens once, in a browser:  ' + origin + '/#<code>'), err);
   assert.match(err, /PolyForm Noncommercial[\s\S]*LICENSE-COMMERCIAL\.md/, 'the licence notice is shown when it starts');
-  assert.equal((await fetch(origin + '/.ct-wrap/channel')).status, 200);
+  assert.equal((await fetch(keysOrigin + '/.ct-wrap/channel')).status, 200);
+  assert.equal((await fetch(origin + '/.ct-wrap/channel')).status, 404, 'the application\'s host does not serve the provider\'s calls');
   assert.equal((await fetch(origin + '/api/whoami')).status, 503, 'nothing of the application outside the tunnel');
   const browser = await chromium.launch();
   try {

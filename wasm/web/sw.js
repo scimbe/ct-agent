@@ -1,10 +1,15 @@
-// ct-wrap service worker: the unchanged web application's requests, as HTTP/1.1 over
-// forward streams of a ct-e2e/1 session.
+// ct-wrap service worker, application side (docs/wrap-key-origin.md): the unchanged web application's
+// requests, carried to the key origin and answered from there.
 //
-// Built into one file together with the wasm glue and the SDK (build.sh); the build writes
-// self.CT_WRAP_BUILD = { build, wasmSha256 } in front. Requests below /.ct-wrap/ are the
-// shell's own and go to the network (the provider agent that delivered this file);
-// everything else of this origin goes through the tunnel and never to the network.
+// This worker holds no key, no grant, no token and no cookie jar, and runs no engine. It cannot reach
+// the tunnel: it hands each request to a page of the application that has the key origin open (the
+// relay, relay.js), which passes it on, and the key origin streams the answer straight back over the
+// port the worker made for it. The worker keeps nothing that a restart would lose: it finds a relay
+// afresh for every request.
+//
+// Built by build.sh with self.CT_WRAP_BUILD = { build, version } in front. Requests below /.ct-wrap/ are
+// the shell's own and go to the network (the provider agent that delivered this file); everything else
+// of this origin goes to the key origin and never to the network.
 (function () {
   'use strict';
 
@@ -14,71 +19,44 @@
   const MAX_CONCURRENT = 30;
   // How often an active worker asks the provider's control document (the kill switch).
   const CONTROL_INTERVAL_MS = 15000;
-  const COOKIE_SAVE_DELAY_MS = 300;
   const DEFAULT_MAX_BODY = 64 * 1024 * 1024;
-  // Never forwarded from the application's answer to the page.
-  const RESPONSE_DROP = new Set(['set-cookie', 'set-cookie2', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-connection', 'trailer', 'clear-site-data']);
+  // How long a page of the application has to say it can carry requests, and how long the key origin
+  // has to answer a request with its head (the body streams for as long as it takes).
+  const PING_MS = 300; // a navigation from a page that is no relay (a non-HTML document) waits this long for an answer that never comes
+  const PING_BUSY_MS = 5000; // a request of a page waits longer: the page may be busy (a script loop), and it is the relay
+  const START_MS = 25000; // a page that says its key origin is starting is waited for this long
+  const HEAD_TIMEOUT_MS = 120000;
+  // A navigation that found no relay is answered with a page that opens one and asks again. A second
+  // such answer for the same address within this time is an error, not another round.
+  const BOOT_WINDOW_MS = 20000;
+  const BOOT_MAX = 256;
+  // Never forwarded from the application's answer to the page (the key origin drops cookies and
+  // credentials already; these are the connection's own).
+  const RESPONSE_DROP = new Set(['set-cookie', 'set-cookie2', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-connection', 'trailer', 'clear-site-data', 'authorization', 'proxy-authorization']);
   const NULL_BODY = new Set([101, 204, 205, 304]);
-  const E = self.CtWrap.CtWrapError;
+  const RELAY_TAG = '<script src="' + BASE + 'relay.js"></script>';
 
-  let booting = null;
-  let pool = null;
-  let jar = null;
-  let killed = false;
-  let control = { kill: false, build: BUILD.build, scriptCookies: false, host: null, maxBodyBytes: DEFAULT_MAX_BODY };
-  let controlAt = 0;
-  let cookieTimer = null;
-  let active = 0;
-  const waiting = [];
-  const mirrored = new Map(); // script-visible cookies as last written to the browser
-
-  const nowSecs = () => Math.floor(Date.now() / 1000);
-
-  // This build, or the build `expect` names, is one the operator of the member's channel
-  // signed (CtWrap.verifyShell: hybrid signature, anchored in the channel id stored with the
-  // member). A worker is registered by the shell after enrollment only, so a worker without
-  // a member has nothing to carry and does not install.
-  async function signedBuild(expect, files) {
-    const record = await self.CtWrap.Store.get('member');
-    if (!record || record.v !== 1) throw new E('not_enrolled', 'this browser holds no grant for the channel');
-    await self.CtWrap.init({ wasm: BASE + 'ct-wrap.wasm', sha256: BUILD.wasmSha256 });
-    return self.CtWrap.verifyShell(record.channel, record.descriptor, expect, { base: BASE, files });
+  class CtError extends Error {
+    constructor(code, message) {
+      super(message);
+      this.code = code;
+    }
   }
 
-  // A worker takes over only as a signed build: a rejected install leaves the worker that
-  // is running in place. Never skipWaiting before the check.
-  self.addEventListener('install', (event) =>
-    event.waitUntil(signedBuild({ build: BUILD.build, version: BUILD.version, wasmSha256: BUILD.wasmSha256 }, ['sw.js']).then(() => self.skipWaiting())),
-  );
+  let killed = false;
+  let control = { kill: false, scriptCookies: false, maxBodyBytes: DEFAULT_MAX_BODY };
+  let controlAt = 0;
+  let active = 0;
+  let relayHint = null; // the client id of the relay that served last: tried first
+  const waiting = [];
+  const mirrored = new Map(); // script-visible cookies as last written to the browser
+  const boots = new Map(); // address -> { site, at, n } of a navigation that was answered with the bootstrap page
+
+  self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()));
   self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 
   // -------------------------------------------------------------------------------------
-  // Start, control channel, kill switch
-
-  function boot() {
-    if (!booting) {
-      booting = (async () => {
-        await refreshControl(true);
-        if (killed) return;
-        await self.CtWrap.init({ wasm: BASE + 'ct-wrap.wasm', sha256: BUILD.wasmSha256 });
-        const w = self.CtWrap.wasm;
-        jar = new w.WrapCookieJar(self.location.hostname, self.location.protocol === 'https:');
-        try {
-          const stored = await self.CtWrap.Store.loadCookies();
-          if (stored) jar.import(stored, nowSecs());
-        } catch (_) {
-          // A jar that cannot be opened is an empty jar: the user logs in again.
-        }
-        for (const c of jar.scriptVisible(nowSecs())) mirrored.set(c.name + '\n' + c.path, c.value);
-        const scheme = self.location.protocol === 'https:' ? 'wss://' : 'ws://';
-        pool = new self.CtWrap.Pool({ url: scheme + self.location.host + BASE + 'ws', session: { maxStreams: MAX_CONCURRENT + 2 } });
-      })();
-      booting.catch(() => {
-        booting = null;
-      });
-    }
-    return booting;
-  }
+  // Control channel, kill switch
 
   // The provider's control document. It is the kill switch and carries the few settings the
   // provider decides. Unreachable or unreadable means "no change": the tunnel does not
@@ -95,22 +73,12 @@
           await selfDestruct();
           return;
         }
-        control = Object.assign({}, control, {
+        control = {
+          kill: false,
           scriptCookies: doc.scriptCookies === true,
-          host: typeof doc.host === 'string' && doc.host ? doc.host : null,
           maxBodyBytes: Number.isFinite(doc.maxBodyBytes) && doc.maxBodyBytes > 0 ? doc.maxBodyBytes : DEFAULT_MAX_BODY,
-        });
-        if (typeof doc.build === 'string' && doc.build !== BUILD.build) {
-          // The provider names another build. The control document is not authenticated
-          // beyond TLS: the build is fetched only if the operator signed it, and it takes
-          // over only after its own check at install.
-          try {
-            await signedBuild({ build: doc.build });
-            self.registration.update().catch(() => {});
-          } catch (_) {
-            // not a signed build: this worker stays
-          }
-        }
+        };
+        if (typeof doc.build === 'string' && doc.build !== BUILD.build) self.registration.update().catch(() => {});
       } catch (_) {
         // no change
       }
@@ -118,29 +86,12 @@
     if (wait) await run;
   }
 
-  // Kill switch: forget everything and leave. After this the origin is as if the shell had
-  // never been loaded; the next navigation goes to the network.
+  // Kill switch: leave. The keys are not here; the key origin deletes them itself (it polls the same
+  // document). After this the origin is as if the shell had never been loaded.
   async function selfDestruct() {
     if (killed) return;
     killed = true;
-    if (cookieTimer) clearTimeout(cookieTimer);
-    try {
-      if (pool) pool.forget();
-    } catch (_) {
-      // nothing to forget
-    }
-    if (self.cookieStore) {
-      for (const key of mirrored.keys()) {
-        const [name, path] = key.split('\n');
-        try {
-          await self.cookieStore.delete({ name, path });
-        } catch (_) {
-          // gone already
-        }
-      }
-    }
-    mirrored.clear();
-    await self.CtWrap.Store.wipe();
+    await clearMirrored();
     if (self.caches) {
       for (const name of await self.caches.keys()) await self.caches.delete(name);
     }
@@ -154,89 +105,109 @@
     }
   }
 
-  // The message came from a page of the shell (/.ct-wrap/...), not from the application.
-  async function fromShell(source) {
-    if (!source || !source.id) return false;
-    try {
-      const client = await self.clients.get(source.id);
-      if (!client || client.type !== 'window') return false;
-      const url = new URL(client.url);
-      return url.origin === self.location.origin && (url.pathname === BASE.slice(0, -1) || url.pathname.startsWith(BASE));
-    } catch (_) {
-      return false;
+  async function clearMirrored() {
+    if (self.cookieStore) {
+      for (const key of mirrored.keys()) {
+        const [name, path] = key.split('\n');
+        try {
+          await self.cookieStore.delete({ name, path });
+        } catch (_) {
+          // gone already
+        }
+      }
     }
+    mirrored.clear();
+  }
+
+  // A relay says its key origin holds no member (the keys were deleted, or never were): there is
+  // nothing to carry. Leave; the next navigation goes to the network, which answers with the shell.
+  async function leave() {
+    await clearMirrored();
+    await self.registration.unregister();
   }
 
   self.addEventListener('message', (event) => {
-    const reply = (data) => {
-      if (event.ports && event.ports[0]) event.ports[0].postMessage(data);
-    };
-    const type = event.data && event.data.type;
-    if (type === 'ct-wrap-kill') {
-      // Wipes the keys of this browser. Only the shell page asks for it: a script of the
-      // wrapped application shares this origin and must not be able to log the member out by
-      // posting a message. (A same-origin script can still open the shell page in a window of
-      // its own and ask from there; see ADR-0028 N14. This closes the plain postMessage.)
-      event.waitUntil(
-        fromShell(event.source).then((ok) => {
-          if (!ok) return reply({ ok: false, error: { code: 'refused', message: 'only the shell page may delete the keys' } });
-          return selfDestruct().then(() => reply({ ok: true }));
-        }),
-      );
-    } else if (type === 'ct-wrap-status') {
-      event.waitUntil(
-        (async () => {
-          const out = { build: BUILD.build, killed, enrolled: false, connected: false };
-          try {
-            await boot();
-            if (!killed) {
-              if (event.data.connect) {
-                try {
-                  await pool.session();
-                } catch (_) {
-                  // reported through status().error
-                }
-              } else {
-                try {
-                  await pool._load();
-                } catch (_) {
-                  // not enrolled
-                }
-              }
-              Object.assign(out, pool.status());
-            }
-          } catch (e) {
-            out.error = { code: e.code || 'internal', message: String(e.message || e) };
-          }
-          reply(out);
-        })(),
-      );
-    }
+    const type = event.data && event.data.t;
+    if (type === 'ct-unenrolled' || (type === 'ct-event' && event.data.enrolled === false)) event.waitUntil(leave());
   });
 
   // -------------------------------------------------------------------------------------
-  // Cookies
+  // Finding a relay
 
-  function saveCookiesSoon() {
-    if (cookieTimer || killed) return;
-    cookieTimer = setTimeout(() => {
-      cookieTimer = null;
-      if (killed || !jar) return;
-      self.CtWrap.Store.saveCookies(jar.export(true, nowSecs())).catch(() => {});
-    }, COOKIE_SAVE_DELAY_MS);
+  // Ask one page whether it can carry requests. A page that is not a relay does not answer; one whose key
+  // origin is still starting says so, and the answer follows when it is up.
+  function ping(client, wait) {
+    return new Promise((resolve) => {
+      const channel = new MessageChannel();
+      let timer = setTimeout(() => resolve(null), wait);
+      channel.port1.onmessage = (event) => {
+        clearTimeout(timer);
+        const m = event.data || {};
+        if (m.t === 'pong' && m.starting) {
+          timer = setTimeout(() => resolve(null), START_MS);
+          return;
+        }
+        resolve(m.t === 'pong' ? { client, up: m.up === true, enrolled: m.enrolled, keys: m.keys || null } : null);
+      };
+      try {
+        client.postMessage({ t: 'ct-ping' }, [channel.port2]);
+      } catch (_) {
+        clearTimeout(timer);
+        resolve(null);
+      }
+    });
   }
 
-  // Cookies page scripts changed through document.cookie since the last look.
-  async function cookiesFromScripts(pagePath) {
-    if (!control.scriptCookies || !self.cookieStore) return;
+  // A relay for this request: the first of the pages that can carry it. Looked at, in this order: the page
+  // the request came from, the page a navigation was started on (its referrer), the relay that served last,
+  // any other page of the application. `unenrolled` is set if a relay answered that its key origin has no
+  // member. Any relay will do: the jar and the keys are the key origin's, not the page's.
+  async function findRelay(event) {
+    const request = event.request;
+    const candidates = [];
+    const seen = new Set();
+    const add = (client) => {
+      if (client && client.type === 'window' && !seen.has(client.id)) {
+        seen.add(client.id);
+        candidates.push(client);
+      }
+    };
+    if (event.clientId) add(await self.clients.get(event.clientId).catch(() => null));
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true }).catch(() => []);
+    if (request.mode === 'navigate' && request.referrer) windows.filter((w) => w.url === request.referrer).forEach(add);
+    if (relayHint) windows.filter((w) => w.id === relayHint).forEach(add);
+    windows.forEach(add);
+    return new Promise((resolve) => {
+      let left = candidates.length;
+      let unenrolled = false;
+      if (!left) return resolve({ relay: null, unenrolled });
+      candidates.forEach((client) =>
+        ping(client, request.mode === 'navigate' ? PING_MS : PING_BUSY_MS).then((answer) => {
+          if (answer && answer.up && answer.enrolled !== false) {
+            relayHint = answer.client.id;
+            return resolve({ relay: answer.client, keys: answer.keys });
+          }
+          if (answer && answer.up && answer.enrolled === false) unenrolled = true;
+          if (--left === 0) resolve({ relay: null, unenrolled });
+        }),
+      );
+    });
+  }
+
+  // -------------------------------------------------------------------------------------
+  // Cookies page scripts see (only if the provider allows it: the jar itself is the key origin's)
+
+  // The cookies page scripts hold and the key origin may not know, as Set-Cookie lines for it.
+  async function scriptLines() {
+    if (!control.scriptCookies || !self.cookieStore) return [];
     let all;
     try {
       all = await self.cookieStore.getAll();
     } catch (_) {
-      return;
+      return [];
     }
+    const lines = [];
     const seen = new Set();
-    let changed = false;
     for (const c of all) {
       const path = c.path || '/';
       const key = c.name + '\n' + path;
@@ -244,38 +215,33 @@
       if (mirrored.get(key) === c.value) continue;
       let line = c.name + '=' + c.value + '; Path=' + path;
       if (c.expires) line += '; Expires=' + new Date(c.expires).toUTCString();
-      if (jar.setFromScript(line, pagePath, nowSecs())) {
-        mirrored.set(key, c.value);
-        changed = true;
-      }
+      lines.push(line);
+      mirrored.set(key, c.value);
     }
     for (const key of Array.from(mirrored.keys())) {
       if (seen.has(key)) continue;
       const [name, path] = key.split('\n');
-      jar.setFromScript(name + '=; Path=' + path + '; Max-Age=0', pagePath, nowSecs());
+      lines.push(name + '=; Path=' + path + '; Max-Age=0');
       mirrored.delete(key);
-      changed = true;
     }
-    if (changed) saveCookiesSoon();
+    return lines;
   }
 
-  // Cookies the application set that page scripts may see (not HttpOnly).
-  async function cookiesToScripts() {
-    if (!control.scriptCookies || !self.cookieStore) return;
+  // The cookies the application set that page scripts may see (not HttpOnly), as the key origin
+  // reports them with the answer.
+  async function cookiesToScripts(visible) {
+    if (!control.scriptCookies || !self.cookieStore || !Array.isArray(visible)) return;
     const seen = new Set();
-    for (const c of jar.scriptVisible(nowSecs())) {
+    for (const c of visible) {
       const key = c.name + '\n' + c.path;
       seen.add(key);
       if (mirrored.get(key) === c.value) continue;
       try {
-        await self.cookieStore.set({
-          name: c.name,
-          value: c.value,
-          path: c.path,
-          expires: c.expires ? c.expires * 1000 : null,
-          sameSite: c.sameSite,
-        });
-        mirrored.set(key, c.value);
+        await self.cookieStore.set({ name: c.name, value: c.value, path: c.path, expires: c.expires ? c.expires * 1000 : null, sameSite: c.sameSite });
+        // Counted as mirrored only if the browser keeps it: a cookie it accepted and does not show again would
+        // later look like one a script deleted, and the deletion would be passed on to the jar.
+        const back = await self.cookieStore.get({ name: c.name });
+        if (back && back.value === c.value) mirrored.set(key, c.value);
       } catch (_) {
         // A cookie the browser refuses is not visible to scripts; the jar still sends it.
       }
@@ -388,8 +354,9 @@
     else active--;
   }
 
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+
   function errorPage(status, code, message) {
-    const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
     const body =
       '<!doctype html><meta charset="utf-8"><title>ct-wrap</title>' +
       '<h1>The protected connection is not available</h1>' +
@@ -397,15 +364,14 @@
       '<p><a href="' + BASE + '">Connection status</a></p>';
     return new Response(body, {
       status,
-      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Ct-Wrap-Error': code,
-        'Content-Security-Policy': "default-src 'none'" },
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Ct-Wrap-Error': code, 'Content-Security-Policy': "default-src 'none'" },
     });
   }
 
   function failure(request, e) {
     const code = (e && e.code) || 'internal';
     const message = String((e && e.message) || e);
-    const status = code === 'body_too_large' ? 413 : code === 'not_enrolled' ? 503 : 502;
+    const status = code === 'body_too_large' ? 413 : code === 'not_enrolled' || code === 'keys_unavailable' ? 503 : 502;
     if (request.mode === 'navigate') return errorPage(status, code, message);
     return new Response(code + ': ' + message, {
       status,
@@ -413,25 +379,119 @@
     });
   }
 
-  // One exchange through the tunnel. Returns the SDK's answer.
-  async function exchange(method, url, headers, body, site, retry) {
-    await cookiesFromScripts(url.pathname);
-    const list = headers.slice();
-    const cookie = jar.header(url.pathname, site, nowSecs());
-    if (cookie) list.push(['Cookie', cookie]);
-    let session;
-    try {
-      session = await pool.session();
-      return await session.request({ method, target: url.pathname + url.search, host: control.host || self.location.host, headers: list, body });
-    } catch (e) {
-      // A session that died under an idempotent request (the socket idled out, the worker
-      // was resumed) is replaced once. Anything else is the caller's error.
-      const transient = e && ['closed', 'connect_failed', 'stream_reset', 'decrypt_failed', 'protocol_error', 'forward_error'].includes(e.code);
-      if (retry && transient && (method === 'GET' || method === 'HEAD') && session && !session.alive) {
-        return exchange(method, url, headers, body, site, false);
+  // The page a navigation gets when no page of the application has the key origin open yet: it opens
+  // one (relay.js, data-boot) and asks for the same address again, which then goes through it.
+  function bootstrapPage() {
+    return new Response('<!doctype html><meta charset="utf-8"><title></title><script src="' + BASE + 'relay.js" data-boot></script>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; script-src 'self'; frame-src *" },
+    });
+  }
+
+  // One request to the key origin through a relay. Resolves with its head and a body stream whose
+  // reading is the flow control: the key origin sends up to a window ahead, and gets credit back as the
+  // page takes chunks.
+  function viaRelay(relay, request) {
+    return new Promise((resolve, reject) => {
+      const channel = new MessageChannel();
+      const port = channel.port1;
+      const queue = [];
+      let wake = null;
+      let ended = false;
+      let failed = null;
+      let gotHead = false;
+      const poke = () => {
+        if (wake) {
+          const w = wake;
+          wake = null;
+          w();
+        }
+      };
+      const timer = setTimeout(() => {
+        if (gotHead) return;
+        port.close();
+        reject(new CtError('keys_unavailable', 'the key origin did not answer'));
+      }, HEAD_TIMEOUT_MS);
+      const body = new ReadableStream(
+        {
+          async pull(controller) {
+            while (!queue.length && !ended && !failed) await new Promise((r) => (wake = r));
+            if (queue.length) {
+              const chunk = queue.shift();
+              try {
+                port.postMessage({ t: 'credit', n: chunk.byteLength });
+              } catch (_) {
+                // the key origin is gone
+              }
+              controller.enqueue(new Uint8Array(chunk));
+            } else if (failed) {
+              controller.error(failed);
+            } else {
+              port.close();
+              controller.close();
+            }
+          },
+          cancel() {
+            ended = true;
+            try {
+              port.postMessage({ t: 'abort' });
+            } catch (_) {
+              // gone
+            }
+            port.close();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      port.onmessage = (event) => {
+        const m = event.data || {};
+        if (m.t === 'head') {
+          gotHead = true;
+          clearTimeout(timer);
+          resolve({
+            status: m.status,
+            reason: m.reason || '',
+            headers: m.headers || [],
+            visible: m.visible,
+            body: m.hasBody ? body : null,
+            abort() {
+              ended = true;
+              try {
+                port.postMessage({ t: 'abort' });
+              } catch (_) {
+                // gone
+              }
+              port.close();
+            },
+          });
+        } else if (m.t === 'data') {
+          queue.push(m.chunk);
+          poke();
+        } else if (m.t === 'end') {
+          ended = true;
+          poke();
+        } else if (m.t === 'error') {
+          clearTimeout(timer);
+          const err = new CtError(m.code || 'internal', m.message || 'the key origin refused the request');
+          if (gotHead) {
+            failed = err;
+            poke();
+          } else {
+            port.close();
+            reject(err);
+          }
+        }
+      };
+      const transfer = [channel.port2];
+      if (request.body instanceof ArrayBuffer) transfer.push(request.body);
+      try {
+        relay.postMessage({ t: 'ct-exchange', request }, transfer);
+      } catch (e) {
+        clearTimeout(timer);
+        port.close();
+        reject(new CtError('keys_unavailable', 'the page that holds the key origin is gone'));
       }
-      throw e;
-    }
+    });
   }
 
   function requestHeaders(request, site) {
@@ -463,19 +523,119 @@
     return out;
   }
 
-  async function tunnel(event) {
+  // -------------------------------------------------------------------------------------
+  // HTML navigations get the relay in front of the application's own markup
+
+  // Does a Content-Security-Policy source list admit this origin (or, for scripts, 'self')?
+  function admits(tokens, origin) {
+    const u = new URL(origin);
+    for (const raw of tokens) {
+      const t = raw.toLowerCase();
+      if (t === "'none'") continue;
+      if (t === '*') return true;
+      if (t === u.protocol) return true;
+      if (t === "'self'" && origin === self.location.origin) return true;
+      if (t === u.origin.toLowerCase() || t === u.host.toLowerCase() || t === u.hostname.toLowerCase()) return true;
+      const m = /^(?:(https?):\/\/)?\*\.([^/:]+)(?::(\d+|\*))?$/.exec(t);
+      if (m && u.hostname.toLowerCase().endsWith('.' + m[2]) && (!m[1] || m[1] + ':' === u.protocol) && (!m[3] || m[3] === '*' || m[3] === u.port)) return true;
+    }
+    return false;
+  }
+
+  // The application's own Content-Security-Policy must let the relay run and frame the key origin. A
+  // policy that does not is reported, not loosened here (the application's policy is its own).
+  function cspProblem(headers, keysOrigin) {
+    for (const [name, value] of headers) {
+      if (name.toLowerCase() !== 'content-security-policy') continue;
+      for (const policy of value.split(',')) {
+        const directives = new Map();
+        for (const part of policy.split(';')) {
+          const [d, ...tokens] = part.trim().split(/\s+/);
+          if (d && !directives.has(d.toLowerCase())) directives.set(d.toLowerCase(), tokens);
+        }
+        const pick = (...names) => {
+          for (const n of names) if (directives.has(n)) return [n, directives.get(n)];
+          return null;
+        };
+        const script = pick('script-src-elem', 'script-src', 'default-src');
+        if (script && !admits(script[1], self.location.origin)) return 'its Content-Security-Policy (' + script[0] + ') does not allow the script /.ct-wrap/relay.js of its own origin';
+        const frame = keysOrigin && pick('frame-src', 'child-src', 'default-src');
+        if (frame && !admits(frame[1], keysOrigin)) return 'its Content-Security-Policy (' + frame[0] + ') does not allow framing ' + keysOrigin;
+      }
+    }
+    return null;
+  }
+
+  // The stream with the relay tag after the doctype (before it, the page would fall into quirks mode).
+  function withRelay(body) {
+    const reader = body.getReader();
+    const encoder = new TextEncoder();
+    let first = true;
+    return new ReadableStream(
+      {
+        async pull(controller) {
+          if (!first) {
+            const { done, value } = await reader.read();
+            if (done) controller.close();
+            else controller.enqueue(value);
+            return;
+          }
+          first = false;
+          // Collect up to 1 KiB or the end of the doctype, whichever comes first.
+          let head = new Uint8Array(0);
+          let at = -1;
+          let eof = false;
+          while (at < 0 && head.length < 1024) {
+            const { done, value } = await reader.read();
+            if (done) {
+              eof = true;
+              break;
+            }
+            const joined = new Uint8Array(head.length + value.length);
+            joined.set(head);
+            joined.set(value, head.length);
+            head = joined;
+            const text = new TextDecoder('latin1').decode(head);
+            const m = /^(?:\xef\xbb\xbf)?\s*(?:<!--[\s\S]*?-->\s*)*<!doctype[^>]*>/i.exec(text);
+            if (m) at = m[0].length;
+            else if (/^(?:\xef\xbb\xbf)?\s*(?:<!--[\s\S]*?-->\s*)*(?:<[a-z]|[^<\s])/i.test(text)) at = text.startsWith('\xef\xbb\xbf') ? 3 : 0;
+          }
+          if (at < 0) at = head.length >= 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf ? 3 : 0;
+          const tag = encoder.encode(RELAY_TAG);
+          const out = new Uint8Array(head.length + tag.length);
+          out.set(head.subarray(0, at));
+          out.set(tag, at);
+          out.set(head.subarray(at), at + tag.length);
+          controller.enqueue(out);
+          if (eof) controller.close();
+        },
+        cancel(reason) {
+          return reader.cancel(reason);
+        },
+      },
+      { highWaterMark: 0 },
+    );
+  }
+
+  async function tunnel(event, relay, keys) {
     const request = event.request;
-    const site = await siteOfEvent(event);
+    let site = await siteOfEvent(event);
+    // A navigation that was first answered with the bootstrap page keeps the standing it had then (the
+    // second request comes from that page and would otherwise count as the application's own).
+    const boot = boots.get(request.url);
+    if (boot && request.mode === 'navigate' && Date.now() - boot.at < BOOT_WINDOW_MS * 2) {
+      site = Math.max(site, boot.site);
+      boots.delete(request.url);
+    }
     let method = request.method.toUpperCase();
     let headers = requestHeaders(request, site);
     let body = null;
     if (method !== 'GET' && method !== 'HEAD') {
-      body = new Uint8Array(await request.arrayBuffer());
-      if (body.length > control.maxBodyBytes) {
-        throw new E('body_too_large', 'the request body exceeds ' + control.maxBodyBytes + ' bytes');
-      }
+      body = await request.arrayBuffer();
+      if (body.byteLength > control.maxBodyBytes) throw new CtError('body_too_large', 'the request body exceeds ' + control.maxBodyBytes + ' bytes');
     }
     let url = new URL(request.url);
+    const document = request.mode === 'navigate' && request.destination === 'document';
     await acquire();
     let released = false;
     const done = () => {
@@ -486,38 +646,34 @@
     };
     try {
       for (let hop = 0; ; hop++) {
-        const answer = await exchange(method, url, headers, body, site, true);
+        const lines = await scriptLines();
+        const answer = await viaRelay(relay, { method, target: url.pathname + url.search, headers, site, body, scriptLines: lines.length ? lines : undefined });
+        body = null; // transferred: a redirect that keeps the method is given the body again below
         if (request.signal && request.signal.aborted) {
           // The page gave up while the answer was on its way: give the stream and the
           // concurrency slot back now, not when the upstream is done.
           answer.abort();
-          throw new E('aborted', 'the request was aborted');
+          throw new CtError('aborted', 'the request was aborted');
         }
-        let changed = false;
         const out = new Headers();
         let location = null;
+        let html = false;
         for (const [name, value] of answer.headers) {
           const lower = name.toLowerCase();
-          if (lower === 'set-cookie') {
-            if (jar.set(value, url.pathname, nowSecs())) changed = true;
-            continue;
-          }
           if (RESPONSE_DROP.has(lower)) continue;
           if (lower === 'location' && location === null) location = value;
+          if (lower === 'content-type' && /^\s*text\/html/i.test(value)) html = true;
           try {
             out.append(name, value);
           } catch (_) {
             // A header the browser refuses to represent is dropped, not the response.
           }
         }
-        if (changed) {
-          saveCookiesSoon();
-          await cookiesToScripts();
-        }
+        await cookiesToScripts(answer.visible);
         const status = answer.status;
         if (status < 200 || status > 599) {
           answer.abort();
-          throw new E('bad_response', 'status ' + status);
+          throw new CtError('bad_response', 'status ' + status);
         }
         const redirect = [301, 302, 303, 307, 308].includes(status) && location !== null;
         if (redirect && request.redirect === 'error') {
@@ -527,12 +683,12 @@
         }
         if (redirect && request.redirect === 'follow') {
           answer.abort();
-          if (hop >= MAX_REDIRECTS) throw new E('bad_response', 'too many redirects');
+          if (hop >= MAX_REDIRECTS) throw new CtError('bad_response', 'too many redirects');
           let next;
           try {
             next = new URL(location, url);
           } catch (_) {
-            throw new E('bad_response', 'unusable redirect target');
+            throw new CtError('bad_response', 'unusable redirect target');
           }
           if (next.origin !== self.location.origin || next.pathname.startsWith(BASE)) {
             // Out of the application: an ordinary request of the browser.
@@ -541,8 +697,10 @@
           }
           if (status === 303 || ((status === 301 || status === 302) && method === 'POST')) {
             if (method !== 'HEAD') method = 'GET';
-            body = null;
             headers = headers.filter(([name]) => !/^content-/i.test(name) && name.toLowerCase() !== 'origin');
+          } else if (method !== 'GET' && method !== 'HEAD') {
+            // 307 and 308 repeat the request with its body, which went to the key origin with the first one.
+            throw new CtError('bad_response', 'a redirect that repeats a request with a body is not supported');
           }
           url = next;
           continue;
@@ -553,8 +711,18 @@
           done();
           return new Response(null, init);
         }
+        let stream = answer.body;
+        if (document && html) {
+          const problem = cspProblem(answer.headers, keys);
+          if (problem) {
+            answer.abort();
+            throw new CtError('csp_incompatible', 'This page cannot be shown through the protected connection: ' + problem + '.');
+          }
+          out.delete('content-length');
+          stream = withRelay(stream);
+        }
         // Hand the body through and keep the worker alive until the page has it all.
-        const reader = answer.body.getReader();
+        const reader = stream.getReader();
         let finish;
         event.waitUntil(new Promise((resolve) => (finish = resolve)));
         const end = () => {
@@ -567,30 +735,32 @@
             reader.cancel().catch(() => {});
           }, { once: true });
         }
-        const stream = new ReadableStream(
-          {
-            async pull(controller) {
-              try {
-                const { done: eof, value } = await reader.read();
-                if (eof) {
+        return new Response(
+          new ReadableStream(
+            {
+              async pull(controller) {
+                try {
+                  const { done: eof, value } = await reader.read();
+                  if (eof) {
+                    end();
+                    controller.close();
+                  } else {
+                    controller.enqueue(value);
+                  }
+                } catch (e) {
                   end();
-                  controller.close();
-                } else {
-                  controller.enqueue(value);
+                  controller.error(e);
                 }
-              } catch (e) {
+              },
+              cancel(reason) {
                 end();
-                controller.error(e);
-              }
+                return reader.cancel(reason);
+              },
             },
-            cancel(reason) {
-              end();
-              return reader.cancel(reason);
-            },
-          },
-          { highWaterMark: 0 },
+            { highWaterMark: 0 },
+          ),
+          init,
         );
-        return new Response(stream, init);
       }
     } catch (e) {
       done();
@@ -601,22 +771,29 @@
   async function handle(event) {
     const request = event.request;
     try {
-      await boot();
+      await refreshControl(!controlAt);
       refreshControl(false);
       if (killed) return fetch(request);
-      let member = null;
-      try {
-        member = await pool._load();
-      } catch (e) {
-        if (e.code !== 'not_enrolled') throw e;
+      const found = await findRelay(event);
+      if (found.unenrolled) {
+        // No grant in this browser: the worker is of no use here; the network answers with the shell.
+        event.waitUntil(leave());
+        return fetch(request);
       }
-      if (!member) {
-        // No grant in this browser: a navigation gets the shell from the provider (the
-        // network), anything else has no business yet.
-        if (request.mode === 'navigate') return fetch(request);
-        throw new E('not_enrolled', 'this browser holds no grant for the channel');
+      if (!found.relay) {
+        if (request.mode === 'navigate' && request.destination === 'document') {
+          const before = boots.get(request.url);
+          if (before && Date.now() - before.at < BOOT_WINDOW_MS && before.n >= 2) {
+            boots.delete(request.url);
+            throw new CtError('keys_unavailable', 'no page could open the key origin for this address');
+          }
+          if (boots.size >= BOOT_MAX) boots.delete(boots.keys().next().value);
+          boots.set(request.url, { site: before ? before.site : await siteOfEvent(event), at: Date.now(), n: before && Date.now() - before.at < BOOT_WINDOW_MS ? before.n + 1 : 1 });
+          return bootstrapPage();
+        }
+        throw new CtError('keys_unavailable', 'no page of the application has the key origin open');
       }
-      return await tunnel(event);
+      return await tunnel(event, found.relay, found.keys);
     } catch (e) {
       return failure(request, e);
     }

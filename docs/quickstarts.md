@@ -349,3 +349,46 @@ closes the listener and exits with status 77; with `CT_CHANNEL_FORWARD_ON_GRANT_
 keeps the port bound instead and closes every new connection with a log line. See
 [exit status 77](channel.md#when-this-members-own-grant-ends-exit-status-77-308). Do not rely on
 revoking a grant to stop a running forward (see the note at the top).
+
+---
+
+## 5. A web application for browsers (`expose --web`, ct-wrap)
+
+**Status:** candidate (`0.9.0-ctwrap.rc.N`); the browser tests in `wasm/tests` run Chromium, Firefox and WebKit against it.
+
+**Result:** a member opens one link in any current browser, with nothing installed, and uses the web
+application as usual. Every request goes through the end-to-end protected channel; the provider's
+agent is its far end and the application never listens outside it.
+
+**What the provider needs:** two names for the one entrance, both with DNS and a certificate (a wildcard
+`*.example.org` covers both): the application's host `app.example.org` and a sibling `app-keys.example.org`
+(first label plus `-keys`). The sibling holds the member's keys in the browser, apart from the application's
+own scripts: a script of the application (a cross-site-scripting hole, a third-party library) can use the
+open session while the page is open, and cannot read the keys, the cookies the application set (HttpOnly ones
+included) or the grant, cannot keep access after the page is closed and cannot delete the keys.
+
+```bash
+ct-agent expose --web 8080 --web-listen 127.0.0.1:8443 --web-origin https://app.example.org \
+    --web-tls-cert fullchain.pem --web-tls-key privkey.pem
+```
+
+It prints the member's link, `https://app.example.org/#<code>`, and a code on standard output. Another
+name for the key origin: `--web-keys-host HOST`. A host that has no such sibling (an address, a single label)
+is refused.
+
+**The member:** opens the link once. The code is in the fragment, which no server sees; the page hands it to
+the key origin and removes it from the address bar. After that the application's address works in every tab.
+
+- Third-party storage blocked, or frames from other hosts blocked by an extension: the page says the keys
+  could not be reached. Allow `app-keys.example.org` (the key origin) for `app.example.org`.
+- *Sign out and delete this browser's keys* on the status page (`/.ct-wrap/`) opens the key origin's own page in
+  a new tab; one click there deletes the keys. In Safari (WebKit) the page cannot reach the store the framed key
+  origin uses: clear the website data of `app-keys.example.org` there, or ask the provider for the kill switch
+  (`expose web off`), which deletes it from inside.
+- A browser that was set up with an earlier candidate is reset once and asks for a new invitation.
+
+**Limits:** WebSockets of the application are not carried (a service worker cannot intercept them). The
+application's own Content-Security-Policy must allow the script `/.ct-wrap/relay.js` of its own origin and a
+frame of the key origin; otherwise the page says so (`csp_incompatible`) instead of loosening the policy.
+Design, trust boundaries and the tests: [wrap-key-origin.md](wrap-key-origin.md).
+

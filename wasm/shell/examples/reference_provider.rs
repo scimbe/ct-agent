@@ -18,7 +18,7 @@
 //! `--public-url` is the address browsers use when something sits in front of `--listen`.
 //!
 //! The admin port is the test's handle: `POST /invite` (a new invite code), `POST /kill`,
-//! `POST /unkill`, `POST /drop` (close every tunnel socket), `POST /revoke` (end all
+//! `POST /unkill`, `POST /drop` (close every tunnel socket), `GET /sockets` (how many are open), `POST /revoke` (end all
 //! memberships), `GET /sessions` (handshake hashes of established sessions, one per line).
 
 use std::collections::{HashMap, HashSet};
@@ -553,8 +553,10 @@ async fn admin(provider: Arc<Provider>, mut stream: TcpStream) {
             senders.iter().for_each(|s| {
                 let _ = s.send(true);
             });
-            format!("{}", senders.len())
+            format!("{}", senders.iter().filter(|s| s.receiver_count() > 0).count())
         }
+        // The tunnel sockets that are open now (a socket that ended is not counted).
+        ("GET", "/sockets") => format!("{}", provider.state.lock().unwrap().drop.iter().filter(|s| s.receiver_count() > 0).count()),
         ("POST", "/revoke") => {
             let mut state = provider.state.lock().unwrap();
             let members: Vec<_> = state.members.iter().copied().collect();

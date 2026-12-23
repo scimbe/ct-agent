@@ -5,14 +5,15 @@
 //! module and the service worker. That makes the provider -- not the edge operator -- the one
 //! party that can change the client, which is the trust model of the browser path.
 //!
-//! This crate is that delivery as a function: [`Delivery::respond`] maps a request line to a
-//! complete response or to one of the four calls only the agent can answer
-//! ([`ProviderCall`]). It owns no socket. The agent strand integrates it like this:
+//! This crate is that delivery as a function: [`Delivery::respond`] maps a request (method, path,
+//! and what the provider knows of it) to a complete response or to one of the four calls only the
+//! agent can answer ([`ProviderCall`]). It owns no socket. The agent strand integrates it like this:
 //!
 //! ```text
-//! match delivery.respond(method, path, is_navigation(accept, sec_fetch_mode)) {
+//! let place = keyhost::place_of(&names, host)?;   // which of the two names was asked: the application or the key origin
+//! match delivery.respond(&place, &Req { method, path, navigation, if_none_match }) {
 //!     Outcome::Response(r)                  => write r.status, r.headers, r.body
-//!     Outcome::Provider(ProviderCall::Socket)  => WebSocket upgrade, then e2e_respond + forward accept
+//!     Outcome::Provider(ProviderCall::Socket)  => WebSocket upgrade (Origin: the key origin), then e2e_respond + forward accept
 //!     Outcome::Provider(ProviderCall::Channel) => 200, body = descriptor.encode()
 //!     Outcome::Provider(ProviderCall::Invitation { seed_commit }) => 200, body = signed invitation
 //!     Outcome::Provider(ProviderCall::Redeem)  => POST body = RedeemRequest; 200, body = grant v2
@@ -21,20 +22,31 @@
 //!
 //! and adds [`provider_headers`] to its own four answers.
 //!
+//! ## Two origins
+//!
+//! One listener serves two names (docs/wrap-key-origin.md). The application's host delivers the page,
+//! the service worker and the relay script, and holds no keys. The key origin -- a sibling host,
+//! first label plus `-keys` -- delivers the page that holds them (`k.html`, `k.js`, the wasm module
+//! and its glue) and answers the four provider calls; it is framed, hidden, by the application's
+//! pages and by nothing else (`frame-ancestors`). The Host header decides ([`keyhost::place_of`]).
+//!
 //! ## What is checked when
 //!
 //! [`Bundle::load`] reads `manifest.json` and every file it names and compares each file's
 //! SHA-256 with the manifest; with [`Trust::Signed`] it first verifies the hybrid signature
 //! (`manifest.sig`) over the manifest bytes with the pinned key. A bundle that fails is not
 //! served: there is no partial mode. The browser repeats the check from the other end -- the
-//! page names its scripts with SRI, the scripts name the wasm module and the worker by hash.
+//! pages name their scripts with SRI, the scripts name the wasm module and the worker by hash --
+//! and the key origin checks the signed manifest against the files it was delivered, at
+//! enrolment and at every start with a member.
 //!
 //! ## Kill switch
 //!
 //! [`Settings::kill`] turns every answer into "leave": the control document tells a running
-//! worker to delete its keys and unregister, the worker script is replaced by one that does
-//! only that (for a worker too broken to ask), every response carries
-//! `Clear-Site-Data: "storage"`, and the four provider calls are refused.
+//! worker to unregister, the worker script is replaced by one that does only that (for a worker
+//! too broken to ask), every response carries `Clear-Site-Data: "storage"`, and the four provider
+//! calls are refused. The key origin deletes its own database when it sees it (it polls the same
+//! document, and the kill page frames it: no browser needs to support `Clear-Site-Data` for that).
 
 #![cfg_attr(
     not(test),
