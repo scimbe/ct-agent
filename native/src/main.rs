@@ -1516,10 +1516,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // control plane's published /pki/ca (#11 C2) — self-serve cross-host, no
     // out-of-band copy. Otherwise wait for it on the shared-volume path.
     let edge_cert = if let Some(url) = ct_agent::envflag::env_value_nonempty("CT_AGENT_EDGE_CERT_URL") {
-        let der = ct_control_plane::client::ControlPlaneClient::new(url.clone())
-            .fetch_edge_cert()
+        // F22: the trust root is fetched here, not by the control-plane client: https only (loopback
+        // and the lab opt-out excepted), no leaving the origin, a size cap, a parse check and an
+        // optional SHA-256 pin. See edge_cert.rs.
+        let der = ct_agent::edge_cert::fetch(&url)
             .await
-            .map_err(|e| format!("ct-agent: fetch edge cert from {url}: {e:?}"))?;
+            .map_err(|e| format!("ct-agent: fetch edge cert from {url}: {e}"))?;
         eprintln!(
             "ct-agent: fetched edge cert from {url} ({} bytes)",
             der.len()
