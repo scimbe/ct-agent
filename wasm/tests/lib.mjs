@@ -11,6 +11,15 @@ import path from 'node:path';
 
 export const here = path.dirname(fileURLToPath(import.meta.url));
 
+// The two names of the application. Both stacks serve the application's host and the key origin on
+// one listener and tell them apart by Host. `sibling` (the default, what a deployment has): the key
+// origin is a sibling host of the same site. `cross`: it is on another site, so that a browser with
+// partitioned third-party storage keeps the framed store apart from the top-level one.
+export const LAYOUTS = {
+  sibling: { app: 'app.t.localhost', keys: 'app-keys.t.localhost', sibling: 'evil.t.localhost', foreign: 'foreign.localhost' },
+  cross: { app: 'app.localhost', keys: 'app-keys.localhost', sibling: 'evil.localhost', foreign: 'foreign.localhost' },
+};
+
 export function freePort() {
   return new Promise((resolve, reject) => {
     const server = createServer();
@@ -76,7 +85,8 @@ async function startAgentStack(options) {
   // one on the application's leg keep what they carry.
   const front = await recorder(port);
   const back = options.record ? await recorder(appPort) : null;
-  const origin = (options.tls ? 'https' : 'http') + '://127.0.0.1:' + front.port;
+  const names = LAYOUTS[options.layout || 'sibling'];
+  const origin = (options.tls ? 'https' : 'http') + '://' + names.app + ':' + front.port;
   let child = null;
   let build = null;
   // `expose run`, up when it has said where its browser entrance listens.
@@ -113,9 +123,10 @@ async function startAgentStack(options) {
       '--web-bundle', bundle, '--web-grant-valid', String(options.grantSecs || 900) + 's'];
     if (options.scriptCookies) init.push('--web-script-cookies');
     if (options.signedBy) init.push('--web-signed-by', options.signedBy);
-    // Behind the relay the entrance cannot know its public address by itself when it speaks
-    // TLS: the origin is said.
-    if (options.tls) init.push('--web-tls-cert', options.tls.cert, '--web-tls-key', options.tls.key, '--web-origin', origin);
+    // Behind the relay the entrance cannot know its public address by itself: the origin is said,
+    // and with it the key origin's name (its first label plus -keys).
+    init.push('--web-origin', origin);
+    if (options.tls) init.push('--web-tls-cert', options.tls.cert, '--web-tls-key', options.tls.key);
     const described = await run(init);
     await Promise.all([app.ready, launch()]);
     const events = () => {
@@ -128,7 +139,10 @@ async function startAgentStack(options) {
     };
     return {
       origin,
-      host: '127.0.0.1:' + front.port,
+      host: names.app + ':' + front.port,
+      names,
+      keysOrigin: origin.replace('//' + names.app, '//' + names.keys),
+      keysHost: names.keys + ':' + front.port,
       log,
       front,
       back,
@@ -182,7 +196,8 @@ export async function startStack(options = {}) {
     '--bundle', bundle, '--grant-secs', String(options.grantSecs || 900)];
   if (options.scriptCookies) args.push('--script-cookies');
   if (options.signedBy) args.push('--signed-by', options.signedBy);
-  if (front) args.push('--public-url', 'http://127.0.0.1:' + publicPort);
+  const names = LAYOUTS[options.layout || 'sibling'];
+  args.push('--public-url', 'http://' + names.app + ':' + publicPort);
   const prov = start(provider, args, log);
   const stop = () => {
     app.child.kill('SIGKILL');
@@ -202,7 +217,7 @@ export async function startStack(options = {}) {
   // The exits from here on are the test's own doing.
   app.ready.catch(() => {});
   prov.ready.catch(() => {});
-  const origin = 'http://127.0.0.1:' + publicPort;
+  const origin = 'http://' + names.app + ':' + publicPort;
   const admin = async (method, what) => {
     const response = await fetch('http://127.0.0.1:' + adminPort + what, { method });
     if (!response.ok) throw new Error('admin ' + what + ': ' + response.status);
@@ -210,7 +225,10 @@ export async function startStack(options = {}) {
   };
   return {
     origin,
-    host: '127.0.0.1:' + publicPort,
+    host: names.app + ':' + publicPort,
+    names,
+    keysOrigin: origin.replace('//' + names.app, '//' + names.keys),
+    keysHost: names.keys + ':' + publicPort,
     log,
     front,
     back,

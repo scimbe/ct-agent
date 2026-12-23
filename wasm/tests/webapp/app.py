@@ -85,6 +85,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, js, "text/javascript")
         if url.path == "/headers":
             return self.send(200, json.dumps({k.lower(): v for k, v in self.headers.items()}), "application/json")
+        if url.path == "/sets":
+            # Everything an application may put in an answer that a page of the application must never be handed
+            # back by the key origin: cookies (HttpOnly or not), their legacy form, credentials.
+            return self.send(
+                200,
+                "sets",
+                "text/plain",
+                [
+                    ("Set-Cookie", "hidden=top-secret-cookie; Path=/; HttpOnly"),
+                    ("Set-Cookie", "seen=visible-cookie; Path=/"),
+                    ("Set-Cookie2", "legacy=old; Path=/"),
+                    ("Authorization", "Bearer app-secret-token"),
+                    ("Proxy-Authorization", "Basic cHJveHk6c2VjcmV0"),
+                    ("X-Plain", "stays"),
+                ],
+            )
         if url.path == "/clear-site-data":
             # An application's logout that asks the browser to drop its storage.
             return self.send(200, "cleared", "text/plain", headers=[("Clear-Site-Data", '"storage", "cache"')])

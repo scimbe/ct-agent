@@ -735,18 +735,25 @@
     },
 
     // member: { channel, descriptor, grant, identity (WrapIdentity), grantSince }
-    async saveMember(member) {
+    // options.ifAbsent: write only if there is no member yet (otherwise 'already_enrolled'); the
+    // check and the write are one transaction, so two enrolments cannot both succeed.
+    async saveMember(member, options) {
       const secret = member.identity.secretBytes();
       try {
         const sealed = await this.seal(STATE_AAD + ' ' + hex(member.channel), secret);
-        await this.put('member', {
+        const record = {
           v: 1,
           channel: u8(member.channel),
           descriptor: u8(member.descriptor),
           grant: u8(member.grant),
           grantSince: member.grantSince || nowSecs(),
           identity: sealed,
-        });
+        };
+        if (options && options.ifAbsent) {
+          if (!(await this.putIfAbsent('member', record))) throw new CtWrapError('already_enrolled', 'this browser holds a member already');
+        } else {
+          await this.put('member', record);
+        }
       } finally {
         secret.fill(0);
       }
@@ -881,6 +888,7 @@
   //   options.base: the provider's ct-wrap path, default '/.ct-wrap/'
   //   options.shell: { expect, files } for verifyShell. The code is redeemed only at a
   //     provider whose shell the operator of the code's channel signed.
+  //   options.ifAbsent: never replace a member that is stored already (see Store.saveMember).
   async function enroll(code, options) {
     const w = wasm();
     const base = (options && options.base) || '/.ct-wrap/';
@@ -908,7 +916,7 @@
         body: request,
       });
       const expiresAt = w.wrapVerifyGrant(identity, channel, descriptor, grant, nowSecs());
-      await Store.saveMember({ channel, descriptor, grant, identity, grantSince: nowSecs() });
+      await Store.saveMember({ channel, descriptor, grant, identity, grantSince: nowSecs() }, { ifAbsent: !!(options && options.ifAbsent) });
       return { channel, fingerprint, expiresAt };
     } catch (e) {
       throw coded(e);
@@ -1017,13 +1025,33 @@
       const now = nowSecs();
       const half = member.grantSince + (expiresAt - member.grantSince) / 2;
       if (now < half || now < (this._renewAfter || 0)) return;
+      // Several contexts (tabs of one origin) share one stored member: one of them renews, the
+      // others find the renewed grant in the store afterwards (Web Lock, where there is one).
+      const renew = async () => {
+        const record = await Store.get('member');
+        if (record && record.v === 1) {
+          let stored = 0;
+          try {
+            stored = wasm().wrapGrantClaims(record.grant).expiresAt;
+          } catch (_) {
+            // unreadable: renew
+          }
+          if (stored > expiresAt) {
+            member.grant = record.grant;
+            member.grantSince = record.grantSince;
+            return;
+          }
+        }
+        const grant = await session.renewGrant(member);
+        member.grant = grant;
+        member.grantSince = nowSecs();
+        await Store.saveGrant(grant);
+        if (this.onGrant) this.onGrant(wasm().wrapGrantClaims(grant).expiresAt);
+      };
       this._renewing = (async () => {
         try {
-          const grant = await session.renewGrant(member);
-          member.grant = grant;
-          member.grantSince = nowSecs();
-          await Store.saveGrant(grant);
-          if (this.onGrant) this.onGrant(wasm().wrapGrantClaims(grant).expiresAt);
+          if (typeof navigator !== 'undefined' && navigator.locks) await navigator.locks.request('ct-wrap-grant', renew);
+          else await renew();
         } catch (e) {
           // The accept side may not offer renewal, or membership has ended. The current
           // grant stays valid until it expires; try again later, not on every request.

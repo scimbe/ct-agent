@@ -4,14 +4,18 @@
 # provider: the reference provider of the shell crate, and the product, `ct-agent expose
 # --web` (plus agent.mjs, which tests what only the product has).
 #
-#   wasm/tests/run.sh [interop|browser|all]      default: all
+#   wasm/tests/run.sh [interop|browser|keys|all]      default: all
 #
 #   CT_WRAP_PROVIDERS="reference agent"   which providers (default: both)
 #   CT_WRAP_AGENT=/path/to/ct-agent       use this binary as the product instead of building one
+#   CT_WRAP_BROWSERS="chromium firefox webkit"   browsers for the suites that run in several (default: chromium)
 #
 # Needs: the Rust toolchain with wasm32-unknown-unknown, wasm-bindgen (see ../web/build.sh),
 # node >= 22, python3, and for the browser test the Chromium of the pinned playwright-core
-# (npx playwright-core install chromium). Every process it starts is bound to 127.0.0.1 on a
+# (npx playwright-core install chromium; firefox and webkit for CT_WRAP_BROWSERS). The tests use the
+# names app.t.localhost, app-keys.t.localhost, evil.t.localhost, app.localhost, app-keys.localhost and
+# foreign.localhost: Chromium and Firefox resolve *.localhost themselves, where a resolver does not
+# (WebKit on Linux) they must map to 127.0.0.1 (/etc/hosts, docker --add-host). Every process it starts is bound to 127.0.0.1 on a
 # free port, runs under a timeout and is killed when the test ends.
 set -euo pipefail
 
@@ -53,6 +57,9 @@ for provider in $providers; do
   echo "== provider: $provider"
   if [ "$what" = interop ] || [ "$what" = all ]; then
     timeout 600 node --test --test-reporter=spec interop.mjs || status=1
+  fi
+  if [ "$what" = keys ] || [ "$what" = all ]; then
+    timeout 900 node --test --test-reporter=spec keys.mjs || status=1
   fi
   if [ "$what" = browser ] || [ "$what" = all ]; then
     timeout 1200 node --test --test-reporter=spec browser.mjs || status=1
