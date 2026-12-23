@@ -971,6 +971,38 @@ where
     Ok(buf[..n].to_vec())
 }
 
+/// The opening of an HTTP request through the gate (F2): the first Noise message, and -- when it
+/// does not hold the whole head yet (a client that writes the request line and the headers in
+/// separate writes, or a head spread over several Noise messages) -- more messages until the
+/// `\r\n\r\n` terminator, at most [`local_auth::MAX_HEADER_BYTES`] bytes and
+/// [`local_auth::HEADER_READ_TIMEOUT`] long. Whatever was read is returned in order (it is
+/// forwarded to the Origin on success); a head that never completes is simply what the
+/// credential check then rejects, as before.
+async fn read_gate_head<R>(
+    transport: &mut snow::TransportState,
+    recv: &mut R,
+) -> Result<Vec<u8>, BoxError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut head = read_gate_message(transport, recv).await?;
+    let terminated = |b: &[u8]| b.windows(4).any(|w| w == b"\r\n\r\n");
+    if terminated(&head) || head.len() >= local_auth::MAX_HEADER_BYTES {
+        return Ok(head);
+    }
+    let more = async {
+        while !terminated(&head) && head.len() < local_auth::MAX_HEADER_BYTES {
+            let next = read_gate_message(transport, recv).await?;
+            head.extend_from_slice(&next);
+        }
+        Ok::<(), BoxError>(())
+    };
+    // A timeout, or the peer closing or sending garbage mid-head, is not an error here: the
+    // credential check judges what was read.
+    let _ = tokio::time::timeout(local_auth::HEADER_READ_TIMEOUT, more).await;
+    Ok(head)
+}
+
 /// Run the local-auth credential gate (operator-directed hardening pass,
 /// [`local_auth`]) against an already-handshaken Mesh-Plane stream, BEFORE
 /// [`noise_pump`] takes over -- the gate needs to read/write its own Noise
@@ -1004,7 +1036,7 @@ where
     match gate.mode {
         local_auth::GateMode::Off => Ok(GateOutcome::Proceed(None)),
         local_auth::GateMode::Http => {
-            let plaintext = read_gate_message(transport, recv).await?;
+            let plaintext = read_gate_head(transport, recv).await?;
             if let Some((user, pass)) = local_auth::parse_basic_auth(&plaintext) {
                 return match gate.verify(&user, &pass) {
                     Ok(()) => Ok(GateOutcome::Proceed(Some(plaintext))),
@@ -4886,6 +4918,57 @@ mod tests {
             "a valid credential must let the origin be dialed"
         );
         rig.agent_task.await.unwrap().expect("gate passed, serving completed cleanly");
+    }
+
+    /// F2: a client that writes the request line and the headers in separate Noise messages, or
+    /// that spells the scheme `basic`, is judged on the whole head -- it used to get a 401 from
+    /// the first message alone. The whole head, in order, reaches the origin.
+    #[tokio::test]
+    async fn local_auth_http_gate_reads_a_head_in_pieces_and_takes_a_lowercase_scheme() {
+        let gate = gate_for_test("http", "agent", "s3cret");
+        let mut rig = setup_gate_test(gate).await;
+        let creds_b64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(b"agent:s3cret")
+        };
+        let pieces = [
+            "GET /pieces HTTP/1.1\r\nHost: x\r\n".to_string(),
+            format!("Authorization: basic {creds_b64}\r\n"),
+            "\r\n".to_string(),
+        ];
+        let mut buf = vec![0u8; 65535];
+        for piece in &pieces {
+            let n = rig.transport.write_message(piece.as_bytes(), &mut buf).unwrap();
+            rig.c_write.write_all(&frame(&buf[..n])).await.unwrap();
+        }
+        rig.c_write.shutdown().await.unwrap();
+        let mut tmp = vec![0u8; 65535];
+        let mut echoed = Vec::new();
+        while let Ok(ct) = read_frame(&mut rig.c_read).await {
+            let n = rig.transport.read_message(&ct, &mut tmp).unwrap();
+            echoed.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(echoed, pieces.concat().as_bytes(), "the whole head reached the origin, in order");
+        rig.agent_task.await.unwrap().expect("gate passed");
+    }
+
+    /// F2: a head that never ends is cut off at the byte bound and rejected, not buffered.
+    #[tokio::test]
+    async fn local_auth_http_gate_stops_reading_a_head_that_never_ends_at_the_bound() {
+        let gate = gate_for_test("http", "agent", "s3cret");
+        let mut rig = setup_gate_test(gate).await;
+        let mut buf = vec![0u8; 65535];
+        let chunk = format!("GET / HTTP/1.1\r\nX-Pad: {}\r\n", "a".repeat(3000));
+        for _ in 0..4 {
+            let n = rig.transport.write_message(chunk.as_bytes(), &mut buf).unwrap();
+            rig.c_write.write_all(&frame(&buf[..n])).await.unwrap();
+        }
+        let mut tmp = vec![0u8; 65535];
+        let resp_ct = read_frame(&mut rig.c_read).await.unwrap();
+        let n = rig.transport.read_message(&resp_ct, &mut tmp).unwrap();
+        assert!(String::from_utf8_lossy(&tmp[..n]).starts_with("HTTP/1.1 401"));
+        assert!(rig.agent_task.await.unwrap().is_err());
+        assert!(!rig.origin_dialed.load(std::sync::atomic::Ordering::SeqCst), "origin never dialed");
     }
 
     #[tokio::test]
