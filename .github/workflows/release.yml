@@ -20,6 +20,10 @@ on:
       tag:
         description: "Existing tag to (re)build assets for"
         required: true
+      replace_assets:
+        description: "Backfill only: REPLACE assets of an already published release that have the same name (default: add missing ones, never overwrite)"
+        type: boolean
+        default: false
 
 # On a tag push `inputs.tag` is empty and this falls back to the pushed tag.
 env:
@@ -334,12 +338,22 @@ jobs:
     # no release. The Ed25519 manifest of the sign job stays as it is, for the agents that
     # know only that one.
     #
-    # The signer is the release's own ct-agent-linux-x86_64 (`release-manifest sign`): no tool
-    # on the runner image signs ML-DSA-65. That is project code running next to a signing
-    # key, which the sign job above avoids -- so this is a job of its own, and the only
-    # secret it can read is CT_RELEASE_HYBRID_KEY; CT_RELEASE_SIGNING_KEY is never in its
-    # environment. It holds no write token. The binary it runs was built from the tagged
-    # commit by a leg without secrets; what it signs is hashed by publish again without it.
+    # The signer is a ct-agent that is ALREADY RELEASED, pinned below by version and SHA-256
+    # (`release-manifest sign`: no tool on the runner image signs ML-DSA-65). It is not the
+    # binary this run built: code that runs inside `cargo build` (a dependency's build.rs or
+    # proc-macro) must never hold a signing key, and the old design handed CT_RELEASE_HYBRID_KEY
+    # to exactly that binary -- which the later `verify --pinned` by the same binary could not
+    # catch. Now the key is in the environment of the pinned signer only, which runs in a network
+    # namespace of its own (no network), in a step of its own; the manifest it wrote is then
+    # checked by scripts/ct-release-verify.py (Python standard library, an independent
+    # implementation, run without the secret) against native/release-keys/hybrid.pub. This job
+    # holds no write token and does not read the build legs' binaries as anything but data to
+    # hash. What it signs is hashed by publish again without it.
+    #
+    # Moving the signer to a newer release: pick a release that was published by this workflow,
+    # take the SHA-256 from its signed release-manifest.hybrid (not from the download), check
+    #   python3 scripts/ct-release-verify.py release-manifest.hybrid release-manifest.hybrid.sig <hybrid.pub key>
+    # and change SIGNER_TAG and SIGNER_SHA256 together, in a pull request a CODEOWNER reviews.
     #
     # Fail closed, before anything is published (publish needs this job):
     #   * the build pins a hybrid key and CT_RELEASE_HYBRID_KEY is not set   -> error
@@ -353,25 +367,47 @@ jobs:
     needs: [version-matches-tag, build]
     runs-on: ubuntu-22.04
     environment: release
-    permissions: {}
+    permissions:
+      contents: read
+    env:
+      # v0.9.0-ctwrap.rc.3, ct-agent-linux-x86_64: the digest of the downloaded file, of its
+      # published .sha256, and of its entry in that release's signed hybrid manifest agree.
+      SIGNER_TAG: v0.9.0-ctwrap.rc.3
+      SIGNER_SHA256: 8204a20d518034f783e45dc7ea9e7f932ae5f169e19729e70938acb2ec8fa60b
     steps:
-      - name: Collect the build legs' binaries
+      - name: Collect the build legs' binaries (data to be hashed, never run)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: ct-agent-*
           path: dist
           merge-multiple: true
 
+      - name: Check out the tagged commit (the pinned key and the independent verifier)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.version-matches-tag.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            native/release-keys
+
       - name: Does this build pin a hybrid release key?
         id: pinned
         run: |
-          install -m 0755 dist/ct-agent-linux-x86_64 "$RUNNER_TEMP/ct-agent"
-          # Builds from before the hybrid manifest do not know the subcommand: no key pinned.
-          n="$("$RUNNER_TEMP/ct-agent" release-manifest pinned 2>/dev/null | grep -Ec '^[0-9a-f]{64}$' || true)"
+          # The same rule as native/src/self_update.rs: one hex key per non-comment line.
+          n="$(grep -Ec '^[0-9a-f]{3970}$' native/release-keys/hybrid.pub || true)"
           echo "pinned hybrid release keys: $n"
           echo "count=$n" >> "$GITHUB_OUTPUT"
 
-      - name: Sign release-manifest.hybrid and verify it against the pinned key
+      - name: Fetch the pinned signer (a released ct-agent, not this run's build)
+        if: steps.pinned.outputs.count != '0'
+        run: |
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/ct-agent-signer" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$SIGNER_TAG/ct-agent-linux-x86_64"
+          echo "$SIGNER_SHA256  $RUNNER_TEMP/ct-agent-signer" | sha256sum -c -
+          chmod 0755 "$RUNNER_TEMP/ct-agent-signer"
+
+      - name: Sign release-manifest.hybrid (the only step that has the key)
         if: steps.pinned.outputs.count != '0'
         env:
           CT_RELEASE_HYBRID_KEY: ${{ secrets.CT_RELEASE_HYBRID_KEY }}
@@ -381,14 +417,39 @@ jobs:
             exit 1
           fi
           mkdir -p meta
-          "$RUNNER_TEMP/ct-agent" release-manifest sign --key-env CT_RELEASE_HYBRID_KEY \
+          # No network for the process that can read the key: a network namespace of its own with
+          # no interface up. The key is passed through sudo by name only; fail closed if the
+          # runner cannot give the signer such a namespace.
+          sudo unshare --net true || { echo "::error::cannot create a network namespace for the signer; nothing is signed"; exit 1; }
+          sudo --preserve-env=CT_RELEASE_HYBRID_KEY unshare --net -- "$RUNNER_TEMP/ct-agent-signer" release-manifest sign --key-env CT_RELEASE_HYBRID_KEY \
             --version "${RELEASE_TAG#v}" --out meta/release-manifest.hybrid dist/*
-          unset CT_RELEASE_HYBRID_KEY
-          # Both signatures, every listed digest and size, against the key the binaries pin.
-          if ! "$RUNNER_TEMP/ct-agent" release-manifest verify --pinned meta/release-manifest.hybrid dist/*; then
+
+      - name: Verify the manifest independently, without the key
+        if: steps.pinned.outputs.count != '0'
+        run: |
+          keys="$(grep -E '^[0-9a-f]{3970}$' native/release-keys/hybrid.pub)"
+          # shellcheck disable=SC2086
+          if ! python3 -I scripts/ct-release-verify.py meta/release-manifest.hybrid meta/release-manifest.hybrid.sig $keys; then
             echo "::error::the manifest signed with CT_RELEASE_HYBRID_KEY does not verify against the key pinned in native/release-keys/hybrid.pub -- nothing is published"
             exit 1
           fi
+          # Every file of this run, with the size and digest the manifest states.
+          python3 -I - <<'PY'
+          import hashlib, os, sys
+          lines = open("meta/release-manifest.hybrid", encoding="utf-8").read().split("\n")
+          listed = {}
+          for line in lines[3:-1]:
+              word, digest, size, name = line.split(" ", 3)
+              listed[name] = (digest, int(size))
+          files = sorted(os.listdir("dist"))
+          if sorted(listed) != files:
+              sys.exit(f"manifest lists {sorted(listed)}, the build has {files}")
+          for n in files:
+              data = open(os.path.join("dist", n), "rb").read()
+              if listed[n] != (hashlib.sha256(data).hexdigest(), len(data)):
+                  sys.exit(f"{n}: the manifest does not state this file's digest and size")
+          print(f"{len(files)} files match the manifest")
+          PY
           cat meta/release-manifest.hybrid
 
       - name: Hand the hybrid manifest and its signature to publish
@@ -478,6 +539,7 @@ jobs:
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
+          REPLACE_ASSETS: ${{ inputs.replace_assets }}
         run: |
           # No checkout here, so gh is told the repo explicitly (v0.7.28 release run).
           R=(-R "$GITHUB_REPOSITORY")
@@ -495,12 +557,37 @@ jobs:
           elif [ "$CANDIDATE" != "false" ]; then
             echo "::error::cannot tell whether $RELEASE_TAG is a candidate ('$CANDIDATE')"; exit 1
           fi
-          # First run for a tag: a draft. Re-run / workflow_dispatch backfill of an
-          # existing release: replace its assets in place (--clobber).
+          # First run for a tag: a draft. A re-run or workflow_dispatch backfill of an existing
+          # release adds the assets that are missing and never overwrites one: a published
+          # release is what installers have verified against, so its files do not change under
+          # them. Replacing same-named assets of a PUBLISHED release is a separate, explicit
+          # decision: a dispatch with replace_assets=true (reviewer-gated like every run).
           if ! gh release view "$RELEASE_TAG" "${R[@]}" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" "${R[@]}" --draft --verify-tag --generate-notes "${CREATE[@]}"
           fi
-          gh release upload "$RELEASE_TAG" "${R[@]}" ./* --clobber
+          draft="$(gh release view "$RELEASE_TAG" "${R[@]}" --json isDraft -q .isDraft)"
+          if [ "$draft" = "true" ]; then
+            # A draft is ours to fill, and to refill after a failed run.
+            gh release upload "$RELEASE_TAG" "${R[@]}" ./* --clobber
+          elif [ "${REPLACE_ASSETS:-false}" = "true" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "::warning::replace_assets=true: replacing same-named assets of the PUBLISHED release $RELEASE_TAG"
+            gh release upload "$RELEASE_TAG" "${R[@]}" ./* --clobber
+          else
+            # Names that exist stay as they are; only a file with the SAME bytes is fine.
+            gh release view "$RELEASE_TAG" "${R[@]}" --json assets -q '.assets[].name' | sort > "$RUNNER_TEMP/existing"
+            for f in ./*; do
+              n="${f#./}"
+              if grep -qxF "$n" "$RUNNER_TEMP/existing"; then
+                gh release download "$RELEASE_TAG" "${R[@]}" --pattern "$n" --dir "$RUNNER_TEMP/have" --clobber
+                if ! cmp -s "$f" "$RUNNER_TEMP/have/$n"; then
+                  echo "::error::$RELEASE_TAG is published and its asset $n differs from this run's. It is not overwritten; dispatch with replace_assets=true to replace it on purpose."
+                  exit 1
+                fi
+              else
+                gh release upload "$RELEASE_TAG" "${R[@]}" "$f"
+              fi
+            done
+          fi
           # Only a draft is flipped public; an already published (possibly older)
           # release is left as it is, so a backfill never re-marks it "latest".
           if [ "$(gh release view "$RELEASE_TAG" "${R[@]}" --json isDraft -q .isDraft)" = "true" ]; then

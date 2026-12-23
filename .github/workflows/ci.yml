@@ -277,3 +277,9 @@ jobs:
         run: pwsh -File scripts/tests/test-setup-ps1-template.ps1
       - name: setup.ps1 sends the routing token in a header, not in the URL
         run: pwsh -File scripts/tests/test-setup-ps1-admission-poll.ps1
+      - name: setup.sh does not silently install an older release over a newer one
+        run: bash scripts/tests/test-setup-sh-rollback.sh
+      - name: setup.ps1 does not silently install an older release over a newer one
+        run: pwsh -File scripts/tests/test-setup-ps1-rollback.ps1
+      - name: release.yml signs with the pinned signer and never overwrites a published release
+        run: bash scripts/tests/test-release-workflow.sh

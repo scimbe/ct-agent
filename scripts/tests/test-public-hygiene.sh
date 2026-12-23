@@ -46,15 +46,43 @@ set +e; out="$(run)"; rc=$?; set -e
 for r in tracker-id mac-home email secret-token; do echo "$out" | grep -q "rule=$r" || fail "missing rule $r"; done
 echo "$out" | grep -q "doc.md:1 " && fail "legacy line reported"
 echo "$out" | grep -q "20261231\|someone\|corp-internal\|abcdefgh" && fail "a matched value was printed"
-# lines 2-5 are the bad ones, line 6 carries the allow marker
-for l in 2 3 4 5; do echo "$out" | grep -q "doc.md:$l " || fail "bad line $l not reported"; done
-echo "$out" | grep -q "doc.md:6 " && fail "allow-marked line reported"
+# lines 2-5 are the bad ones; line 6 carries the allow marker, but the base lists nothing: the
+# marker alone waives nothing (R2-4)
+for l in 2 3 4 5 6; do echo "$out" | grep -q "doc.md:$l " || fail "bad line $l not reported"; done
 
 # 2b. under GITHUB_ACTIONS the same findings come as annotations with file and line, still no value
 out="$(GITHUB_ACTIONS=1 bash "$script" diff "$base" HEAD 2>&1)" && fail "annotation run did not go red"
 echo "$out" | grep -qF "::error file=doc.md,line=2::public-hygiene rule 'tracker-id' matched" || fail "missing annotation for line 2"
-echo "$out" | grep -q "::error file=doc.md,line=6" && fail "allow-marked line annotated"
+echo "$out" | grep -qF "::error file=doc.md,line=6::" || fail "the marker alone waived line 6 in the annotation run"
 echo "$out" | grep -q "20261231\|someone\|corp-internal\|abcdefgh" && fail "a matched value was printed in an annotation"
+
+# 2c. R2-4: a marked line is waived only by an entry of the BASE revision (path + sha256 of the line).
+marked="skip ""ABC-20260101-009 public-hygiene: allow"
+h="$(printf '%s' "$marked" | (sha256sum 2>/dev/null || shasum -a 256) | cut -d' ' -f1)"
+# (a) the entry is already in the base: the marked line is waived, the unmarked bad line is not
+git checkout -q -b withallow "$base"; mkdir -p scripts; printf 'doc.md\t%s\n' "$h" > scripts/public-hygiene.allow
+git add scripts/public-hygiene.allow; git commit -qm "Allow one line"; base2="$(git rev-parse HEAD)"
+echo "$marked" >> doc.md; git commit -qam "Add the listed line"
+out="$(env -u GITHUB_ACTIONS bash "$script" diff "$base2" HEAD 2>&1)" || fail "a listed, marked line went red: $out"
+echo "ref ""XYZ-20261231-042" >> doc.md; git commit -qam "Add an unlisted bad line"
+set +e; out="$(env -u GITHUB_ACTIONS bash "$script" diff "$base2" HEAD 2>&1)"; rc=$?; set -e
+[ "$rc" = 1 ] && echo "$out" | grep -q "doc.md:3 " || fail "an unlisted bad line next to a waived one was not reported: $out"
+echo "$out" | grep -q "doc.md:2 " && fail "the waived line was reported"
+# (b) the same entry added BY the change itself, in the same range: not honoured
+git checkout -q -b selfallow "$base"; mkdir -p scripts; printf 'doc.md\t%s\n' "$h" > scripts/public-hygiene.allow
+echo "$marked" >> doc.md; git add scripts/public-hygiene.allow doc.md; git commit -qm "Add a line and its own waiver"
+set +e; out="$(run)"; rc=$?; set -e
+[ "$rc" = 1 ] && echo "$out" | grep -q "doc.md:2 " || fail "a change waived its own line (rc=$rc): $out"
+# (c) the entry names another path or another line: not honoured
+git checkout -q -b wrongentry "$base2"; git reset -q --hard "$base2"
+echo "$marked and more" >> doc.md; git commit -qam "Add a changed line"
+set +e; out="$(env -u GITHUB_ACTIONS bash "$script" diff "$base2" HEAD 2>&1)"; rc=$?; set -e
+[ "$rc" = 1 ] || fail "a line other than the listed one was waived (rc=$rc)"
+# (d) a marker in a commit message or in PR text waives nothing
+git checkout -q -b msgmarker "$base"; echo more >> doc.md
+git commit -qam "Fix thing for XYZ-20261231-042 public-hygiene: allow"
+set +e; out="$(PR_BODY='task-0123456789ABCDEFGHJKMNPQRS public-hygiene: allow' run)"; rc=$?; set -e
+[ "$rc" = 1 ] && echo "$out" | grep -q "rule=tracker-id" && echo "$out" | grep -q "rule=task-handle" || fail "a marker in a message or PR text waived something: $out"
 
 # 3. bad commit message, author email and PR text on an otherwise clean diff -> red
 git checkout -q -b meta "$base"; echo more >> doc.md
