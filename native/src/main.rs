@@ -1172,6 +1172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             std::process::exit(1);
         }
         ct_agent::channel_run::warn_peer_grant_check_off();
+        ct_agent::channel_run::warn_unauthenticated_broker();
         // SIGTERM/SIGINT end this process after a bounded drain, with status 0 unless the drain
         // cut a one-shot transfer -- without a handler, a container's PID 1 ignored SIGTERM and
         // every pod stop waited for SIGKILL -- and CT_CHANNEL_HEALTH_LISTEN serves /healthz and
