@@ -1,0 +1,222 @@
+//! scimbe/ct-agent#524: the agent fetches and renews its key binding from the control plane by
+//! itself, and stays harmless against one that does not offer that.
+//!
+//! The control plane here is a small mock that does what the real one does on the wire (checks
+//! the possession signature over its challenge, mints a binding with the issuer key), so these
+//! tests pin the agent's half: what it sends, what it writes, what it never does.
+
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use ct_agent::agent_key::{AgentKeyFiles, LoadedKey, ProofGate};
+use ct_agent::agent_key_enrol::{check_cp_url, cp_url_from_env_with, Enroller};
+use ct_common::agent_binding::{
+    enrol_challenge_check, enrol_challenge_mint, token_hash, verify_enrol, AgentBinding, EnrolPurpose, SignedAgentBinding, ENROL_CHALLENGE_LEN,
+};
+use ct_common::RoutingToken;
+use serde_json::{json, Value};
+
+const SECRET: [u8; 32] = [0x77; 32];
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn hex(b: &[u8]) -> String {
+    ct_common::hex::encode(b)
+}
+
+fn unhex<const N: usize>(s: &str) -> [u8; N] {
+    ct_common::hex::decode(s).unwrap().try_into().unwrap()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Issues bindings.
+    Offers,
+    /// An older control plane: no such route.
+    Old,
+    /// Answers every bind with 403 (the tunnel is bound to another key).
+    Refuses,
+}
+
+struct Cp {
+    url: String,
+    /// What the mock saw: (token header, body).
+    binds: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+#[derive(Clone)]
+struct Shared {
+    binds: Arc<Mutex<Vec<(String, Value)>>>,
+    challenges: Arc<Mutex<u32>>,
+    mode: Mode,
+    lifetime: u64,
+}
+
+fn issuer() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[0x51; 32])
+}
+
+async fn start_cp(mode: Mode, lifetime: u64) -> Cp {
+    let shared = Shared { binds: Arc::default(), challenges: Arc::default(), mode, lifetime };
+    let app = if mode == Mode::Old {
+        Router::new()
+    } else {
+        Router::new()
+            .route(
+                "/agent-key/challenge",
+                get(|State(s): State<Shared>| async move {
+                    *s.challenges.lock().unwrap() += 1;
+                    Json(json!({ "challenge": hex(&enrol_challenge_mint(&SECRET, now(), &[3; 16])) }))
+                }),
+            )
+            .route(
+                "/agent-key/bind",
+                post(|State(s): State<Shared>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    let tok = headers.get("x-ct-routing-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    s.binds.lock().unwrap().push((tok.clone(), body.clone()));
+                    if s.mode == Mode::Refuses {
+                        return (StatusCode::FORBIDDEN, Json(json!({"error": "refused"}))).into_response();
+                    }
+                    // What the real endpoint checks: a fresh challenge and the new key's own
+                    // signature over challenge, token hash, purpose and key.
+                    let challenge = unhex::<ENROL_CHALLENGE_LEN>(body["challenge"].as_str().unwrap());
+                    if !enrol_challenge_check(&SECRET, &challenge, now()) {
+                        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": "challenge"}))).into_response();
+                    }
+                    let token: [u8; 32] = unhex(&tok);
+                    let pubkey: [u8; 32] = unhex(body["pubkey"].as_str().unwrap());
+                    let sig: [u8; 64] = unhex(body["signature"].as_str().unwrap());
+                    if !verify_enrol(&pubkey, &challenge, &token_hash(&token), EnrolPurpose::Bind, &pubkey, &sig) {
+                        return (StatusCode::FORBIDDEN, Json(json!({"error": "refused"}))).into_response();
+                    }
+                    let issued_at = now();
+                    let signed = SignedAgentBinding::mint(
+                        &issuer(),
+                        AgentBinding {
+                            tunnel_id: "t1".into(),
+                            token_hash: token_hash(&token),
+                            agent_pubkey: pubkey,
+                            issued_at,
+                            expires_at: issued_at + s.lifetime,
+                        },
+                    );
+                    Json(json!({ "binding": hex(&signed.encode()), "issued_at": issued_at, "outcome": "created" })).into_response()
+                }),
+            )
+            .with_state(shared.clone())
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    Cp { url, binds: shared.binds }
+}
+
+fn files(dir: &tempfile::TempDir) -> AgentKeyFiles {
+    AgentKeyFiles::from_env_with(&|k| (k == "CT_AGENT_STATE_DIR").then(|| dir.path().display().to_string())).unwrap().unwrap()
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap()
+}
+
+fn token() -> RoutingToken {
+    RoutingToken([0x42; 32])
+}
+
+#[tokio::test]
+async fn a_first_run_creates_a_key_gets_a_binding_and_installs_it_for_the_next_registration() {
+    let cp = start_cp(Mode::Offers, 14 * 24 * 3600).await;
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(&dir);
+    let gate = ProofGate::new(Some(files.clone()));
+    assert!(LoadedKey::load(&files, &token(), now()).is_err(), "nothing yet");
+    let wait = Enroller::default().step(&client(), &cp.url, &files, &token(), &gate).await;
+    let key = LoadedKey::load(&files, &token(), now()).expect("key and binding are in place and valid for this token");
+    assert!(key.expires_at() > now() + 13 * 24 * 3600);
+    assert_eq!(wait, ct_agent::agent_key_enrol::CHECK_EVERY);
+    // The token went in the header, never in the URL or the body; the key signed for itself.
+    let binds = cp.binds.lock().unwrap();
+    assert_eq!(binds.len(), 1);
+    assert_eq!(binds[0].0, hex(&token().0));
+    assert!(!binds[0].1.to_string().contains(&hex(&token().0)));
+}
+
+#[tokio::test]
+async fn an_older_control_plane_is_a_quiet_no_op_that_leaves_no_key_behind() {
+    let cp = start_cp(Mode::Old, 3600).await;
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(&dir);
+    let gate = ProofGate::new(Some(files.clone()));
+    let wait = Enroller::default().step(&client(), &cp.url, &files, &token(), &gate).await;
+    assert!(wait >= std::time::Duration::from_secs(3600), "asked again rarely: {wait:?}");
+    assert!(!files.key.exists() && !files.binding.exists(), "a control plane that does not offer it must not cost a key file");
+}
+
+#[tokio::test]
+async fn a_control_plane_that_is_down_changes_nothing_and_retries_soon() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(&dir);
+    let gate = ProofGate::new(Some(files.clone()));
+    // A binding that works now stays untouched.
+    let cp = start_cp(Mode::Offers, 14 * 24 * 3600).await;
+    Enroller::default().step(&client(), &cp.url, &files, &token(), &gate).await;
+    let before = std::fs::read(&files.binding).unwrap();
+    let wait = Enroller::default().step(&client(), "http://127.0.0.1:1", &files, &token(), &gate).await;
+    assert!(wait <= ct_agent::agent_key_enrol::CHECK_EVERY && wait >= std::time::Duration::from_secs(60), "{wait:?}");
+    assert_eq!(std::fs::read(&files.binding).unwrap(), before);
+    assert!(LoadedKey::load(&files, &token(), now()).is_ok());
+}
+
+#[tokio::test]
+async fn a_refusal_keeps_the_key_and_the_old_binding_and_waits_long() {
+    let ok = start_cp(Mode::Offers, 14 * 24 * 3600).await;
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(&dir);
+    let gate = ProofGate::new(Some(files.clone()));
+    Enroller::default().step(&client(), &ok.url, &files, &token(), &gate).await;
+    let before = std::fs::read(&files.binding).unwrap();
+    let refusing = start_cp(Mode::Refuses, 3600).await;
+    let wait = Enroller::default().step(&client(), &refusing.url, &files, &token(), &gate).await;
+    assert!(wait >= std::time::Duration::from_secs(1800), "{wait:?}");
+    assert_eq!(std::fs::read(&files.binding).unwrap(), before, "a refusal never deletes a working binding");
+}
+
+#[tokio::test]
+async fn a_binding_that_is_not_for_this_key_or_token_or_is_already_expired_is_not_installed() {
+    // Lifetime 0: expired the moment it is issued.
+    let cp = start_cp(Mode::Offers, 0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(&dir);
+    let gate = ProofGate::new(Some(files.clone()));
+    Enroller::default().step(&client(), &cp.url, &files, &token(), &gate).await;
+    assert!(!files.binding.exists(), "an expired binding is not written");
+}
+
+#[test]
+fn the_control_plane_address_must_be_https_or_this_machine() {
+    assert!(check_cp_url("https://cp.example.org/").is_ok());
+    assert_eq!(check_cp_url("https://cp.example.org/").unwrap(), "https://cp.example.org");
+    assert!(check_cp_url("http://127.0.0.1:8080").is_ok());
+    assert!(check_cp_url("http://localhost:8080").is_ok());
+    assert!(check_cp_url("http://cp.example.org").is_err(), "the routing token would travel in the clear");
+    assert!(check_cp_url("http://10.0.0.5").is_err());
+    assert!(check_cp_url("ftp://x").is_err());
+    assert!(check_cp_url("nonsense").is_err());
+}
+
+#[test]
+fn the_address_comes_from_cp_url_or_the_edge_cert_url_and_empty_means_none() {
+    let with = |pairs: &'static [(&'static str, &'static str)]| cp_url_from_env_with(&|k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()));
+    assert_eq!(with(&[]), None);
+    assert_eq!(with(&[("CT_AGENT_CP_URL", "  ")]), None);
+    assert_eq!(with(&[("CT_AGENT_EDGE_CERT_URL", "https://b")]).as_deref(), Some("https://b"));
+    assert_eq!(with(&[("CT_AGENT_CP_URL", "https://a"), ("CT_AGENT_EDGE_CERT_URL", "https://b")]).as_deref(), Some("https://a"));
+}

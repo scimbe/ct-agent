@@ -23,6 +23,7 @@ pub mod acme_client;
 pub mod acme_jws;
 pub mod acme_orchestrate;
 pub mod agent_key;
+pub mod agent_key_enrol;
 pub mod capability;
 pub mod channel;
 pub mod channel_run;

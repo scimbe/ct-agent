@@ -2392,6 +2392,16 @@ pub async fn run_agent(
     // otherwise; one gate for the whole run, so the loop and the pool's QUIC reprobe share the
     // memory of a failed proof.
     let proof_gate = Arc::new(crate::agent_key::ProofGate::new(config.agent_key.clone()));
+    // scimbe/ct-agent#524: fetch and renew the key binding in the background when a control
+    // plane address and a state directory are configured. Never touches a registration.
+    if let (Some(files), Some(url)) = (&config.agent_key, &config.agent_key_cp_url) {
+        match crate::agent_key_enrol::check_cp_url(url) {
+            Ok(url) => {
+                tokio::spawn(crate::agent_key_enrol::run(files.clone(), url, token.clone(), Arc::clone(&proof_gate)));
+            }
+            Err(why) => eprintln!("ct-agent: agent-key enrolment off: {why}"),
+        }
+    }
     let fallback_ctx = FallbackCtx {
         config: config.clone(),
         edge_cert: edge_cert.clone(),
@@ -8758,6 +8768,7 @@ mod tests {
             direct_require_token: false,
             origin_tls: crate::config::OriginTls::Passthrough,
             agent_key: None,
+            agent_key_cp_url: None,
         };
         let token_a = token.clone();
         let origin_priv = origin_kp.private;

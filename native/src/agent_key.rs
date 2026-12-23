@@ -148,7 +148,9 @@ pub struct LoadedKey {
 impl LoadedKey {
     /// Read and check the files against `token` at `now`.
     pub fn load(files: &AgentKeyFiles, token: &RoutingToken, now: u64) -> Result<LoadedKey, KeyProblem> {
-        if !files.explicit && !files.key.exists() {
+        // Defaults in the state directory: no key, or a key the binding for which has not
+        // arrived yet (enrolment creates the key first), is "not in use", not a problem.
+        if !files.explicit && !(files.key.exists() && files.binding.exists()) {
             return Err(KeyProblem::NoKeyFile);
         }
         let identity = AgentIdentity::load_secret_from(&files.key).map_err(|e| KeyProblem::Unreadable(format!("{}: {e}", files.key.display())))?;
@@ -174,6 +176,11 @@ impl LoadedKey {
 
     pub fn expires_at(&self) -> u64 {
         self.signed.binding.expires_at
+    }
+
+    /// `(issued_at, expires_at)`.
+    pub fn lifetime(&self) -> (u64, u64) {
+        (self.signed.binding.issued_at, self.signed.binding.expires_at)
     }
 
     /// `true` once less than a fifth of the binding's lifetime is left: time to renew.
@@ -293,6 +300,9 @@ pub enum RegisteredAs {
 pub struct ProofGate {
     files: Option<AgentKeyFiles>,
     state: Mutex<GateState>,
+    /// Set when an edge understood the proof and refused it: the binding may be stale (an owner's
+    /// reset), so the enrolment worker should look for a new one soon.
+    proof_refused: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -308,7 +318,7 @@ struct GateState {
 
 impl ProofGate {
     pub fn new(files: Option<AgentKeyFiles>) -> ProofGate {
-        ProofGate { files, state: Mutex::new(GateState::default()) }
+        ProofGate { files, state: Mutex::new(GateState::default()), proof_refused: std::sync::atomic::AtomicBool::new(false) }
     }
 
     /// Register over `conn`: with the proof when there is a usable key and the last proof did
@@ -332,6 +342,7 @@ impl ProofGate {
                     "the edge does not support it yet"
                 } else if e.downcast_ref::<KeyProofRefused>().is_some() {
                     self.note_unanswered(false);
+                    self.proof_refused.store(true, std::sync::atomic::Ordering::Relaxed);
                     "the edge refused it (does it trust the issuer of this binding?)"
                 } else if e.downcast_ref::<ProofUnanswered>().is_some() {
                     if !self.note_unanswered(true) {
@@ -349,6 +360,26 @@ impl ProofGate {
                 Err(e)
             }
         }
+    }
+
+    /// Whether an edge refused the proof since the last [`take_proof_refused`](Self::take_proof_refused).
+    pub fn proof_refused_pending(&self) -> bool {
+        self.proof_refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// [`proof_refused_pending`](Self::proof_refused_pending), and clear it.
+    pub fn take_proof_refused(&self) -> bool {
+        self.proof_refused.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A new binding was written: the next registration may use the proof again at once instead
+    /// of waiting out the cooldown a refusal started.
+    pub fn note_binding_installed(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.skip_proof_until = None;
+            s.unanswered = 0;
+        }
+        self.proof_refused.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Count (or reset) attempts that got no nonce; `true` once there are too many.

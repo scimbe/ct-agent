@@ -243,6 +243,27 @@ async fn a_second_key_with_an_older_binding_does_not_take_over_a_pinned_tunnel()
     assert_eq!(edge.state().agent_key_violations_for(&agent_key_token_hash(&t), AgentKeyReason::StaleBinding), 1);
 }
 
+/// scimbe/ct-agent#524: a refused proof is what tells the enrolment worker that the binding may
+/// be stale (an owner's reset); a new binding clears the flag and the cooldown, so the very next
+/// registration proves again instead of waiting out the plain-registration cooldown.
+#[tokio::test]
+async fn a_refused_proof_flags_the_gate_and_a_new_binding_lets_the_next_registration_prove_again() {
+    let edge = TestEdge::start(AgentKeyMode::Enforce);
+    let t = token(0x1f);
+    register(&KeyDir::new(&t, now() - 60, 3600).gate(), &edge, &t).await.expect("the pinned agent");
+    let other = KeyDir::new(&t, now() - 600, 3600);
+    let gate = other.gate();
+    assert!(!gate.proof_refused_pending());
+    register(&gate, &edge, &t).await.expect_err("older than the pin");
+    assert!(gate.proof_refused_pending(), "the worker is told");
+    assert!(gate.take_proof_refused());
+    assert!(!gate.proof_refused_pending(), "taken once");
+    // The enrolment worker's work: a binding issued after the pin, and the note.
+    other.write_binding(&t, now(), 3600);
+    gate.note_binding_installed();
+    assert_eq!(register(&gate, &edge, &t).await.expect("proves at once, no cooldown"), RegisteredAs::Proven);
+}
+
 /// Key rotation is the issuer's act: a binding for a new key, issued after the pinned one,
 /// takes the tunnel over, and the old key's agent is closed and cannot come back.
 #[tokio::test]
