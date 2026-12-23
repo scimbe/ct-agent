@@ -826,7 +826,11 @@ concerns the direct-connect path `serve_direct`, not the forward.)
   over the verified TLS connection. That means "revocation not supported by this control plane":
   the session keeps running, with one warning line per session, and the agent keeps polling in
   case the control plane is upgraded. **Under `CT_CHANNEL_REVOCATION=require` this answer is
-  treated as unreadable**, so the session ends once the grace has passed. Every other failure -- timeout, `5xx`,
+  treated as unreadable**, so the session ends once the grace has passed. **So is it once that
+  control plane has given a readable answer on this endpoint in the same process**: a control
+  plane that has the endpoint does not lose it, so a later bare `404` (a rollback, a misrouted
+  proxy) runs down the grace like any other unreadable answer, in the default mode too. A control
+  plane that never answered the endpoint behaves as described above. Every other failure -- timeout, `5xx`,
   `405`, TLS error, an unreadable answer -- is fail-closed: the session ends when the grace has
   passed since the last valid answer (or the last "not supported" one). A `404` whose JSON body is `{"state":"unknown-channel"}` means the channel is gone and
   ends the session at once. A `403` ends it at once only when its JSON body says what the control

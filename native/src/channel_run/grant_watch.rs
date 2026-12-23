@@ -14,7 +14,9 @@
 //! 404 means the control plane does not have the endpoint (an old one): the session keeps running
 //! with one warning and the polling goes on, unless `CT_CHANNEL_REVOCATION=require` is set: then
 //! such an answer is as good as unreadable (a misrouted 404 or a rolled-back control plane must not
-//! keep a revoked session open for ever). A definite `revoked`/`not-member` ends it at once.
+//! keep a revoked session open for ever). A control plane that has already given a readable answer
+//! in this process has the endpoint, so for it a later bare 404 is unreadable too, whatever the
+//! mode (see [`CpStatusSource`]). A definite `revoked`/`not-member` ends it at once.
 //!
 //! The digest and the signed bytes are computed here, not taken from `ct-common`: this crate
 //! pins `ct-common` by release tag, and the helpers do not exist in a tag yet. The golden
@@ -216,7 +218,34 @@ impl CpStatusSource {
             .map_err(|e| StatusError::Unreadable(format!("request failed: {e}")))?;
         let code = resp.status().as_u16();
         let body = resp.text().await.map_err(|e| StatusError::Unreadable(format!("unreadable answer: {e}")))?;
-        classify_answer(code, &body)
+        remember_endpoint(&self.base, classify_answer(code, &body))
+    }
+}
+
+/// Control-plane bases (as given to [`CpStatusSource`]) that have answered the re-check endpoint
+/// with a readable verdict in this process.
+static ENDPOINT_ANSWERED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A bare 404 means "no such endpoint" only for a control plane that never had it. Once `base` has
+/// given a readable answer in this process it has the endpoint, so a later bare 404 comes from
+/// something else (a misrouted proxy, a rollback, an attacker in the path of a revoked peer's
+/// session) and must not keep a session alive for good: it becomes unreadable, which runs down the
+/// grace and then fails closed. A control plane that never answered keeps today's meaning.
+fn remember_endpoint(base: &str, verdict: Result<GrantState, StatusError>) -> Result<GrantState, StatusError> {
+    let mut seen = ENDPOINT_ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
+    match verdict {
+        Ok(state) => {
+            if !seen.iter().any(|b| b == base) {
+                seen.push(base.to_string());
+            }
+            Ok(state)
+        }
+        Err(StatusError::Unsupported) if seen.iter().any(|b| b == base) => Err(StatusError::Unreadable(
+            "the control plane answered a bare 404 on /channel/grant-status after it had answered the \
+             endpoint before"
+                .to_string(),
+        )),
+        other => other,
     }
 }
 
@@ -567,6 +596,76 @@ mod tests {
             .verifying_key()
             .verify(&status_signing_bytes(&channel, &peer, &digest, ts), &sig)
             .expect("the signature on the wire covers the signed bytes");
+    }
+
+    /// A loopback control plane that answers the n-th request with the n-th `(status, body)`.
+    async fn scripted_control_plane(answers: Vec<(u16, &'static str)>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            for (code, body) in answers {
+                let (mut sock, _) = l.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                        let want = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if rest.len() >= want {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        addr
+    }
+
+    fn cp_source(addr: std::net::SocketAddr) -> CpStatusSource {
+        CpStatusSource::new(&format!("http://{addr}"), SigningKey::from_bytes(&[0x31; 32]), [0x11; 32], [0x22; 32], [0x33; 32])
+    }
+
+    #[tokio::test]
+    async fn a_bare_404_after_the_endpoint_has_answered_is_unreadable_not_unsupported() {
+        let addr = scripted_control_plane(vec![(200, r#"{"state":"valid"}"#), (404, ""), (404, "")]).await;
+        let src = cp_source(addr);
+        assert_eq!(src.status().await, Ok(GrantState::Valid));
+        // Same process, same control plane, a different session: the endpoint is known to exist.
+        let later = cp_source(addr);
+        assert!(matches!(later.status().await, Err(StatusError::Unreadable(_))), "a bare 404 after a readable answer");
+        assert!(matches!(src.status().await, Err(StatusError::Unreadable(_))));
+    }
+
+    #[tokio::test]
+    async fn a_control_plane_that_never_answered_the_endpoint_stays_unsupported() {
+        let addr = scripted_control_plane(vec![(404, ""), (404, "<html>nope</html>")]).await;
+        let src = cp_source(addr);
+        assert_eq!(src.status().await, Err(StatusError::Unsupported));
+        assert_eq!(src.status().await, Err(StatusError::Unsupported), "today's behaviour for an old control plane");
+    }
+
+    #[tokio::test]
+    async fn the_known_endpoint_memory_is_per_control_plane() {
+        let a = scripted_control_plane(vec![(200, r#"{"state":"valid"}"#)]).await;
+        let b = scripted_control_plane(vec![(404, "")]).await;
+        assert_eq!(cp_source(a).status().await, Ok(GrantState::Valid));
+        assert_eq!(cp_source(b).status().await, Err(StatusError::Unsupported), "another control plane never had it");
     }
 
     #[test]
