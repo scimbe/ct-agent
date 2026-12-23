@@ -56,8 +56,11 @@ login`, rather than silently proceeding unauthenticated.
 Where the token is stored (in priority order): `CT_AGENT_LOGIN_TOKEN_FILE` (an explicit path),
 else `<CT_AGENT_STATE_DIR>/oidc-token.json` (the same persistent-volume directory
 onboarding/#141 already uses), else `$HOME/.ct-agent/oidc-token.json`. Written via the same
-create-at-`0600` helper every other on-disk secret in this codebase uses (`secret_file.rs`) — it
-is never world- or group-readable, even for an instant.
+create-at-`0600` helper every other on-disk secret in this codebase uses (`secret_file.rs`) — on
+Linux and macOS it is never world- or group-readable, even for an instant. **On Windows no ACL is
+set**: the file inherits the permissions of the directory it is created in, so keep the state
+directory (and any `CT_AGENT_LOGIN_TOKEN_FILE`) in a location only your account can read, such as a
+folder under your user profile.
 
 ## Registering the channel authority (`ct-agent channel register`)
 
