@@ -335,11 +335,69 @@ ensure_env() {
 maybe_install_template() {
   [ "$WANT_TEMPLATE" -eq 1 ] || return 0
   log "fetching the starter site template"
-  mkdir -p template
-  curl -fsSL "${CT_AGENT_CP_URL%/}/downloads/hello-world-pipeline.zip" -o template/hello-world-pipeline.zip \
-    || { warn "template download failed — skipping"; return 0; }
-  (cd template && unzip -o -q hello-world-pipeline.zip && rm -f hello-world-pipeline.zip)
-  ok "template unpacked into ./template"
+  local tmp
+  tmp="$(mktemp -d)" || { warn "could not create a temporary directory -- skipping the template"; return 0; }
+  # No hash pin on purpose: a self-hosted control plane serves its own template, so there is no
+  # single digest to compare with. The archive is treated as untrusted instead (unpack_template).
+  if curl -fsSL "${CT_AGENT_CP_URL%/}/downloads/hello-world-pipeline.zip" -o "$tmp/template.zip"; then
+    unpack_template "$tmp/template.zip" template || warn "template not installed"
+  else
+    warn "template download failed — skipping"
+  fi
+  rm -rf "$tmp"
+  return 0
+}
+
+# Unpack the starter template archive $1 into the directory $2 without trusting it:
+#  * it is listed first, and refused if any entry has an absolute or drive path, a backslash, a
+#    `..` component, a control character, or is a symlink;
+#  * it is extracted into a fresh private temp directory, never straight into $2;
+#  * only regular files are then moved into $2, and a file that already exists there with
+#    different content is kept, not overwritten (a warning names it).
+unpack_template() {
+  local zip="$1" dest="$2" stage names name listing rel target d
+  local placed=0 kept=0 ok
+  command -v unzip >/dev/null 2>&1 || { warn "unzip is required to unpack the template"; return 1; }
+  names="$(LC_ALL=C unzip -Z1 "$zip" 2>/dev/null)" || { warn "the template is not a readable zip archive"; return 1; }
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    case "$name" in
+      /*|[A-Za-z]:*|*\\*|..|../*|*/../*|*/..) warn "the template has an unsafe entry name ($name) -- refusing it"; return 1 ;;
+    esac
+    case "$name" in *[[:cntrl:]]*) warn "the template has an entry name with control characters -- refusing it"; return 1 ;; esac
+  done <<<"$names"
+  listing="$(LC_ALL=C unzip -Z "$zip" 2>/dev/null)" || { warn "the template is not a readable zip archive"; return 1; }
+  if grep -Eq '^l[-rwxsStT]{9}[[:space:]]' <<<"$listing"; then
+    warn "the template contains a symlink -- refusing it"; return 1
+  fi
+  stage="$(mktemp -d)" || return 1
+  if ! unzip -q -d "$stage" "$zip" >/dev/null 2>&1; then
+    rm -rf "$stage"; warn "the template could not be unpacked"; return 1
+  fi
+  # Whatever the archive said, only plain files and directories may have come out of it.
+  if [ -n "$(find "$stage" ! -type f ! -type d -print -quit)" ]; then
+    rm -rf "$stage"; warn "the template unpacked to something other than plain files -- refusing it"; return 1
+  fi
+  if [ -L "$dest" ]; then rm -rf "$stage"; warn "$dest is a symlink -- refusing to unpack into it"; return 1; fi
+  mkdir -p "$dest" || { rm -rf "$stage"; return 1; }
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    target="$dest/$rel"
+    # No directory on the way to the target may be a symlink (one that was already in $dest).
+    ok=1; d="$(dirname "$rel")"
+    while [ "$d" != "." ] && [ "$d" != "/" ]; do
+      [ -L "$dest/$d" ] && ok=0
+      d="$(dirname "$d")"
+    done
+    if [ "$ok" -eq 0 ] || [ -L "$target" ]; then warn "kept $target (a symlink is in the way)"; kept=$((kept + 1)); continue; fi
+    if [ -e "$target" ]; then
+      if cmp -s "$stage/$rel" "$target"; then continue; fi
+      warn "kept your existing $target (the template's version was not written)"; kept=$((kept + 1)); continue
+    fi
+    mkdir -p "$(dirname "$target")" && mv "$stage/$rel" "$target" && placed=$((placed + 1))
+  done < <(cd "$stage" && find . -type f -print0)
+  rm -rf "$stage"
+  ok "template unpacked into ./$dest ($placed files written, $kept kept as they were)"
 }
 
 # --- 5. install + onboard -------------------------------------------------------
@@ -928,18 +986,43 @@ install_docker() {
 }
 
 # --- 6. bring up to Gelb (default) or Grün --------------------------------------
+# One admission poll; on success the JSON answer is in $ADMISSION_BODY.
+# The routing token goes in the x-ct-agent-token header, like the agent's own poll
+# (acme_orchestrate.rs): a token in a URL path ends up in proxy and access logs. Both the URL and
+# the header go through curl's stdin config, so neither is readable via ps (ct-agent#348). The old
+# token-in-path route is used ONLY when the control plane answers 404 on the new one (a control
+# plane from before the header route, ct-agent#98/#171); any other failure is just a failed poll.
+# No -L: a redirect would carry the header to wherever it points.
+ADMISSION_BODY=""
+ADMISSION_LEGACY_NOTED=0
+admission_poll() {
+  local base="${CT_AGENT_CP_URL%/}" out code
+  ADMISSION_BODY=""
+  out=$(printf 'url = "%s"\nheader = "x-ct-agent-token: %s"\n' \
+    "$base/agent/acme-admission/${CT_AGENT_HOSTNAME}" "${CT_AGENT_TOKEN}" \
+    | curl -sS --config - -w '\n%{http_code}' 2>/dev/null) || return 1
+  code="${out##*$'\n'}"
+  case "$code" in
+    2??) ADMISSION_BODY="${out%$'\n'*}"; return 0 ;;
+    404) ;;
+    *) return 1 ;;
+  esac
+  if [ "$ADMISSION_LEGACY_NOTED" -eq 0 ]; then
+    ADMISSION_LEGACY_NOTED=1
+    warn "this control plane has no header route for the admission status; falling back to the old token-in-URL route (upgrade the control plane)"
+  fi
+  out=$(printf 'url = "%s"\n' "$base/agent/acme-admission/${CT_AGENT_TOKEN}/${CT_AGENT_HOSTNAME}" \
+    | curl -fsS --config - 2>/dev/null) || return 1
+  ADMISSION_BODY="$out"
+}
+
 poll_status() {
   log "checking certificate tier (Rot -> Gelb -> Grün)"
   local deadline=$((SECONDS + 120))
   local status="" last=""
   while [ "$SECONDS" -lt "$deadline" ]; do
-    local resp
-    # ct-agent#348: the URL on argv would be readable by any local user via ps /
-    # /proc/<pid>/cmdline for as long as this curl runs, every 3s for up to 120s --
-    # the URL goes through stdin (printf is a builtin) instead, same treatment
-    # quickstart.sh's cp_add_member already gives the bearer header.
-    resp=$(printf 'url = "%s"\n' "${CT_AGENT_CP_URL%/}/agent/acme-admission/${CT_AGENT_TOKEN}/${CT_AGENT_HOSTNAME}" \
-      | curl -fsSL --config - 2>/dev/null || true)
+    local resp=""
+    admission_poll && resp="$ADMISSION_BODY"
     status=$(printf '%s' "$resp" | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
     if [ -n "$status" ] && [ "$status" != "$last" ]; then
       case "$status" in

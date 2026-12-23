@@ -49,6 +49,12 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Non-Unix fallback: there is no mode to set, so this is a plain atomic replace. Kept as a
 /// separate `cfg` rather than a runtime branch so the Unix path carries no dead code.
+///
+/// **On Windows this sets no ACL**: the file gets the permissions its directory hands down, so
+/// the "never readable by others" guarantee above holds only if the state directory is private
+/// to the user (a profile folder is by default). Setting a protected DACL would need either the
+/// Win32 security APIs (a new dependency) or shelling out to `icacls`, and neither can be tested
+/// on the platforms CI runs, so it is documented here and in `docs/channel.md` instead.
 #[cfg(not(unix))]
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     replace_atomically(path, bytes, 0o600)

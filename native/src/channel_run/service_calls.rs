@@ -160,7 +160,16 @@ impl Drop for StreamHandlerProcess {
 
 /// Agent secrets a handler never needs. Handlers run LLM CLIs on peer-controlled input,
 /// so anything left in their environment is one prompt injection away from the peer.
+///
+/// This is a denylist on purpose: handlers legitimately rely on the rest of the inherited
+/// environment (PATH, the LLM CLI's own credentials, ...), so a strict allowlist would break
+/// them. The price is that a new secret has to be added here: the test
+/// `every_secret_looking_variable_the_agent_reads_is_removed_from_handlers` fails when the code
+/// reads a secret-looking `CT_*` variable that is on neither this list nor its short, justified
+/// list of exceptions (a path, a public key, a switch).
 const HANDLER_SECRET_ENV: &[&str] = &[
+    // Not a `CT_*` name: the releases-API token `ct-agent update` reads (self_update.rs).
+    "GITHUB_TOKEN",
     "CT_BOOTSTRAP",
     "CT_AGENT_TOKEN",
     "CT_AGENT_JOIN_TOKEN",
@@ -2433,5 +2442,111 @@ pub(crate) fn channel_local(peer: Option<[u8; 32]>) -> ChannelLocal {
         ChannelLocal::Serve(serve_registry_local(reg, peer, handler_cancel))
     } else {
         ChannelLocal::Pipe(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()))
+    }
+}
+
+#[cfg(test)]
+mod handler_secret_env_tests {
+    use super::HANDLER_SECRET_ENV;
+
+    /// Variable names this crate reads that look like secrets by name but are not secret
+    /// *values*, so a handler may keep inheriting them. A name that is neither here nor in
+    /// [`HANDLER_SECRET_ENV`] fails the scan below: the author has to decide which list it is on.
+    const NOT_A_SECRET_VALUE: &[(&str, &str)] = &[
+        ("CT_MESH_PQ_KEY", "path of a key file, not the key"),
+        ("CT_AGENT_TLS_KEY", "path of a PEM file, not the key"),
+        ("CT_CHANNEL_PEER_NOISE_KEY", "the peer's PUBLIC Noise key"),
+        ("CT_DIRECT_REQUIRE_TOKEN", "an on/off switch"),
+        ("CT_TEST_RELEASE_KEY_HEX", "only set by the release-signing tests"),
+        ("CT_TEST_RELEASE_KEY_UNSET", "only set by the release-signing tests"),
+    ];
+
+    /// Names that are not `CT_*` but are read by the agent and are secrets.
+    const NON_CT_SECRETS: &[&str] = &["GITHUB_TOKEN"];
+
+    fn looks_secret(name: &str) -> bool {
+        // File, directory and path variables and public keys name where a secret lives or what
+        // is public; the secret itself is in the file.
+        if ["_FILE", "_PATH", "_DIR", "_PUBKEY"].iter().any(|s| name.ends_with(s)) {
+            return false;
+        }
+        name.split('_').any(|w| matches!(w, "TOKEN" | "KEY" | "SECRET" | "PASSWORD" | "PASSWD" | "BOOTSTRAP"))
+    }
+
+    fn quoted_names(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let b = src.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'"' && src[i + 1..].starts_with("CT_") {
+                let rest = &src[i + 1..];
+                let n = rest.bytes().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_').count();
+                if rest.as_bytes().get(n) == Some(&b'"') {
+                    out.push(rest[..n].to_string());
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                rust_files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// The handler runs LLM CLIs on peer-controlled input: a secret the agent reads from its own
+    /// environment and that is missing from the list is one prompt injection away from the peer.
+    /// This fails when the code starts reading a secret-looking `CT_*` variable nobody listed.
+    #[test]
+    fn every_secret_looking_variable_the_agent_reads_is_removed_from_handlers() {
+        let mut files = Vec::new();
+        rust_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 20, "the scan found the sources");
+        let mut missing = std::collections::BTreeSet::new();
+        for f in files {
+            for name in quoted_names(&std::fs::read_to_string(&f).unwrap()) {
+                if looks_secret(&name)
+                    && !HANDLER_SECRET_ENV.contains(&name.as_str())
+                    && !NOT_A_SECRET_VALUE.iter().any(|(n, _)| *n == name)
+                {
+                    missing.insert(name);
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "secret-looking variables read by the agent but neither in HANDLER_SECRET_ENV nor in NOT_A_SECRET_VALUE: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn the_non_ct_secrets_and_the_exceptions_are_consistent() {
+        for n in NON_CT_SECRETS {
+            assert!(HANDLER_SECRET_ENV.contains(n), "{n} must be removed from handlers");
+        }
+        for (n, why) in NOT_A_SECRET_VALUE {
+            assert!(!HANDLER_SECRET_ENV.contains(n) && !why.is_empty(), "{n}: listed on both sides or without a reason");
+        }
+        let mut sorted = HANDLER_SECRET_ENV.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), HANDLER_SECRET_ENV.len(), "no duplicates in HANDLER_SECRET_ENV");
+    }
+
+    #[test]
+    fn the_scan_itself_spots_a_new_secret_name() {
+        // Built at run time: a quoted literal here would be found by the scan of this very file.
+        let new_secret = ["CT", "NEW", "API", "TOKEN"].join("_");
+        let src = format!("x(\"{new_secret}\") y(\"CT_A\")");
+        assert_eq!(quoted_names(&src), [new_secret.clone(), "CT_A".to_string()]);
+        assert!(looks_secret(&new_secret) && looks_secret(&["CT", "X", "KEY"].join("_")));
+        assert!(!looks_secret(&["CT", "REKEY", "MAX", "BYTES"].join("_")) && !looks_secret("CT_OIDC_TOKEN_FILE"));
     }
 }

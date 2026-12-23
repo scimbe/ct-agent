@@ -7410,11 +7410,11 @@ async fn relay_only_members_without_dcutr_pair_on_the_relay_port_and_stay_on_the
     let (na, nb) = (noise_a.private, noise_b.private);
     let a = tokio::spawn(async move {
         let relay_conn = build_client_endpoint(cert_a).expect("rc a").connect(relay_addr, "localhost").expect("cfg").await.expect("rconn a");
-        join_via_relay_without_dcutr(&relay_conn, &req_a, &holder_a, ChannelRole::Initiate, &na, a_local).await
+        join_via_relay_without_dcutr(&relay_conn, &req_a, &holder_a, ChannelRole::Initiate, &na, a_local, None).await
     });
     let b = tokio::spawn(async move {
         let relay_conn = build_client_endpoint(cert_b).expect("rc b").connect(relay_addr, "localhost").expect("cfg").await.expect("rconn b");
-        join_via_relay_without_dcutr(&relay_conn, &req_b, &holder_b, ChannelRole::Accept, &nb, b_local).await
+        join_via_relay_without_dcutr(&relay_conn, &req_b, &holder_b, ChannelRole::Accept, &nb, b_local, None).await
     });
 
     a_app.write_all(b"ping-A-to-B").await.expect("a writes");
@@ -14212,6 +14212,94 @@ async fn both_dcutr_joins_check_the_pin_before_the_relay_stream_and_the_gate_dia
         tokio::time::timeout(Duration::from_millis(200), gate.accept()).await.is_err(),
         "the relay-gate leg was never dialed"
     );
+}
+
+/// F12 (the audit of the network paths): every join that takes an admission from a relay
+/// connection refuses a non-matching pin before the relay stream, and closes the leg. Walks all
+/// three: the relay-only join (the default for a member with a relay gate or circuit set and no
+/// `CT_CHANNEL_EXPERIMENTAL_DCUTR`), the circuit-relay DCUTR join and the relay-gate DCUTR join.
+#[tokio::test]
+async fn every_relay_join_refuses_an_unpinned_peer_and_closes_its_leg_in_both_roles_292() {
+    use ct_edge::transport::build_client_endpoint;
+    let c = pin_channel();
+    let pin = pin_on(&c.partner, None);
+    let circuit: libp2p::Multiaddr = "/ip4/127.0.0.1/udp/9/quic-v1".parse().unwrap();
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gate_addr = gate.local_addr().unwrap();
+    for role in [ChannelRole::Initiate, ChannelRole::Accept] {
+        for path in ["relay-only", "circuit-dcutr", "gate-dcutr"] {
+            let request = c.me.request(c.channel, role);
+            let (relay_ep, cert) = build_server_endpoint_with_cert().expect("relay");
+            let relay_addr = relay_ep.local_addr().unwrap();
+            let (noise, holder, att) = (c.other.noise_public, c.other.holder_pub(), c.other.attestation);
+            let relay = tokio::spawn(async move { stub_broker_admit(&relay_ep, relay_addr, noise, holder, att).await });
+            let client = build_client_endpoint(cert.clone()).expect("client");
+            let relay_conn = client.connect(relay_addr, "localhost").expect("cfg").await.expect("relay conn");
+            let (_app, local) = tokio::io::duplex(1024);
+            let joined = tokio::time::timeout(Duration::from_secs(10), async {
+                match path {
+                    "relay-only" => {
+                        join_via_relay_without_dcutr(
+                            &relay_conn, &request, &c.me.holder, role, &c.me.noise_private, local, Some(&pin),
+                        )
+                        .await
+                    }
+                    "circuit-dcutr" => {
+                        join_via_relay_dcutr(
+                            &relay_conn, &request, &c.me.holder, role, &c.me.noise_private, local, circuit.clone(), Some(&pin),
+                        )
+                        .await
+                    }
+                    _ => {
+                        join_via_relay_gate_dcutr(
+                            &relay_conn, &request, &c.me.holder, role, &c.me.noise_private, local, gate_addr,
+                            cert.clone(), &request.grant, Some(&pin),
+                        )
+                        .await
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{path} ({role:?}): the join ends at the pin, not at a stream or dial timeout"));
+            let Err(err) = joined else { panic!("{path} ({role:?}): the unpinned member was not refused") };
+            assert!(super::peer_pin::is_peer_not_pinned(&err), "{path} ({role:?}): {err}");
+            assert!(relay_conn.close_reason().is_some(), "{path} ({role:?}): the relay leg was closed");
+            relay.abort();
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), gate.accept()).await.is_err(),
+        "the relay-gate leg was never dialed"
+    );
+}
+
+/// A new join path must not forget the pin: every `join_via_*` function takes a `peer_pin`, unless
+/// it is handed the peer's Noise key by configuration (`peer_noise_public`: the direct-address and
+/// ladder joins have no admission, hence no peer holder to pin -- see `PEER_PIN_ENV`).
+#[test]
+fn every_admission_join_function_takes_the_peer_pin_292() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/channel_run");
+    let mut seen = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "rs") || path.file_name().is_some_and(|n| n == "tests.rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        for (at, _) in src.match_indices("fn join_via_") {
+            let sig_end = src[at..].find(") ->").map_or(src.len(), |e| at + e);
+            let sig = &src[at..sig_end];
+            let name: String = sig["fn ".len()..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            seen.push(name.clone());
+            assert!(
+                sig.contains("peer_pin") || sig.contains("peer_noise_public"),
+                "{name} admits a peer from a relay but takes no peer_pin: CT_CHANNEL_PEER_PIN would be ignored on its path (F12)"
+            );
+        }
+    }
+    for expected in ["join_via_relay_without_dcutr", "join_via_relay_dcutr", "join_via_relay_gate_dcutr"] {
+        assert!(seen.iter().any(|n| n == expected), "the scan no longer finds {expected}");
+    }
 }
 
 #[tokio::test]
