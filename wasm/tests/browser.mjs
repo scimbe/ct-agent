@@ -616,10 +616,15 @@ test('a worker changed on its way does not replace the running one: its install 
   await poll('the signed worker is active', async () =>
     page.evaluate(async () => { const r = await navigator.serviceWorker.getRegistration('/'); return !!(r && r.active && !r.installing && !r.waiting); }).catch(() => false));
   // Once its worker is registered the shell loads the application: `location.reload()` in
-  // shell.js, right after the moment the poll above waits for, and a second time when the
-  // first load still ends in the shell. A question that is under way then loses its page
-  // ("Execution context was destroyed"); it is asked again of the page that came. The
-  // worker it is put to is the same one: a reload does not replace it.
+  // shell.js, right after the moment the poll above waits for. Through this middle the tunnel
+  // socket cannot work (it forwards the upgrade with another Host, the provider refuses a
+  // foreign Origin), so what the reload ends in is the worker's error page, whose CSP
+  // (`default-src 'none'`) forbids `registration.update()` from that page: the update then
+  // fails before the browser asks for the new worker at all. Which page the question met
+  // depended on the speed of the reload -- the cause of the flaky red. The question is asked
+  // from the status page of the shell instead: no reload there, and a CSP that allows it.
+  await page.goto(middle.origin + '/.ct-wrap/');
+  await page.waitForSelector('html[data-ct-wrap=error], html[data-ct-wrap=ready]');
   const ask = async (question) => {
     for (let reloads = 0; ; reloads += 1) {
       try {
