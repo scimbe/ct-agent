@@ -240,17 +240,19 @@ fn the_address_comes_from_cp_url_or_the_edge_cert_url_and_empty_means_none() {
 
 /// A refused proof must wake the worker whatever it was sleeping for: with a binding that has
 /// two weeks to live the worker looks again in an hour, and an owner's reset cannot wait for that.
-/// And it asks the control plane at most once per gap (a minute in production) however often the edge refuses.
+/// And it asks the control plane at most once per gap (a minute in production; four seconds here, so that the
+/// 1.5 s the test waits cannot run past it on a loaded machine, while the second enrolment, which
+/// has to wait the gap out, is given 10 s) however often the edge refuses.
 #[tokio::test]
 async fn a_refused_proof_wakes_the_worker_but_it_asks_only_once_per_gap() {
     let cp = start_cp(Mode::Offers, 14 * 24 * 3600).await;
     let dir = tempfile::tempdir().unwrap();
     let files = files(&dir);
     let gate = Arc::new(ProofGate::new(Some(files.clone())));
-    let worker = tokio::spawn(run_after(std::time::Duration::ZERO, std::time::Duration::from_secs(2), files.clone(), cp.url.clone(), token(), gate.clone()));
+    let worker = tokio::spawn(run_after(std::time::Duration::ZERO, std::time::Duration::from_secs(4), files.clone(), cp.url.clone(), token(), gate.clone()));
     let binds = || cp.binds.lock().unwrap().len();
     let until = |n: usize| async move {
-        for _ in 0..50 {
+        for _ in 0..100 {
             if binds() >= n {
                 return true;
             }
