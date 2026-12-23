@@ -235,6 +235,13 @@ Phase 5 -- K8s remains a reserved, unexecuted schema slot) reads:
               (one per line); optional CT_MANIFEST_ENV_FILE (KEY=value secrets, supplied
               locally, never from the manifest) and CT_MANIFEST_PROTECTED_NAMES (comma-
               separated substrings this install must never collide with).
+              An env_template entry the env file does not set is read from the process
+              environment only if its name starts with CT_APP_ or is listed in
+              CT_MANIFEST_ENV_PASSTHROUGH (comma-separated, operator-set); other CT_* names
+              never. A manifest location on a private/loopback address is refused unless
+              CT_MANIFEST_ALLOW_PRIVATE_FETCH=1; a local bundle path named by the manifest must lie
+              inside the directory the manifest itself was loaded from (an https:// manifest
+              may only name an https:// bundle).
               CT_MANIFEST_WORK_DIR is the PARENT directory: each activation unpacks into
               <CT_MANIFEST_WORK_DIR>/<CT_MANIFEST_PROJECT_NAME>, which must not exist yet or
               must be empty -- a bundle is never unpacked over existing files (#165) -- and
