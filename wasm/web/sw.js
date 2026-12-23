@@ -464,6 +464,13 @@
               port.close();
             },
           });
+        } else if (m.t === 'ping') {
+          // The key origin asks whether anyone still reads this answer; a worker that does, says so.
+          try {
+            port.postMessage({ t: 'pong' });
+          } catch (_) {
+            // gone
+          }
         } else if (m.t === 'data') {
           queue.push(m.chunk);
           poke();

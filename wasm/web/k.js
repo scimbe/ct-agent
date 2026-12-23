@@ -17,14 +17,15 @@
 // Deleting the keys is not an operation a page of the application can ask for. There are two ways, both
 // started by the user in a document of this origin that the application cannot drive:
 //   * this page, made visible by the application's status page (the application can show it, it cannot
-//     press anything in it): the user types the word this page shows, in this page. It works wherever
-//     the application's pages and this page share storage, which is where the keys are.
+//     press anything in it): the user types a fixed phrase naming the effect and the host, in this page.
+//     It works wherever the application's pages and this page share storage, which is where the keys are.
 //   * /.ct-wrap/forget, the same file opened by itself in a window of its own (never framed, no opener),
 //     one button. It reports whether it found keys in its own storage: where the browser keeps a window
 //     of its own apart from the frame (WebKit, a key origin on another site) it finds none.
 //
 // The build writes window.CT_WRAP_BUILD = { build, version, keSha256 } in front. k.html names this file
-// with SRI; the engine (ke.js) checks every file of this origin against the signed manifest at its start.
+// with SRI, and this page compares ke.js with keSha256 before it registers it. Both find damaged or stale
+// files; neither constrains whoever delivers this origin (docs/wrap-key-origin.md, "What the check is and is not").
 (function () {
   'use strict';
 
@@ -247,78 +248,203 @@
   // -------------------------------------------------------------------------------------
   // The framed page
 
-  // The sign-out box of the framed page. The application can show this frame (it is its frame) and cannot
-  // type in it: the user types a word this page draws at random and shows nowhere else. Nothing is deleted
-  // unless: this page was said hello to by the application's own origin; it is displayed (size, visibility,
-  // focus, not covered where the browser can tell); and the typing and the final press are the user's own.
-  function signoutBox(authorised, afterWipe) {
-    const WORDS = ['maple', 'river', 'amber', 'cobalt', 'violet', 'meadow', 'harbor', 'copper', 'willow', 'ember', 'quartz', 'lantern'];
+  // The two boxes of the framed page, one shown at a time: where this browser holds no member, the box that
+  // takes an invitation code; where it holds one, the box that signs out. The application can show the frame
+  // (it is its frame) and cannot see into it, type in it or press anything in it.
+  //
+  // Signing out. The user types a fixed phrase that says what happens and for which application
+  // ("sign out app.example", in the page's language), key by key: a paste, a drop, a script's input, an
+  // input method that inserts more than one character, or any other edit empties the field. The field is also
+  // emptied when the window loses the focus and after every refusal. Nothing is deleted unless this page was
+  // said hello to by the application's own origin, the phrase stands in the field as typed, the page is
+  // displayed (size, visibility, focus) and the typing is made of trusted keystrokes.
+  // What this does not stop: a page of the application that shows this frame under something of its own and
+  // talks the user into typing that phrase. The phrase is the whole of what it can get them to do, and it
+  // names the effect and the host; a browser's own clickjacking protections apply to the frame as to any
+  // other. A user who types "sign out app.example" meaning it, signs out.
+  //
+  // Entering a code. The code is typed or pasted here, in this document, and goes to the engine from here: a
+  // script of the application, in this tab or another, cannot read it (it is not in the application's
+  // origin). A code that arrives in a link passes the application's address bar once, before the shell
+  // takes it out.
+  const TEXT = {
+    en: {
+      soTitle: 'Sign out',
+      soText: (host) => 'This removes the identity, the sealing key and the sign-in cookies this browser holds for ' + host + '. A new invitation is needed afterwards.',
+      soPhrase: (host) => 'sign out ' + host,
+      soLabel: 'To confirm, type this phrase, key by key (no pasting):',
+      soGo: 'Delete the keys of this browser',
+      soWorking: 'Deleting.',
+      soDone: 'Deleted: the keys of this browser are gone.',
+      soNone: 'There were no keys here.',
+      soFailed: 'Not deleted: the storage still holds the keys.',
+      enTitle: 'Invitation code',
+      enText: (host) => 'Enter the invitation code for ' + host + '. It is read in this frame only, not by the application.',
+      enLabel: 'Code',
+      enGo: 'Set this browser up',
+      enWorking: 'Redeeming the invitation.',
+      enFailed: 'Not set up: ',
+    },
+    de: {
+      soTitle: 'Abmelden',
+      soText: (host) => 'Das entfernt die Identität, den Siegelschlüssel und die Anmelde-Cookies, die dieser Browser für ' + host + ' hält. Danach ist eine neue Einladung nötig.',
+      soPhrase: (host) => 'abmelden ' + host,
+      soLabel: 'Zur Bestätigung diese Wortfolge Taste für Taste eintippen (kein Einfügen):',
+      soGo: 'Schlüssel dieses Browsers löschen',
+      soWorking: 'Lösche.',
+      soDone: 'Gelöscht: Die Schlüssel dieses Browsers sind weg.',
+      soNone: 'Hier waren keine Schlüssel.',
+      soFailed: 'Nicht gelöscht: Der Speicher enthält die Schlüssel noch.',
+      enTitle: 'Einladungscode',
+      enText: (host) => 'Geben Sie den Einladungscode für ' + host + ' ein. Er wird nur in diesem Rahmen gelesen, nicht von der Anwendung.',
+      enLabel: 'Code',
+      enGo: 'Diesen Browser einrichten',
+      enWorking: 'Löse die Einladung ein.',
+      enFailed: 'Nicht eingerichtet: ',
+    },
+  };
+
+  function boxes(authorised) {
+    const lang = /^de(-|$)/i.test(navigator.language || '') ? 'de' : 'en';
+    const T = TEXT[lang];
+    document.documentElement.lang = lang;
+    const host = appHostOf(location.host) || location.host;
+    const phrase = T.soPhrase(host);
     const main = document.createElement('main');
-    main.id = 'signout';
+    main.id = 'keybox';
     main.innerHTML =
-      '<h1>Sign out</h1><p id="so-text"></p><form id="so-form" autocomplete="off"><p><label>Type <strong id="so-word"></strong> to confirm: <input id="so-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"></label></p>' +
-      '<p><button id="so-go" type="submit" disabled>Delete the keys of this browser</button></p></form><p id="so-state" role="status"></p>';
+      '<section id="so" hidden><h1></h1><p id="so-text"></p><form id="so-form" autocomplete="off"><p><label>' +
+      '<span id="so-label"></span> <strong id="so-phrase"></strong><br>' +
+      '<input id="so-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label></p>' +
+      '<p><button id="so-go" type="submit" disabled></button></p></form><p id="so-state" role="status"></p></section>' +
+      '<section id="en" hidden><h1></h1><p id="en-text"></p><form id="en-form" autocomplete="off"><p><label><span id="en-label"></span> ' +
+      '<input id="en-input" type="password" autocomplete="off" spellcheck="false"></label></p>' +
+      '<p><button id="en-go" type="submit" disabled></button></p></form><p id="en-state" role="status"></p></section>';
     document.body.appendChild(main);
-    const word = WORDS[crypto.getRandomValues(new Uint32Array(1))[0] % WORDS.length] + '-' + String(crypto.getRandomValues(new Uint32Array(1))[0] % 90 + 10);
-    $('so-word').textContent = word;
-    $('so-text').textContent = 'This removes the identity, the sealing key and the sign-in cookies this browser holds for ' + (appHostOf(location.host) || location.host) + '. A new invitation is needed afterwards.';
-    let seen = true;
-    // Where the browser can tell whether the frame is covered or hidden by something of the application's page,
-    // require it of the three things the user has to see: the word, the field, the button.
-    if (typeof IntersectionObserver !== 'undefined' && 'isVisible' in IntersectionObserverEntry.prototype) {
-      seen = false;
-      try {
-        const parts = new Map();
-        const observer = new IntersectionObserver(
-          (entries) => {
-            for (const entry of entries) parts.set(entry.target, entry.isVisible === true && entry.intersectionRatio >= 0.99);
-            seen = parts.size === 3 && [...parts.values()].every(Boolean);
-          },
-          { threshold: [0, 0.99, 1], trackVisibility: true, delay: 100 },
-        );
-        for (const id of ['so-word', 'so-input', 'so-go']) observer.observe($(id));
-      } catch (_) {
-        seen = true;
-      }
-    }
-    const shown = () =>
-      document.visibilityState === 'visible' && document.hasFocus() && window.innerWidth >= 280 && window.innerHeight >= 160 && seen;
-    const refresh = () => {
-      $('so-go').disabled = !($('so-input').value === word && shown());
-    };
-    $('so-input').addEventListener('input', (event) => {
-      if (!event.isTrusted) {
-        $('so-input').value = '';
-        return;
-      }
+    main.querySelector('#so h1').textContent = T.soTitle;
+    main.querySelector('#en h1').textContent = T.enTitle;
+    $('so-text').textContent = T.soText(host);
+    $('so-label').textContent = T.soLabel;
+    $('so-phrase').textContent = phrase;
+    $('so-go').textContent = T.soGo;
+    $('en-text').textContent = T.enText(host);
+    $('en-label').textContent = T.enLabel;
+    $('en-go').textContent = T.enGo;
+
+    const shown = () => document.visibilityState === 'visible' && document.hasFocus() && window.innerWidth >= 280 && window.innerHeight >= 160;
+
+    // Signing out: the field holds only what was typed, one character per trusted key.
+    let typed = '';
+    const clear = () => {
+      typed = '';
+      $('so-input').value = '';
       refresh();
+    };
+    const refresh = () => {
+      $('so-go').disabled = !(typed === phrase && $('so-input').value === phrase && shown());
+      $('en-go').disabled = $('en-input').value.trim().length === 0 || !shown();
+    };
+    $('so-input').addEventListener('beforeinput', (event) => {
+      if (!event.isTrusted) {
+        event.preventDefault();
+        clear();
+      } else if (event.inputType === 'insertText' && typeof event.data === 'string' && event.data.length === 1) {
+        typed += event.data;
+      } else if (event.inputType === 'deleteContentBackward') {
+        typed = typed.slice(0, -1);
+      } else {
+        // a paste, a drop, a replacement, a cut, an input method, a word deleted at once: not typed
+        event.preventDefault();
+        clear();
+      }
     });
+    $('so-input').addEventListener('input', (event) => {
+      if (!event.isTrusted || $('so-input').value !== typed) clear();
+      else refresh();
+    });
+    for (const type of ['paste', 'drop', 'cut']) $('so-input').addEventListener(type, (event) => {
+      event.preventDefault();
+      clear();
+    });
+    $('en-input').addEventListener('input', refresh);
+    window.addEventListener('blur', () => {
+      clear();
+    });
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') clear();
+      else refresh();
+    });
+    window.addEventListener('resize', refresh);
+    setInterval(refresh, 250);
+
     $('so-form').addEventListener('submit', async (event) => {
       event.preventDefault();
-      // `submit` is a trusted event only when the user pressed Enter or the button; a script's requestSubmit() is not.
-      if (!event.isTrusted || !authorised() || $('so-input').value !== word || !shown()) return;
+      // (`submit` is fired by the browser even when a script asks for it, so it proves nothing by itself: the phrase
+      // in the field, built only from the user's own keystrokes, is the evidence. No script of the application runs in this document.)
+      const ok = event.isTrusted && authorised() && typed === phrase && $('so-input').value === phrase && shown();
+      if (!ok) {
+        clear();
+        return;
+      }
       $('so-go').disabled = true;
       $('so-input').disabled = true;
-      $('so-state').textContent = 'Deleting.';
+      $('so-state').textContent = T.soWorking;
       try {
         const result = await wipeKeys();
         if (result.wiped) {
-          $('so-state').textContent = result.found === false ? 'There were no keys here.' : 'Deleted: the keys of this browser are gone.';
-          afterWipe(result);
-        } else {
-          $('so-state').textContent = 'Not deleted: the storage still holds the keys.';
+          $('so-state').textContent = result.found === false ? T.soNone : T.soDone;
           $('so-input').disabled = false;
+          clear();
+        } else {
+          $('so-state').textContent = T.soFailed;
+          $('so-input').disabled = false;
+          clear();
         }
       } catch (e) {
-        $('so-state').textContent = 'Not deleted: ' + String((e && e.message) || e);
+        $('so-state').textContent = T.soFailed + ' ' + String((e && e.message) || e);
         $('so-input').disabled = false;
+        clear();
       }
+      void refreshBoxes();
     });
-    window.addEventListener('focus', refresh);
-    window.addEventListener('blur', refresh);
-    document.addEventListener('visibilitychange', refresh);
-    window.addEventListener('resize', refresh);
-    setInterval(refresh, 250);
+
+    $('en-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const value = $('en-input').value.trim().replace(/^.*#/, '');
+      $('en-input').value = '';
+      if (!event.isTrusted || !authorised() || !/^ctw1-/.test(value) || !shown()) {
+        $('en-state').textContent = T.enFailed + (/^ctw1-/.test(value) ? '' : 'an invitation code starts with ctw1-');
+        refresh();
+        return;
+      }
+      $('en-go').disabled = true;
+      $('en-state').textContent = T.enWorking;
+      try {
+        const answer = await ask('enroll', { code: value });
+        if (!answer.ok) throw Object.assign(new Error((answer.error && answer.error.message) || 'refused'), answer.error || {});
+        $('en-state').textContent = '';
+      } catch (e) {
+        $('en-state').textContent = T.enFailed + String((e && e.message) || e);
+      }
+      void refreshBoxes();
+    });
+
+    // Which box: by whether this browser holds a member. Asked of the engine, again whenever it says something.
+    async function refreshBoxes() {
+      let enrolled = null;
+      try {
+        const answer = await ask('status', { connect: false }, 15000);
+        if (answer.ok) enrolled = answer.status.enrolled === true;
+      } catch (_) {
+        // the engine could not be asked: neither box
+      }
+      $('so').hidden = enrolled !== true;
+      $('en').hidden = enrolled !== false;
+      main.dataset.state = enrolled === null ? 'unknown' : enrolled ? 'member' : 'none';
+      refresh();
+    }
+    return refreshBoxes;
   }
 
   // The page of the application sent a MessagePort with its hello; everything after is on it.
@@ -334,7 +460,10 @@
     if (navigator.serviceWorker) {
       navigator.serviceWorker.addEventListener('message', (event) => {
         const m = event.data;
-        if (m && m.t === 'ct-event' && typeof m.event === 'string') say({ event: m.event });
+        if (m && m.t === 'ct-event' && typeof m.event === 'string') {
+          say({ event: m.event });
+          void refreshBoxes();
+        }
       });
     }
     port.onmessage = async (event) => {
@@ -396,6 +525,7 @@
   }
 
   let switchedOff = false;
+  let refreshBoxes = () => Promise.resolve();
 
   async function frame() {
     document.documentElement.dataset.ctWrap = 'keys';
@@ -418,13 +548,7 @@
       serve(event.ports[0]);
       event.ports[0].postMessage({ t: 'ct-ready' });
     });
-    signoutBox(
-      () => served && authorisedOrigin !== null && window.parent !== window,
-      (result) => {
-        // Told to the application's page by the engine (event 'forgotten'); if there is no engine here, by this.
-        void result;
-      },
-    );
+    refreshBoxes = boxes(() => served && authorisedOrigin !== null && window.parent !== window);
     // The provider's kill switch: seen by the engine; also here, so that a page that finds the provider switched
     // off deletes this origin's storage and engine even if the engine was never started again (no
     // Clear-Site-Data in WebKit).
@@ -442,7 +566,7 @@
     }
     // Start the engine now rather than at the first request: it is up when the request comes. It keeps the
     // key origin's storage alive and the provider's control document polled while a page of the application is open.
-    ask('hello').catch(() => {});
+    ask('hello').then(() => refreshBoxes(), () => {});
     setInterval(() => ask('tick', null, 15000).catch(() => {}), TICK_MS);
   }
 

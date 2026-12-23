@@ -167,27 +167,35 @@
       document.documentElement.dataset.ctWrap = 'invite';
       show(
         migrated
-          ? 'This browser was set up with a pre-release version of the protected connection. Its keys were deleted. Ask for a new invitation code.'
-          : 'This application is reached through a protected channel. Enter your invitation code to set this browser up.',
+          ? 'This browser was set up with a pre-release version of the protected connection. Its keys were deleted. Ask for a new invitation code, and enter it in the frame below.'
+          : 'This application is reached through a protected channel. Enter your invitation code in the frame below to set this browser up.',
       );
-      $('invite').hidden = false;
-      const submit = async (value) => {
-        $('invite').hidden = true;
-        if (!/^ctw1-/.test(value)) {
-          fail(new ShellError('bad_code', 'an invitation code starts with ctw1-'));
-          $('invite').hidden = false;
-          return;
-        }
+      // The code is entered in the key origin's own frame, which the application's scripts cannot read: shown here.
+      relay.showKeys(true);
+      let proceeding = false;
+      const proceed = async (work) => {
+        if (proceeding) return;
+        proceeding = true;
         try {
-          await enrol(value);
+          await work();
+          relay.showKeys(false);
           await started(onStatusPage);
         } catch (e) {
+          proceeding = false;
           fail(e);
-          if (e.code !== 'already_enrolled') $('invite').hidden = false;
         }
       };
+      // The frame redeemed a code: the keys are in place; the old worker (if any) starts again with them.
+      window.addEventListener('ct-wrap-keys', (event) => {
+        if (event.detail.event !== 'enrolled') return;
+        proceed(async () => {
+          const old = await navigator.serviceWorker.getRegistration('/');
+          if (old) await old.unregister();
+        });
+      });
       // An invitation link opened while this page is showing changes only the fragment: the browser does
-      // not load the page again by itself.
+      // not load the page again by itself. (A code in a link passes the address bar of the application's
+      // origin once; it is taken out at once.)
       window.addEventListener('hashchange', () => {
         let candidate = '';
         try {
@@ -197,14 +205,8 @@
         }
         if (/^ctw1-/.test(candidate)) {
           history.replaceState(history.state, '', location.pathname + location.search);
-          submit(candidate);
+          proceed(() => enrol(candidate));
         }
-      });
-      $('invite').addEventListener('submit', (event) => {
-        event.preventDefault();
-        const value = $('code').value.trim().replace(/^.*#/, '');
-        $('code').value = '';
-        submit(value);
       });
       return;
     }

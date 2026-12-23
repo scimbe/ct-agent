@@ -77,7 +77,15 @@ const SCRIPT_CLIENT = `(() => {
       setTimeout(() => resolve(out), 20000);
       channel.port1.postMessage({ id: id++, op: 'exchange', request }, [reply.port2]);
     });
-    return { up, call, exchange, frame };
+    // An exchange the script starts and does not serve: it never reads, never gives credit, never answers a ping.
+    const raw = (request) => {
+      const reply = new MessageChannel();
+      const got = [];
+      reply.port1.onmessage = (e) => got.push(e.data && e.data.t === 'error' ? 'error:' + e.data.code : e.data && e.data.t);
+      channel.port1.postMessage({ id: id++, op: 'exchange', request }, [reply.port2]);
+      return got;
+    };
+    return { up, call, exchange, raw, frame };
   };
 })();`;
 
@@ -266,17 +274,79 @@ for (const name of BROWSERS) {
       await other.close();
     });
 
+    await t.test('an exchange the script starts and never serves is ended, and a page of the key origin has at most 64 at once', async () => {
+      const page2 = await context.newPage();
+      await page2.goto(stack.origin + '/login');
+      await page2.waitForSelector('input[name=user]', { timeout: 20000 });
+      const out = await page2.evaluate(async (keys) => {
+        const c = await __client(keys);
+        window.__c = c;
+        // A 3 MB answer nobody takes: ended by the key origin (no credit, no ping answered), not held for ever.
+        const big = c.raw({ method: 'GET', target: '/download?n=3000000', headers: [], site: 0 });
+        const t0 = Date.now();
+        while (!big.some((x) => String(x).startsWith('error:')) && Date.now() - t0 < 20000) await new Promise((r) => setTimeout(r, 250));
+        const bigEnded = big.find((x) => String(x).startsWith('error:')) || null;
+        const bigMs = Date.now() - t0;
+        // 70 at once on a stream that never ends: 30 run, the rest wait for a slot, from the 65th on they are refused.
+        const logs = [];
+        for (let i = 0; i < 70; i++) logs.push(c.raw({ method: 'GET', target: '/events', headers: [], site: 0 }));
+        await new Promise((r) => setTimeout(r, 2500));
+        const heads = logs.filter((l) => l.includes('head')).length;
+        const busy = logs.filter((l) => l.includes('error:busy')).length;
+        return { heads, busy, bigEnded, bigMs };
+      }, stack.keysOrigin);
+      assert.equal(out.heads, 30, 'thirty run at once');
+      assert.equal(out.busy, 6, 'the rest are refused: ' + JSON.stringify(out));
+      assert.ok(out.bigEnded, 'an answer nobody takes is ended: ' + JSON.stringify(out));
+      assert.ok(out.bigMs < 15000, 'and not after minutes: ' + out.bigMs);
+      // The same page of the application still works through its own relay (its own frame has its own count).
+      assert.equal((await page2.evaluate(async () => (await CtWrapRelay.call('status')).ok)), true);
+      await page2.close();
+    });
+
     await t.test('after the pages are closed no tunnel socket is left: nothing holds the keys', async () => {
       await poll('every tunnel socket is closed', async () => (await stack.sockets()) === 0, 15000);
       // Non-vacuous: a page opened now holds one again.
       const again = await context.newPage();
       await again.goto(stack.origin + '/login');
       await again.waitForSelector('input[name=user]');
-      assert.equal(await again.evaluate(async () => (await CtWrapRelay.call('status', { connect: true })).status.connected), true);
+      // (the frame of the key origin of a page that was just opened may not be up yet)
+      let asked;
+      await poll('the key origin of the new page answers', async () => {
+        asked = await again.evaluate(async () => CtWrapRelay.call('status', { connect: true }));
+        return asked.ok === true;
+      }, 20000);
+      assert.equal(asked.status.connected, true, JSON.stringify(asked));
       assert.ok((await stack.sockets()) >= 1);
       await again.close();
       await poll('and closed again', async () => (await stack.sockets()) === 0, 15000);
     });
+  });
+
+  test(`a page that started exchanges and is gone leaves nothing: they end, the keys leave memory, no tunnel socket is held (${name})`, async (t) => {
+    const stack = await startStack({ record: true });
+    const browser = await launch(name);
+    const context = await browser.newContext();
+    t.after(async () => {
+      await browser.close();
+      stack.stop();
+    });
+    await context.addInitScript(SCRIPT_CLIENT);
+    const page = await context.newPage();
+    await page.goto(stack.origin + '/#' + (await stack.invite()));
+    await login(page, stack);
+    await page.evaluate(async (keys) => {
+      const c = await __client(keys);
+      // never ending, never read: the stream of events, and one answer far bigger than the window
+      for (let i = 0; i < 3; i++) c.raw({ method: 'GET', target: '/events', headers: [], site: 0 });
+      c.raw({ method: 'GET', target: '/download?n=30000000', headers: [], site: 0 });
+      await new Promise((r) => setTimeout(r, 1500));
+    }, stack.keysOrigin);
+    assert.ok((await stack.sockets()) >= 1, 'the key origin holds a tunnel socket while they run');
+    const t0 = Date.now();
+    await page.close();
+    await poll('no tunnel socket is held after the page is gone', async () => (await stack.sockets()) === 0, 20000);
+    assert.ok(Date.now() - t0 < 12000, 'within about 10 seconds of the last page: ' + (Date.now() - t0));
   });
 
   test(`flow control, abort, and large transfers through the relay (${name})`, async (t) => {

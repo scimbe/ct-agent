@@ -32,7 +32,7 @@ do today with `fetch`. Sees what the application sends it, nothing else.
 Cannot: read the identity, seal key, grant, Cookie header or HttpOnly cookies (they never leave
 K); use them after the page is closed (nothing of them is in A, and K answers only a live page of
 A; the engine drops keys, jar and sockets 10 s after the last use); wipe the keys (there is no such
-operation for A: signing out is a box inside K's own document that needs a word typed by the user,
+operation for A: signing out is a box inside K's own document that needs a fixed phrase typed by the user key by key,
 see "Signing out"; the provider's kill switch is polled by K itself); enrol (refused once a member
 exists).
 
@@ -49,8 +49,15 @@ Authentication both ways:
   if the Host derives from a host the agent is configured for. Any other sibling subdomain cannot
   frame K and gets no answer (tested in three browsers).
 - A -> K: the relay builds K's URL from its own host, takes replies only from that iframe's window
-  and that origin. K's code is covered by the same operator-signed manifest as the shell
-  (`verifyShell` runs at K's start, anchored in the stored channel id).
+  and that origin. K's files are compared with the operator-signed manifest (`verifyShell`, anchored in
+  the stored channel id) at the engine's start and after every idle release. **What that check is and is not:**
+  it finds a stale or damaged delivery (a half-updated cache, a changed file, an older signed version). It
+  does not constrain whoever delivers K: the browser fetches a service worker's script with requests of its
+  own (`Service-Worker: script`), which a deliverer can answer differently from the `fetch()` the check
+  uses, and the deliverer also chooses the page that talks to the worker. Whoever delivers K can run other
+  code in K and therefore reach the keys. The design assumes the provider delivers K honestly; the key origin
+  protects the keys from the application's scripts (A), not from the provider's delivery. The same holds for
+  the digest in `k.js` and the SRI on `k.html`.
   Residual as before: who forges the WebPKI certificate of A or K replaces the code wholesale.
 
 ### Third-party storage
@@ -101,16 +108,25 @@ partitioning exist), the claim in its commit message is corrected here.
   start); kill wipes K and tells the relay.
 - **Signing out** works in every browser, in two ways, both ending in K's own document:
   1. *In the page* (always): the status page's button *Sign out in this page* shows K's frame
-     (`CtWrapRelay.showKeys(true)`, class `ct-keys-open`, fixed overlay). K draws a random word
-     (`maple-42`) that exists only in K's document; the user types it, and presses the button. K acts
+     (`CtWrapRelay.showKeys(true)`, class `ct-keys-open`, fixed overlay). K asks for a fixed phrase that
+     states the effect and the host, in the language of the page: `sign out app.example` (`abmelden
+     app.example` with a German browser). The phrase must be typed key by key: K builds the typed text from
+     `beforeinput` events that are trusted, one character each, and clears the field on any insertion as a whole
+     (paste, drop, input method, script), on `blur`, when the page is hidden and after every refusal. K acts
      only if: the hello came from the page of A derived from K's host (a non-app frame stays refused:
      there is no sign-out at all outside it), the document is visible and focused, the frame is at least
-     280x160, where the browser offers IntersectionObserver v2 (Chromium) the word, field and button are
-     `isVisible`, and `input` and `submit` are `isTrusted` (a script's `requestSubmit()`, `dispatchEvent`
-     or `click()` is not). No message from A starts it or fills it in: K has no such operation, and the
-     word is not in A's DOM. It deletes the database and unregisters the engine, then asks the browser
-     whether the member is still in the store (`indexedDB.databases()` and the engine's own answer);
-     the box says "Deleted" or "Not deleted" from that answer, never from the request.
+     280x160, the field holds exactly the typed phrase, and the submit event is trusted. No message from A
+     starts it or fills it in: K has no such operation. It deletes the database and unregisters the engine, then asks
+     the browser whether the member is still in the store (`indexedDB.databases()` and the engine's own
+     answer); the box says "Deleted" or "Not deleted" from that answer, never from the request.
+     **What remains:** an application that frames K itself can lay its own elements over the frame (all
+     transparencies, filters and blend modes were tried against it; no browser tells a frame whether it is
+     covered, and IntersectionObserver v2 did not stop it in headless Chromium) and talk the user into typing
+     `sign out app.example`. What it gains is the deletion of the member on this browser: the user must sign
+     in again with a new invitation. It does not gain the keys, and not access. The phrase names the effect and
+     the host, so a user who reads it knows what typing it does; it is not a defence against a user who
+     types what they do not read. A script's `requestSubmit()` is not enough: the phrase must be in the field,
+     and only trusted keystrokes get it there.
   2. *In a window of its own* (`https://K/.ct-wrap/forget`, `rel=noopener`, `X-Frame-Options: DENY`):
      shows K's host in the address bar and needs a click. Where this top-level page has no keys in
      its store (WebKit, which keeps the framed store apart from the top-level one; K on another site with
@@ -148,14 +164,51 @@ late or is large), `browser.mjs` (`CT_WRAP_BROWSER=firefox|webkit` runs it in an
   keeps the worker alive and its control document polled, but is not use, so keys still idle out); the next
   request opens the member from the sealed store again. Nothing is weaker: the worker is K's origin, its
   script is the bundle's `ke.js` (the page compares its hash with the one it was built with before it
-  registers it, and the worker verifies the signed manifest at its start and for each page that says hello),
-  and no key leaves K. Limits: Chromium ends an event after 5 minutes, so a single stream that long relies on
+  registers it, and the worker compares the files with the signed manifest at its start and after every idle
+  release; these checks find stale or damaged files, they do not constrain whoever delivers K, see above),
+  and no key leaves K. An exchange belongs to the page of K that started it: its reply port is pinged every second
+  and an exchange that is not answered for 5 s (a page that is gone, a script that never reads) is ended;
+  a stalled credit ends it after 30 s; one page of K has at most 64 exchanges at once (30 run, the others
+  wait); and keys, jar and sockets leave memory 10 s after the last use or 3 s after the last page of K is
+  gone, whichever is first, so at most about 10 s after the page that started an exchange is gone. A
+  navigation does not end an exchange by itself: the answer for the next document comes from the old page's
+  client and has to finish. Limits: Chromium ends an event after 5 minutes, so a single stream that long relies on
   the page's ticks; an update of `ke.js` takes effect through `skipWaiting` and `clients.claim`.
-- **A's worker is not verified.** K verifies the signed build (`verifyShell` in the engine and for each page of K
-  that says hello, anchored in the stored channel id); the worker on A is stateless and holds nothing, so a
+- **A's worker is not verified.** K compares its files with the signed build (`verifyShell`, see "What the check
+  is and is not"); the worker on A is stateless and holds nothing, so a
   changed worker can read what A's application reads and nothing more. Whoever controls what A delivers
   sees the application's plaintext, not the keys. `shell.js` checks `sw.js` against the hash in K's signed
   `k.js` header before it enrols.
+- **Entering an invitation code** happens in K's frame, not in a field of A: `shell.js` shows K's frame and K draws the
+  field (`type=password`), so no script of A, in this tab or another one, reads the code from A's DOM or from an
+  input event. What remains: a code that arrives as a link (`https://app.example/#ctw1-...`) passes A's address bar
+  once and is removed by `shell.js`; a script of A running at that moment can read `location.hash`. Typing the code
+  into K's frame avoids it.
+- **A hostile invitation** (a code made by another provider, handed to K by a script of A): `enroll` fetches the
+  channel descriptor from *this* key origin's own provider and checks it against the channel id in the code, then the signed
+  shell; the code of another provider does not verify, before an invitation is redeemed, and nothing is stored
+  (`hostile.mjs`). The code is a bearer secret of the member's own provider; it names no host K would contact. An invitation by this
+  provider's own operator binds the browser to this provider's service, which is what an invitation is.
+- **Kill switch**: K's engine looks at the control document for every request that is more than 2 s after the last
+  look, and polls it every 15 s with a page open. After `kill` the next request is refused, the keys are deleted and
+  the pages are told (`hostile.mjs`). An exchange already in flight when the switch is thrown ends with the request.
+  What a kill cannot do: reach a browser that has no page of this application open (its engine sleeps; it looks
+  at the next start).
+  Open finding, Firefox only: after the key origin has carried out the kill, a navigation of an open tab of the
+  application does not complete (the page's first script, answered with `Clear-Site-Data`, never finishes). It is
+  independent of how soon the engine looks (measured with 15 s and with 2 s), so it is not new, and I did not
+  find its cause. The provider answers nothing of the application meanwhile. In the Firefox run of `browser.mjs`
+  the engine of the open tab had not deleted the member 45 s after the switch (a minimal script did not show
+  it, so the cause is not settled), while a page of the key origin that starts after the switch deletes it at once;
+  the test checks that. What a user of Firefox sees: a tab that does not load a switched-off application, and
+  keys that are gone at the next visit of any page of the key origin.
+- **Downgrade to the single-origin shell.** A browser that has the old shell finds the new shell the next time it
+  loads `/.ct-wrap/` from the provider: the old shell's keys in A are removed by the migration the new shell
+  already carries (one reset, a new invitation is asked for). A provider that serves the old shell again
+  serves code that keeps the keys in A as before, and that provider controls A anyway: K's member stays
+  unused, and nothing in K can stop it. The version floor that K enforces (signed `version` in the manifest)
+  protects K's own files, not A's delivery. The key origin raises the bar against the application's scripts; it
+  is not a guard against the provider.
 - **Relay discovery is by ping.** The worker takes the first ready relay. Any script of A can answer
   and then sees the requests routed to it (it could read them anyway: it runs in A). It cannot reach K's
   secrets through that.

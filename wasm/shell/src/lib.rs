@@ -38,7 +38,9 @@
 //! served: there is no partial mode. The browser repeats the check from the other end -- the
 //! pages name their scripts with SRI, the scripts name the wasm module and the worker by hash --
 //! and the key origin checks the signed manifest against the files it was delivered, at
-//! enrolment and at every start with a member.
+//! enrolment and at every start with a member. These checks find a stale or damaged delivery; they do
+//! not constrain the party that delivers the key origin (the browser fetches a worker's script with
+//! requests of its own, which that party can answer differently from the checks' fetches).
 //!
 //! ## Kill switch
 //!

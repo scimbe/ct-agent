@@ -16,10 +16,15 @@
 // browser ends the worker itself soon after. A page that comes later starts it again.
 //
 // The build writes self.CT_WRAP_BUILD = { build, version, wasmSha256 } in front and the wasm glue and the
-// SDK after it: one file, which the page that registers it compares with the hash it was built with (a
-// worker cannot check a script it imports before it runs). Once a member exists it checks every file of
-// this origin against the manifest the operator of the member's channel signed (CtWrap.verifyShell) when
-// it starts, and the files of the page that talks to it whenever a page says hello.
+// SDK after it: one file. The page that registers it compares it with the hash it was built with, and this
+// worker checks the files of this origin against the manifest the operator of the member's channel signed
+// (CtWrap.verifyShell) at its start and after every idle release. What that is for: it finds a stale or
+// damaged delivery (a half-updated cache, a changed file, an older signed version). What it is not: a
+// constraint on whoever delivers this origin. The browser fetches a service worker's script with requests
+// of its own (`Service-Worker: script`), which a deliverer can answer differently from the fetch() these
+// checks use, and the deliverer chooses the page that talks to the worker as well. Whoever delivers this
+// origin can run other code in it; the design assumes the provider delivers it honestly (see
+// docs/wrap-key-origin.md, "What the check is and is not").
 (function () {
   'use strict';
 
@@ -31,15 +36,22 @@
     expect: { build: BUILD.build, version: BUILD.version, wasmSha256: BUILD.wasmSha256 },
     files: ['k.html', 'k.js', 'ke.js', 'shell.css', 'ct-wrap.js', 'ct-wrap-wasm.js', 'ct-wrap.wasm'],
   };
-  // What a page of this origin is made of: checked each time a page says hello (the worker outlives pages).
-  const DOOR_FILES = ['k.html', 'k.js', 'ke.js', 'shell.css'];
   const MAX_CONCURRENT = 30;
   const CONTROL_INTERVAL_MS = 15000;
   const IDLE_MS = 10000;
   const DEFAULT_MAX_BODY = 64 * 1024 * 1024;
   // Flow control of an answer's body towards the page: bytes sent but not yet credited.
   const BODY_WINDOW = 512 * 1024;
-  const CREDIT_TIMEOUT_MS = 120000;
+  const CREDIT_TIMEOUT_MS = 30000;
+  // An exchange belongs to the application page that started it: its reply port is pinged, and an exchange
+  // whose end has not been heard from for ALIVE_MS (a page that is gone, a script that never reads) is ended.
+  const PING_MS = 1000;
+  const ALIVE_MS = 5000;
+  // At most this many exchanges at once for one page of this origin (one key origin frame), running or waiting
+  // for one of the MAX_CONCURRENT slots; the rest are refused.
+  const MAX_PER_CLIENT = 64;
+  // Keys leave memory this long after the last page of this origin is gone (a navigation reaches the next page sooner).
+  const CLIENT_GRACE_MS = 3000;
   // Never handed to the application's page, whatever the provider's application sent.
   const RESPONSE_DROP = new Set([
     'set-cookie', 'set-cookie2', 'authorization', 'proxy-authorization', 'connection', 'keep-alive', 'transfer-encoding',
@@ -68,6 +80,7 @@
   let control = { kill: false, scriptCookies: false, host: null, appHost: null, maxBodyBytes: DEFAULT_MAX_BODY };
   let controlAt = 0;
   let killed = false;
+  let killing = null;
 
   // Tell the pages of this origin (they pass it on to the application's page that framed them).
   async function tell(event) {
@@ -93,23 +106,29 @@
     return false;
   }
 
-  async function refreshControl(force) {
-    if (!force && controlAt && Date.now() - controlAt < CONTROL_INTERVAL_MS) return;
+  async function refreshControl(force, maxAge) {
+    if (!force && controlAt && Date.now() - controlAt < (maxAge === undefined ? CONTROL_INTERVAL_MS : maxAge)) return;
     controlAt = Date.now();
     try {
       const response = await fetch(BASE + 'control', { cache: 'no-store', credentials: 'omit' });
       if (!response.ok) return;
       const doc = await response.json();
       if (doc && doc.kill === true) {
+        // From here on every request is refused; the clean-up runs on its own, so that the request that noticed
+        // it is answered at once (a wipe can wait for connections that other pages hold open).
         killed = true;
-        release();
-        await wipe();
-        await tell('killed');
-        try {
-          await self.registration.unregister();
-        } catch (_) {
-          // gone anyway
-        }
+        killing = (async () => {
+          release();
+          // after the answers that are on their way (the application's worker may be in the middle of one)
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          await wipe();
+          await tell('killed');
+          try {
+            await self.registration.unregister();
+          } catch (_) {
+            // gone anyway
+          }
+        })();
         return;
       }
       control = Object.assign({}, control, {
@@ -139,6 +158,7 @@
   // `ready`: the wasm module is up and the shell is verified: for the life of this worker.
   // `pool` and `jar`: the member's, dropped when idle.
   let ready = null;
+  let verified = null;
   let pool = null;
   let loading = null;
   let jar = null;
@@ -159,6 +179,7 @@
     pool = null;
     jar = null;
     loading = null;
+    verified = null;
   }
 
   async function boot() {
@@ -171,11 +192,6 @@
         /* global wasm_bindgen */
         if (!sdk || typeof wasm_bindgen === 'undefined') throw Object.assign(new Error('a script of the key origin was not loaded'), { code: 'integrity' });
         await sdk.init({ wasm: BASE + 'ct-wrap.wasm', sha256: BUILD.wasmSha256 });
-        const record = await sdk.Store.get('member');
-        if (record) {
-          // Every start, not only the first: the channel id stored with the member is the anchor.
-          await sdk.verifyShell(record.channel, record.descriptor, SIGNED.expect, { base: BASE, files: SIGNED.files });
-        }
       })();
       ready.catch(() => {
         ready = null;
@@ -183,6 +199,18 @@
     }
     await ready;
     if (killed) throw Object.assign(new Error('switched off'), { code: 'killed' });
+    if (!verified) {
+      verified = (async () => {
+        const sdk = CtWrap();
+        const record = await sdk.Store.get('member');
+        // After every idle release, not only at the first start: the channel id stored with the member is the anchor.
+        if (record) await sdk.verifyShell(record.channel, record.descriptor, SIGNED.expect, { base: BASE, files: SIGNED.files });
+      })();
+      verified.catch(() => {
+        verified = null;
+      });
+    }
+    await verified;
     if (!pool) {
       if (!loading) {
         loading = openMember().finally(() => {
@@ -191,19 +219,6 @@
       }
       await loading;
     }
-  }
-
-  // The page that talks to this worker is part of what the operator signed: with a member in the store, its
-  // files (and the signed version floor) are checked before this worker serves it. A worker that was verified
-  // when it started is not thereby a guarantee about a page delivered later.
-  const doors = new Set();
-  async function door(client, fresh) {
-    if (!fresh && client && doors.has(client.id)) return;
-    await boot();
-    const sdk = CtWrap();
-    const record = await sdk.Store.get('member');
-    if (record) await sdk.verifyShell(record.channel, record.descriptor, SIGNED.expect, { base: BASE, files: DOOR_FILES });
-    if (client) doors.add(client.id);
   }
 
   // Pool and jar for the member in the store (none, if there is none yet).
@@ -246,10 +261,37 @@
     else active--;
   }
 
-  // Keys, jar and session leave memory when nothing has used them for a while and no answer is on its way.
-  setInterval(() => {
-    if (pool && active === 0 && Date.now() - lastUse > IDLE_MS) release();
-  }, 2000);
+  // Exchanges in flight, and how many each page of this origin has.
+  const exchanges = new Set();
+  const perClient = new Map();
+  let lastClientAt = Date.now();
+
+  // Every second: ping what the exchanges answer to, end those whose other end is silent (the application's
+  // page is gone, or never reads); note whether any page of this origin is left; and let keys, jar and session
+  // leave memory when nothing has used them for IDLE_MS, or when no page of this origin has been there for
+  // CLIENT_GRACE_MS, and no answer is on its way.
+  setInterval(async () => {
+    const now = Date.now();
+    for (const entry of exchanges) {
+      if (now - entry.alive > ALIVE_MS) {
+        entry.abort();
+      } else {
+        try {
+          entry.reply.postMessage({ t: 'ping' });
+        } catch (_) {
+          entry.abort();
+        }
+      }
+    }
+    try {
+      if ((await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).length) lastClientAt = now;
+    } catch (_) {
+      lastClientAt = now;
+    }
+    // (looked at again after the await: a page that said hello meanwhile has touched lastUse and keeps the keys)
+    const later = Date.now();
+    if (pool && active === 0 && (later - lastUse > IDLE_MS || (now - lastClientAt > CLIENT_GRACE_MS && later - lastUse > 2000))) release();
+  }, PING_MS);
 
   function status(connect) {
     return (async () => {
@@ -291,7 +333,6 @@
   // Delete the keys: the identity, the seal key, the jar. The answer says whether the database is gone.
   async function forget() {
     release();
-    ready = null;
     await wipe();
     const gone = await wiped();
     if (gone) await tell('forgotten');
@@ -300,7 +341,7 @@
 
   // One exchange with the application through the tunnel; answers on `reply` (a MessagePort the
   // page's worker transferred along). Messages: head, data (credited), end, error.
-  async function exchange(request, reply) {
+  async function exchange(request, reply, clientId) {
     const sdk = CtWrap();
     const send = (message, transfer) => {
       try {
@@ -315,21 +356,45 @@
     let reader = null;
     let credit = BODY_WINDOW;
     let wake = null;
+    const mine = perClient.get(clientId) || 0;
+    if (mine >= MAX_PER_CLIENT) {
+      send({ t: 'error', code: 'busy', message: 'too many requests at once from this page' });
+      try {
+        reply.close();
+      } catch (_) {
+        // closed
+      }
+      return;
+    }
+    perClient.set(clientId, mine + 1);
+    const entry = { alive: Date.now(), reply, abort: null };
+    exchanges.add(entry);
+    let abortHead = null;
+    const abortedBeforeHead = new Promise((_, reject) => {
+      abortHead = reject;
+    });
+    abortedBeforeHead.catch(() => {});
+    entry.abort = () => {
+      aborted = true;
+      abortHead(Object.assign(new Error('the request was aborted'), { code: 'aborted' }));
+      if (answer) answer.abort();
+      if (reader) reader.cancel().catch(() => {});
+      if (wake) wake();
+    };
     reply.onmessage = (event) => {
       const m = event.data || {};
+      entry.alive = Date.now();
       if (m.t === 'credit' && Number.isFinite(m.n) && m.n > 0) {
         credit += m.n;
         if (wake) wake();
       } else if (m.t === 'abort') {
-        aborted = true;
-        if (answer) answer.abort();
-        if (reader) reader.cancel().catch(() => {});
-        if (wake) wake();
+        entry.abort();
       }
     };
     try {
       await boot();
-      await refreshControl(false);
+      // The kill switch is looked at for every request that is not within 2 s of the last look.
+      await refreshControl(false, 2000);
       if (killed) throw Object.assign(new Error('switched off'), { code: 'killed' });
       const member = await pool._load();
       if (!member) throw Object.assign(new Error('this browser holds no grant for the channel'), { code: 'not_enrolled' });
@@ -357,6 +422,7 @@
       }
       await acquire();
       slot = true;
+      if (aborted) throw Object.assign(new Error('the request was ended before it started'), { code: 'aborted' });
       // Cookies page scripts set (document.cookie), if the provider lets scripts see cookies at all.
       let changed = false;
       if (control.scriptCookies && Array.isArray(request.scriptLines)) {
@@ -378,7 +444,11 @@
           throw e;
         }
       };
-      answer = await attempt(true);
+      // (the SDK cannot cancel a request that has no head yet: the slot is given back, and the stream ends with the
+      // session, which is dropped when no exchange is left)
+      const pending = attempt(true);
+      pending.then((late) => aborted && late && late.abort(), () => {});
+      answer = await Promise.race([pending, abortedBeforeHead]);
       if (aborted) {
         answer.abort();
         send({ t: 'error', code: 'aborted', message: 'the request was aborted' });
@@ -438,10 +508,14 @@
         send({ t: 'data', chunk: chunk.buffer }, [chunk.buffer]);
       }
       void sent;
+      // (ended from this side: the page is gone, or nobody takes what it asked for)
+      send({ t: 'error', code: 'aborted', message: 'the request was ended' });
     } catch (e) {
       if (answer) answer.abort();
       send(Object.assign({ t: 'error' }, coded(e)));
     } finally {
+      exchanges.delete(entry);
+      perClient.set(clientId, (perClient.get(clientId) || 1) - 1);
       if (slot) release_slot();
       touch();
       reply.onmessage = null;
@@ -478,27 +552,22 @@
         answer({ t: 'error', code: 'bad_request', message: 'an exchange needs a request and a port' });
         return;
       }
-      door(event.source, false).then(
-        () => exchange(m.request, port),
-        (e) => answer(Object.assign({ t: 'error' }, coded(e))),
-      );
+      exchange(m.request, port, event.source && event.source.id ? event.source.id : '?');
       return;
     }
+    if (killing) event.waitUntil(killing);
     const work = (async () => {
       try {
         switch (m.op) {
           case 'hello': {
-            await door(event.source, true);
             const s = await status(false);
             answer({ ok: true, build: BUILD.build, enrolled: s.enrolled, error: s.error || null });
             break;
           }
           case 'status':
-            await door(event.source, false);
             answer({ ok: true, status: await status(m.connect === true) });
             break;
           case 'enroll':
-            await door(event.source, false);
             answer({ ok: true, result: await enroll(m.code) });
             break;
           case 'wipe':
@@ -506,6 +575,7 @@
             break;
           case 'tick':
             await refreshControl(false);
+            if (killing) await killing;
             answer({ ok: true });
             break;
           default:

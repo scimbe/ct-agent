@@ -11,7 +11,7 @@ button { font: inherit; padding: .5rem 1rem; cursor: pointer; }
 #actions { display: flex; gap: 1rem; flex-wrap: wrap; align-items: center; }
 .detail { font-family: ui-monospace, monospace; font-size: .9rem; overflow-wrap: anywhere; }
 .note { color: GrayText; font-size: .85rem; margin-top: 2.5rem; }
-iframe.ct-keys-open { position: fixed; left: 50%; top: 15%; transform: translateX(-50%); width: min(30rem, 92vw); height: 19rem; border: 2px solid CanvasText; background: Canvas; z-index: 2147483647; }
+iframe.ct-keys-open { position: fixed; left: 50%; top: 15%; transform: translateX(-50%); width: min(30rem, 92vw); height: 23rem; border: 2px solid CanvasText; background: Canvas; z-index: 2147483647; }
 html[data-ct-wrap=keys] main { margin: 0; padding: 1rem; }
-html[data-ct-wrap=keys] #so-input { width: 12rem; margin: 0 0 0 .5rem; }
+html[data-ct-wrap=keys] #so-input, html[data-ct-wrap=keys] #en-input { width: 100%; box-sizing: border-box; margin: .25rem 0 0 0; }
 [hidden] { display: none !important; }

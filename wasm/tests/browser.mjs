@@ -256,9 +256,10 @@ test('an unchanged web application through the shell', async (t) => {
     await page.waitForSelector('iframe.ct-keys-open');
     const door = () => page.frames().find((f) => f.url().startsWith(stack.keysOrigin) && f.url().includes('k.html'));
     await poll('the box is shown', async () => door().evaluate(() => document.visibilityState === 'visible' && window.innerWidth >= 280));
-    const word = await door().evaluate(() => document.getElementById('so-word').textContent);
+    const phrase = await door().evaluate(() => document.getElementById('so-phrase').textContent);
+    assert.equal(phrase, 'sign out ' + new URL(stack.origin).host, 'the phrase names the effect and the host');
     await door().locator('#so-input').click();
-    await door().locator('#so-input').pressSequentially(word);
+    await door().locator('#so-input').pressSequentially(phrase);
     await poll('the button is on', async () => door().evaluate(() => !document.getElementById('so-go').disabled));
     // A browser ignores mouse presses for a moment in a frame that has just been shown (a protection against being
     // clicked before it was seen): the user needs longer than that to read and type the word; the test waits.
@@ -286,13 +287,46 @@ test('an unchanged web application through the shell', async (t) => {
     await page.waitForURL(stack.origin + '/login');
     assert.equal(await page.evaluate(inPage.registrations), 1);
     await stack.kill();
+    if (NAME === 'firefox') {
+      // Firefox keeps the application's worker after Clear-Site-Data, and a navigation of the open tab after the key origin
+      // has carried out the kill does not complete there (measured: the page's first script, answered with
+      // Clear-Site-Data, never finishes; the same when the key origin looks every 15 s). So no navigation here: the
+      // provider answers nothing of the application, and the open key origin deletes its own database by itself.
+      assert.equal((await fetch(stack.origin + '/api/whoami')).status, 503, 'the provider answers nothing of the application');
+      // The key origin deletes its member when a page of it starts and finds the provider switched off (no navigation
+      // of the application's page needed). A page that says hello afterwards can open the database again, empty:
+      // look for the member.
+      const visit = await page.context().newPage();
+      await visit.goto(stack.keysOrigin + '/.ct-wrap/k.html');
+      await poll('the key origin deleted its member', async () =>
+        visit.evaluate(async () => {
+          if (!(await indexedDB.databases()).some((d) => d.name === 'ct-wrap')) return true;
+          const db = await new Promise((resolve, reject) => {
+            const r = indexedDB.open('ct-wrap');
+            r.onsuccess = () => resolve(r.result);
+            r.onerror = () => reject(r.error);
+          });
+          try {
+            if (!db.objectStoreNames.contains('kv')) return true;
+            return await new Promise((resolve) => {
+              const r = db.transaction('kv').objectStore('kv').get('member');
+              r.onsuccess = () => resolve(r.result === undefined);
+              r.onerror = () => resolve(false);
+            });
+          } finally {
+            db.close();
+          }
+        }),
+      );
+      await visit.close();
+      await stack.unkill();
+      return;
+    }
     // The next navigation is enough to end the registration: the browser checks the worker
     // script and the provider's answer clears the origin's storage.
     await page.goto(stack.origin + '/login').catch(() => {});
-    // (The worker of the application's origin is removed by the browser's Clear-Site-Data: Chromium and WebKit do it.
-    // Firefox does not act on it for service workers; there the worker stays and answers with what the provider says,
-    // which is nothing of the application, below.)
-    if (NAME !== 'firefox') await poll('the worker is unregistered after the kill switch', async () => (await page.evaluate(inPage.registrations)) === 0);
+    // (The worker of the application's origin is removed by the browser's Clear-Site-Data: Chromium and WebKit do it.)
+    await poll('the worker is unregistered after the kill switch', async () => (await page.evaluate(inPage.registrations)) === 0);
     // What the application's address answers now comes from the provider, which answers nothing of the application.
     assert.equal((await fetch(stack.origin + '/api/whoami')).status, 503, 'the provider answers nothing of the application');
     assert.equal((await page.goto(stack.origin + '/')).status(), 503);
@@ -698,7 +732,7 @@ test('the same way without a change: the shell starts (the check refuses forgeri
 // (The application's own files -- worker, relay, page -- are not part of that check: they hold no keys.
 // A forged worker there sees the application's requests as the provider's own delivery could; it gets
 // nothing of the keys, which tests/isolation.mjs shows from a script in that origin.)
-test('a key origin changed on its way after enrolment does not start: it stops at the operator\'s statement and builds no session', async (t) => {
+test('a key origin changed on its way after enrolment is found when the engine next starts with the member: it stops at the operator\'s statement and builds no session', async (t) => {
   const stack = await startStack();
   const replaced = new Map();
   const middle = await inTheMiddle(stack, replaced);
@@ -728,6 +762,9 @@ test('a key origin changed on its way after enrolment does not start: it stops a
   await poll('the engine has its session', async () => (await stack.sessions()).length >= 1);
   const sessions = (await stack.sessions()).length;
   for (const [key, value] of forgedShell((f) => { f['k.js'] = appendComment(f['k.js']); }, true)) replaced.set(key, value);
+  // What is checked is what the engine reads when it starts with the member: after it let go of the keys (10 s idle).
+  // The check finds a damaged or stale delivery; it does not bind whoever delivers (docs/wrap-key-origin.md).
+  await new Promise((r) => setTimeout(r, 13000));
   await page.goto(middle.origin + '/.ct-wrap/');
   await page.waitForSelector('html[data-ct-wrap=error]');
   assert.equal(await page.evaluate(() => document.documentElement.dataset.ctWrapError), 'integrity');
@@ -927,6 +964,8 @@ test('a signed shell older than one this browser has verified is refused', async
       }),
     running + 5,
   );
+  // The floor is read when the engine starts with the member: after it let go of the keys (10 s idle).
+  await new Promise((r) => setTimeout(r, 13000));
   await page.goto(stack.origin + '/.ct-wrap/');
   await page.waitForSelector('html[data-ct-wrap=error]');
   assert.equal(await page.evaluate(() => document.documentElement.dataset.ctWrapError), 'integrity');

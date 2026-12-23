@@ -68,6 +68,7 @@ for provider in $providers; do
   fi
   if [ "$what" = signout ] || [ "$what" = all ]; then
     timeout 900 node --test --test-reporter=spec signout.mjs || status=1
+    timeout 600 node --test --test-reporter=spec hostile.mjs || status=1
   fi
   if [ "$what" = nav ] || [ "$what" = all ]; then
     timeout 600 node --test --test-reporter=spec nav.mjs || status=1

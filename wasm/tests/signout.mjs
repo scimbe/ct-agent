@@ -78,32 +78,46 @@ for (const layout of ['sibling', 'cross']) {
       assert.deepEqual(refused, [['wipe', false, 'refused'], ['forget', false, 'refused'], ['signout', false, 'refused'], ['delete', false, 'refused']]);
       assert.equal(await hasMember(frame()), true, 'nothing was deleted by a script');
 
-      // The status page shows the frame. Its word is in the key origin's document only.
+      // The status page shows the frame. What it asks the user to type is fixed and names the effect and the host.
       await page.click('#signout');
       await page.waitForSelector('iframe.ct-keys-open');
-      await poll('the box is enabled for typing', async () => (await frame().evaluate(() => document.visibilityState + ':' + window.innerWidth)).startsWith('visible:'));
-      const word = await frame().evaluate(() => document.getElementById('so-word').textContent);
-      assert.match(word, /^[a-z]+-\d\d$/);
-      assert.equal(await page.evaluate((w) => document.documentElement.outerHTML.includes(w), word), false, 'the word is not in the application\'s page');
+      await poll('the box is shown', async () => (await frame().evaluate(() => document.visibilityState + ':' + window.innerWidth)).startsWith('visible:'));
+      const phrase = await frame().evaluate(() => document.getElementById('so-phrase').textContent);
+      assert.equal(phrase, 'sign out ' + new URL(stack.origin).host);
+      assert.equal(await frame().evaluate(() => document.getElementById('so-word')), null, 'no random word any more');
+      const input = () => frame().locator('#so-input');
+      const goDisabled = () => frame().evaluate(() => document.getElementById('so-go').disabled);
 
-      // A script's synthetic input and submit (even run inside the frame: stronger than the application can) change nothing.
-      await frame().evaluate((w) => {
-        const input = document.getElementById('so-input');
-        input.value = w;
-        input.dispatchEvent(new Event('input', { bubbles: true }));
+      // Not typed key by key: inserted as a whole (what a paste or an input method does), the field is emptied.
+      await input().click();
+      await page.keyboard.insertText(phrase);
+      assert.equal(await input().inputValue(), '', 'an insertion as a whole is not taken');
+      assert.equal(await goDisabled(), true);
+      // Set by a script (inside the frame: more than the application can do), submitted by a script: nothing, and emptied.
+      await frame().evaluate((p) => {
+        const i = document.getElementById('so-input');
+        i.value = p;
+        i.dispatchEvent(new Event('input', { bubbles: true }));
         document.getElementById('so-form').requestSubmit();
-      }, word);
-      await new Promise((r) => setTimeout(r, 800));
+      }, phrase);
+      await new Promise((r) => setTimeout(r, 600));
       assert.equal(await hasMember(frame()), true, 'synthetic events delete nothing');
-      assert.equal(await frame().evaluate(() => document.getElementById('so-input').value), '', 'a synthetic input is not taken');
-
-      // Wrong word: still disabled. Right word, typed: the button turns on; the press deletes.
-      await frame().locator('#so-input').click();
-      await page.keyboard.type('wrong-00');
-      assert.equal(await frame().evaluate(() => document.getElementById('so-go').disabled), true);
-      await frame().locator('#so-input').fill('');
-      await frame().locator('#so-input').pressSequentially(word);
-      await poll('the button is on', async () => (await frame().evaluate(() => !document.getElementById('so-go').disabled)));
+      assert.equal(await input().inputValue(), '', 'a script\'s input is not taken');
+      // Typed right, then the window loses the focus (the user clicks outside the frame): emptied.
+      await input().click();
+      await input().pressSequentially(phrase);
+      await page.mouse.click(5, 5);
+      await poll('the field is emptied by the focus leaving it', async () => (await input().inputValue()) === '');
+      assert.equal(await goDisabled(), true);
+      // Wrong phrase: no.
+      await input().click();
+      await page.keyboard.type('sign out elsewhere');
+      assert.equal(await goDisabled(), true);
+      await input().fill('');
+      // Right phrase, typed: the button turns on; the press deletes.
+      await input().click();
+      await input().pressSequentially(phrase);
+      await poll('the button is on', async () => !(await goDisabled()));
       // (a browser ignores mouse presses for a moment in a frame that has just been shown; a person types longer than that)
       await new Promise((r) => setTimeout(r, 1500));
       await frame().locator('#so-go').click();
@@ -141,6 +155,47 @@ for (const layout of ['sibling', 'cross']) {
         assert.match(text, /deleted/i);
         assert.equal(framedAfter, false, 'the window said it deleted them, and they are gone from the frame\'s storage');
       }
+    });
+  }
+}
+
+// Entering an invitation code happens in the key origin's frame: the application's page has no field for it, so no
+// script of the application (in this tab, or in a window it opened) can read what is typed there.
+for (const layout of ['sibling', 'cross']) {
+  for (const name of BROWSERS) {
+    test(`the invitation code is entered in the key origin's frame, not in a field of the application's page (${name}, ${layout})`, async (t) => {
+      const stack = await startStack({ layout });
+      const browser = await launch(name);
+      t.after(async () => {
+        await browser.close();
+        stack.stop();
+      });
+      const context = await browser.newContext();
+      // Every input event and every field value a script of the application's origin could see, from the first instruction on.
+      await context.addInitScript(() => {
+        window.__seen = [];
+        window.addEventListener('input', (e) => window.__seen.push('input:' + (e.target && e.target.id)), true);
+        window.addEventListener('keydown', (e) => window.__seen.push('key'), true);
+      });
+      const page = await context.newPage();
+      await page.goto(stack.origin + '/');
+      await page.waitForSelector('html[data-ct-wrap=invite]', { timeout: 30000 });
+      assert.equal(await page.evaluate(() => document.querySelectorAll('input, textarea, [contenteditable]').length), 0, 'the application\'s page has no field for the code');
+      await page.waitForSelector('iframe.ct-keys-open');
+      const frame = () => keysFrame(page, stack);
+      await poll('the frame offers the code box', async () => frame().evaluate(() => !document.getElementById('en').hidden && document.getElementById('so').hidden));
+      const code = await stack.invite();
+      await frame().locator('#en-input').click();
+      await frame().locator('#en-input').fill(code);
+      await poll('the button is on', async () => frame().evaluate(() => !document.getElementById('en-go').disabled));
+      // What was typed in the frame was seen by nothing in the application's origin: no input event, no code in its page.
+      assert.deepEqual((await page.evaluate(() => window.__seen)).filter((x) => x.startsWith('input:')), [], 'no input event reached the application\'s origin');
+      assert.equal(await page.evaluate((c) => document.documentElement.outerHTML.includes(c), code), false);
+      // (a browser ignores mouse presses for a moment in a frame that has just been shown)
+      await new Promise((r) => setTimeout(r, 1500));
+      await frame().locator('#en-go').click();
+      await page.waitForURL(stack.origin + '/login', { timeout: 30000 });
+      assert.equal(await hasMember(frame()), true, 'enrolled from the frame');
     });
   }
 }
