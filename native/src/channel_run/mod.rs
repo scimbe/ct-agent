@@ -700,6 +700,9 @@ pub async fn join_via_relay_without_dcutr<P>(
     role: ChannelRole,
     own_noise_private: &[u8; 32],
     local: P,
+    // #292: CT_CHANNEL_PEER_PIN, checked right after the relay admission, before the relay stream
+    // (the start line promises it on every path; this one used to skip it).
+    peer_pin: Option<&PeerPin>,
 ) -> Result<(), BoxError>
 where
     P: AsyncRead + AsyncWrite + Unpin,
@@ -725,6 +728,12 @@ where
             return Err(ParkExpired::boxed("edge relay park expired with no partner within the park window (#21) -- re-park the relay leg"))
         }
     };
+    // #292: as on the DCUtR joins, the admission IS the relay leg: a refusal closes it at once,
+    // before the relay stream and the Noise handshake.
+    if let Err(refused) = check_peer_pin(peer_pin, request, &peer_holder, &peer_noise) {
+        close_refused_relay_conn(relay_conn);
+        return Err(refused);
+    }
     let local = gate_local(local, request, role, peer_holder, holder)?;
     let (relay_send, relay_recv) = open_relay_channel_streams(relay_conn, role).await?;
     run_relay_session_declining_upgrades(relay_send, relay_recv, local, role, own_noise_private, &peer_noise).await
@@ -980,6 +989,7 @@ pub async fn run_channel_join_command(cfg: ChannelJoinCliConfig) -> Result<(), B
                         cfg.role,
                         &cfg.own_noise_private,
                         local,
+                        cfg.peer_pin.as_ref(),
                     )
                     .await
                 } else {
@@ -1033,6 +1043,7 @@ pub async fn run_channel_join_command(cfg: ChannelJoinCliConfig) -> Result<(), B
                         cfg.role,
                         &cfg.own_noise_private,
                         local,
+                        cfg.peer_pin.as_ref(),
                     )
                     .await
                 } else {
