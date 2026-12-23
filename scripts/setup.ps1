@@ -359,6 +359,57 @@ function Get-ReleaseText([string]$url) {
   }
 }
 
+# Compare two release versions (MAJOR.MINOR.PATCH[-PRE], an optional leading v): -1, 0 or 1. A
+# pre-release is older than its release; pre-release parts compare part by part, numbers as
+# numbers and numbers below words -- the order `ct-agent update` uses.
+function Compare-ReleaseVersion([string]$a, [string]$b) {
+  function Compare-Id([string]$x, [string]$y) {
+    $nx = $x -match '^[0-9]+$'; $ny = $y -match '^[0-9]+$'
+    if ($nx -and $ny) { return ([System.Numerics.BigInteger]::Parse($x)).CompareTo([System.Numerics.BigInteger]::Parse($y)) }
+    if ($nx) { return -1 }
+    if ($ny) { return 1 }
+    return [Math]::Sign([string]::CompareOrdinal($x, $y))
+  }
+  $a = $a.TrimStart('v'); $b = $b.TrimStart('v')
+  $ca, $pa = $a -split '-', 2; $cb, $pb = $b -split '-', 2
+  $xa = @($ca -split '\.'); $xb = @($cb -split '\.')
+  $n = [Math]::Max($xa.Count, $xb.Count)
+  for ($i = 0; $i -lt $n; $i++) {
+    $r = Compare-Id $(if ($i -lt $xa.Count) { $xa[$i] } else { '0' }) $(if ($i -lt $xb.Count) { $xb[$i] } else { '0' })
+    if ($r -ne 0) { return [Math]::Sign($r) }
+  }
+  if (-not $pa -and -not $pb) { return 0 }
+  if (-not $pa) { return 1 }
+  if (-not $pb) { return -1 }
+  $ya = @($pa -split '\.'); $yb = @($pb -split '\.')
+  $m = [Math]::Min($ya.Count, $yb.Count)
+  for ($i = 0; $i -lt $m; $i++) {
+    $r = Compare-Id $ya[$i] $yb[$i]
+    if ($r -ne 0) { return [Math]::Sign($r) }
+  }
+  return [Math]::Sign($ya.Count - $yb.Count)
+}
+
+# R2-2: without -Version the release is whatever "latest" answers when the download runs, and a
+# validly signed OLDER release is a good answer for whoever serves the mirror. A bare install
+# therefore does not go back: if .\ct-agent.exe is already here and the manifest names an older
+# version, it is refused (a message, or $null). -Version names a release on purpose and is always
+# allowed; $env:CT_AGENT_ALLOW_DOWNGRADE = '1' is the same decision for a bare install. It reads
+# data only, so it runs before the signature check: a forged "older" can only make it refuse.
+function Get-OlderThanInstalledMessage([string[]]$manifestLines) {
+  if ($script:Version) { return $null }
+  if ($env:CT_AGENT_ALLOW_DOWNGRADE -imatch '^(1|true|yes|on)$') { return $null }
+  $installed = Join-Path (Get-Location) 'ct-agent.exe'
+  if (-not (Test-Path $installed)) { return $null }
+  $out = & $installed --version 2>$null
+  $have = if ("$out" -match '^ct-agent ([0-9][0-9A-Za-z.+-]*)') { $Matches[1] } else { $null }
+  $want = $null
+  foreach ($l in $manifestLines) { if ($l -match '^version ([0-9][0-9A-Za-z.+-]*)\s*$') { $want = $Matches[1]; break } }
+  if (-not $have -or -not $want) { return $null }
+  if ((Compare-ReleaseVersion $want $have) -ge 0) { return $null }
+  return "the latest release answers v$want, but ct-agent $have is installed here: not going back to an older release (install it on purpose with -Version $want, or set CT_AGENT_ALLOW_DOWNGRADE=1)"
+}
+
 # Download the release asset of this machine, check it, and put it in place as .\ct-agent.exe.
 #  1. It must hash to its published <asset>.sha256 (always).
 #  2. The hybrid manifest (release-manifest.hybrid: every asset's size and digest under an
@@ -855,6 +906,8 @@ function Install-Binary {
       $refuse = "release-manifest.hybrid does not list $asset with this size and digest"
     } elseif ($script:Version -and ($lines -cnotcontains "version $($script:Version)")) {
       $refuse = "release-manifest.hybrid is not the one of release v$($script:Version)"
+    } elseif ($refuse = Get-OlderThanInstalledMessage $lines) {
+      # $refuse is set by the condition: a bare install does not go back (R2-2)
     } else {
       $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ct-agent-setup-" + [System.Guid]::NewGuid().ToString('N'))
       New-Item -ItemType Directory -Path $tmp | Out-Null

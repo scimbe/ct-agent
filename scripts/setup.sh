@@ -825,6 +825,56 @@ pre_hybrid_version() { # <version without v>
   return 1
 }
 
+# Compare two release versions (MAJOR.MINOR.PATCH[-PRE], an optional leading v): prints -1, 0 or 1.
+# A pre-release is older than its release; pre-release parts compare part by part, numbers as
+# numbers and numbers below words -- the order `ct-agent update` uses.
+version_cmp() {
+  awk -v a="${1#v}" -v b="${2#v}" '
+    function cmp_id(x, y,   nx, ny) {
+      nx = (x ~ /^[0-9]+$/); ny = (y ~ /^[0-9]+$/)
+      if (nx && ny) return (x + 0 < y + 0) ? -1 : ((x + 0 > y + 0) ? 1 : 0)
+      if (nx) return -1
+      if (ny) return 1
+      return (x < y) ? -1 : ((x > y) ? 1 : 0)
+    }
+    function cmp(v, w,   cv, pv, cw, pw, i, n, av, aw, nv, nw, r) {
+      i = index(v, "-"); cv = i ? substr(v, 1, i - 1) : v; pv = i ? substr(v, i + 1) : ""
+      i = index(w, "-"); cw = i ? substr(w, 1, i - 1) : w; pw = i ? substr(w, i + 1) : ""
+      nv = split(cv, av, "."); nw = split(cw, aw, ".")
+      n = (nv > nw) ? nv : nw
+      for (i = 1; i <= n; i++) { r = cmp_id(av[i] == "" ? 0 : av[i], aw[i] == "" ? 0 : aw[i]); if (r) return r }
+      if (pv == "" && pw == "") return 0
+      if (pv == "") return 1
+      if (pw == "") return -1
+      nv = split(pv, av, "."); nw = split(pw, aw, ".")
+      n = (nv < nw) ? nv : nw
+      for (i = 1; i <= n; i++) { r = cmp_id(av[i], aw[i]); if (r) return r }
+      return (nv < nw) ? -1 : ((nv > nw) ? 1 : 0)
+    }
+    BEGIN { print cmp(a, b) }'
+}
+
+# R2-2: without --version the release is whatever "latest" answers when the download runs, and a
+# validly signed OLDER release (binary, checksum, manifest, signature) is a perfectly good answer
+# for whoever serves the mirror. So a bare install does not go back: if a ct-agent is already
+# here (./ct-agent, where this script puts it) and the release's manifest names an older version,
+# it is refused. Naming a version (--version) is the operator's decision and always allowed;
+# CT_AGENT_ALLOW_DOWNGRADE=1 is the same decision for a bare install. Pure data check, so it is
+# done on the manifest before its signature -- a forged "older" can only make this refuse.
+refuse_older_than_installed() { # <release-manifest.hybrid>
+  local have want
+  [ -z "$VERSION" ] || return 0
+  case "${CT_AGENT_ALLOW_DOWNGRADE:-}" in 1|true|yes|on) return 0 ;; esac
+  [ -x ./ct-agent ] || return 0
+  have="$(./ct-agent --version 2>/dev/null | sed -n 's/^ct-agent \([0-9][0-9A-Za-z.+-]*\).*$/\1/p' | head -1)"
+  want="$(sed -n 's/^version \([0-9][0-9A-Za-z.+-]*\)$/\1/p' "$1" | head -1)"
+  [ -n "$have" ] && [ -n "$want" ] || return 0
+  [ "$(version_cmp "$want" "$have")" = "-1" ] || return 0
+  warn "the latest release answers v$want, but ct-agent $have is installed here: not going back to an older release"
+  warn "install it on purpose with --version $want, or set CT_AGENT_ALLOW_DOWNGRADE=1"
+  return 1
+}
+
 # $5 is 1 when the Ed25519 release-manifest.json signature was verified, 0 when it was skipped.
 verify_hybrid_manifest() {
   local tmp="$1" file="$2" asset="$3" expected="$4" ed25519="${5:-0}" base="${RELEASE_BASE%/}" size py keys
@@ -858,6 +908,7 @@ verify_hybrid_manifest() {
   if [ -n "$VERSION" ] && ! grep -qxF "version $VERSION" "$tmp/release-manifest.hybrid"; then
     warn "release-manifest.hybrid is not the one of release v$VERSION"; return 1
   fi
+  refuse_older_than_installed "$tmp/release-manifest.hybrid" || return 1
   if [ -n "${CT_AGENT_VERIFIER:-}" ]; then
     if [ ! -x "$CT_AGENT_VERIFIER" ] || [ "$CT_AGENT_VERIFIER" -ef "$file" ]; then
       warn "CT_AGENT_VERIFIER must be a ct-agent already on this machine, not the download"; return 1
