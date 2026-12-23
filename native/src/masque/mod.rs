@@ -127,7 +127,7 @@ pub async fn dial_quic_via_masque(
 /// resume without a fresh key exchange, with the `x-ct-masque-token` bearer inside.
 fn outer_tls_config(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
     crate::transport::install_crypto_provider();
-    let mut tls_config = rustls::ClientConfig::builder()
+    let mut tls_config = crate::tls_config::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls_config.alpn_protocols = vec![b"h2".to_vec()];

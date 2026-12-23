@@ -60,7 +60,7 @@ fn spawn_quic_target_server(cert: CertificateDer<'static>, key: PrivateKeyDer<'s
 /// path check (M2) -- bridges capsule-framed datagrams to a real UDP socket
 /// connected to `target`. Runs until the underlying TCP connection closes.
 async fn spawn_fake_masque_proxy(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>, target: SocketAddr) -> SocketAddr {
-    let mut tls_config = rustls::ServerConfig::builder()
+    let mut tls_config = crate::tls_config::server_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .unwrap();
@@ -250,7 +250,7 @@ async fn the_kept_front_door_config_never_resumes_a_tls12_session_290() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     crate::transport::install_crypto_provider();
     let (cert, _, key) = test_cert();
-    let server = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+    let server = crate::tls_config::server_builder_with_versions(&[&rustls::version::TLS12])
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key)
         .unwrap();

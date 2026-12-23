@@ -9039,10 +9039,13 @@ async fn spawn_mtls_echo_target() -> (
     let mut client_roots = rustls::RootCertStore::empty();
     client_roots.add(client_cert.clone()).unwrap();
     let client_verifier =
-        rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(client_roots))
+        rustls::server::WebPkiClientVerifier::builder_with_provider(
+            std::sync::Arc::new(client_roots),
+            ct_common::tls_provider::provider(),
+        )
             .build()
             .expect("client cert verifier builds from one self-signed root");
-    let scfg = rustls::ServerConfig::builder()
+    let scfg = crate::tls_config::server_builder()
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(vec![server_cert], server_key)
         .unwrap();
@@ -9155,7 +9158,7 @@ async fn channel_forward_carries_a_full_mtls_connection_byte_transparent_to_the_
     // CLIENT's certificate reaches the server unchanged through the forward, a concern the
     // server-cert side of the handshake doesn't touch (already covered elsewhere, e.g.
     // `serve_stream_to_origin_carries_a_full_tls_session`, by pinning a real root).
-    let ccfg = rustls::ClientConfig::builder()
+    let ccfg = crate::tls_config::client_builder()
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyServerCert))
         .with_client_auth_cert(vec![client_cert.clone()], client_key)
@@ -9236,7 +9239,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ct_common::tls_provider::provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -11535,7 +11538,7 @@ async fn spawn_tls_relay(flush: RelayFlush, rate: Option<u64>) -> SocketAddr {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert = certified.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-    let scfg = rustls::ServerConfig::builder()
+    let scfg = crate::tls_config::server_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .unwrap();
@@ -11558,7 +11561,7 @@ async fn spawn_tls_relay(flush: RelayFlush, rate: Option<u64>) -> SocketAddr {
 }
 
 async fn tls_to_relay(relay: SocketAddr) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
-    let ccfg = rustls::ClientConfig::builder()
+    let ccfg = crate::tls_config::client_builder()
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyServerCert))
         .with_no_client_auth();
