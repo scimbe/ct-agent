@@ -47,6 +47,8 @@ use std::path::Path;
 use ct_common::ctwrap::hybrid_sig::{HybridPublicKey, HybridSignature, HybridSigningKey};
 use sha2::{Digest, Sha256};
 
+pub mod keyhost;
+
 /// The path prefix of everything the shell owns on the application's origin. The application
 /// cannot use paths below it.
 pub const BASE: &str = "/.ct-wrap/";
