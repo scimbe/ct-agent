@@ -28,8 +28,7 @@ ct-dns = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "8948933081f325e
 # run, bypassing the bundle's sha256 verification. Same check unpack_tar_gz_safely already applied
 # to tar entry paths, now applied to this field too -- see that repo's activate.rs history.
 # Pinned by commit (marketplace main after #363/#364: deny-by-default compose guardrail, rebuild re-scan,
-# manifest env/fetch boundaries, bounded process output, env values out of sandbox argv); switch to the
-# tag once it exists. installer-engine without default features: no wasmtime (ct-agent has its own wasm
+# manifest env/fetch boundaries, bounded process output, env values out of sandbox argv). installer-engine without default features: no wasmtime (ct-agent has its own wasm
 # path; Wasm manifests are refused with a clear reason).
 # v0.4.4-phase5 (ct-agent#183 decision B3): installer-engine refuses Binary manifests on Windows
 # fail-closed in activate() and plan() ("unsupported_platform: ..."); compose manifests and
