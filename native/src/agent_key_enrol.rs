@@ -84,17 +84,18 @@ struct BindResp {
     outcome: String,
 }
 
-/// `https`, or `http` to this machine; anything else would send the routing token in the clear.
+/// `https`, `http` to this machine, or `http` to a private or single-label host (a compose
+/// service, a LAN: [`plain_http_beyond_this_machine`] says so once); anything else would send the
+/// routing token in the clear across the internet.
 pub fn check_cp_url(url: &str) -> Result<String, String> {
-    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| format!("{url:?} is not a URL"))?;
-    let host = parsed.host_str().unwrap_or("").trim_matches(['[', ']']);
-    let loopback = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    match parsed.scheme() {
-        "https" => {}
-        "http" if loopback => {}
-        _ => return Err(format!("{url:?} is not https (the routing token is sent to it)")),
-    }
+    reqwest::Url::parse(url.trim()).map_err(|_| format!("{url:?} is not a URL"))?;
+    crate::edge_cert::check_url(url, false).map_err(|_| format!("{url:?} is not https and not a local address (the routing token is sent to it)"))?;
     Ok(url.trim().trim_end_matches('/').to_string())
+}
+
+/// `http` to a host that is not this machine (but passed [`check_cp_url`]).
+pub fn plain_http_beyond_this_machine(url: &str) -> bool {
+    matches!(crate::edge_cert::check_url(url, false), Ok(Some(_)))
 }
 
 /// The control-plane address from the environment, if any.
@@ -196,6 +197,13 @@ fn check_interval(files: &AgentKeyFiles, token: &RoutingToken, now: u64) -> Dura
 /// Keep the key and the binding current for as long as the agent runs. Spawn once; it ends
 /// only with the process.
 pub async fn run(files: AgentKeyFiles, cp_url: String, token: RoutingToken, gate: std::sync::Arc<ProofGate>) {
+    // Do not ask in the first moments of a start: registration comes first.
+    run_after(Duration::from_secs(5), REFUSED_CHECK_EVERY, files, cp_url, token, gate).await
+}
+
+/// [`run`] with the start delay and the shortest gap between two enrolment attempts chosen (tests
+/// start at once and use a short gap).
+pub async fn run_after(start_delay: Duration, min_gap: Duration, files: AgentKeyFiles, cp_url: String, token: RoutingToken, gate: std::sync::Arc<ProofGate>) {
     let client = match reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build() {
         Ok(c) => c,
         Err(e) => {
@@ -203,20 +211,36 @@ pub async fn run(files: AgentKeyFiles, cp_url: String, token: RoutingToken, gate
             return;
         }
     };
+    if plain_http_beyond_this_machine(&cp_url) {
+        eprintln!("ct-agent: WARNING: the agent-key control plane address {cp_url} is plain http on a local network; the routing token is sent over it. Use https where you can");
+    }
     let mut enroller = Enroller::default();
-    // Do not ask in the first moments of a start: registration comes first.
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut last_step: Option<tokio::time::Instant> = None;
+    tokio::time::sleep(start_delay).await;
     loop {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let refused = gate.take_proof_refused();
-        let wait = if refused || needs_binding(&files, &token, now) {
-            enroller.step(&client, &cp_url, &files, &token, &gate).await
+        let mut wait = if gate.proof_refused_pending() || needs_binding(&files, &token, now) {
+            // However often an edge refuses the proof, the control plane is asked at most once per
+            // `min_gap` (a key another agent pinned first would otherwise be a loop).
+            if let Some(t) = last_step {
+                tokio::time::sleep_until(t + min_gap).await;
+            }
+            let wait = enroller.step(&client, &cp_url, &files, &token, &gate).await;
+            last_step = Some(tokio::time::Instant::now());
+            wait
         } else {
             check_interval(&files, &token, now)
         };
-        // While the edge refuses the proof, look sooner than the hour.
-        let wait = if gate.proof_refused_pending() { wait.min(REFUSED_CHECK_EVERY) } else { wait };
-        tokio::time::sleep(wait).await;
+        // While an edge refuses the proof, look sooner than the hour -- unless the control plane
+        // has said it will not help (not offered, not this key): those waits stand.
+        if gate.proof_refused_pending() && wait < CHECK_EVERY {
+            wait = wait.min(REFUSED_CHECK_EVERY);
+        }
+        // A refusal that arrives while this sleeps ends it.
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = gate.proof_refused_wake() => {}
+        }
     }
 }
 

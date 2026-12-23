@@ -256,8 +256,7 @@ async fn a_refused_proof_flags_the_gate_and_a_new_binding_lets_the_next_registra
     assert!(!gate.proof_refused_pending());
     register(&gate, &edge, &t).await.expect_err("older than the pin");
     assert!(gate.proof_refused_pending(), "the worker is told");
-    assert!(gate.take_proof_refused());
-    assert!(!gate.proof_refused_pending(), "taken once");
+    assert!(gate.proof_refused_pending(), "it stays until a binding is installed");
     // The enrolment worker's work: a binding issued after the pin, and the note.
     other.write_binding(&t, now(), 3600);
     gate.note_binding_installed();

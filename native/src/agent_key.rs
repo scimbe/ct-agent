@@ -303,6 +303,8 @@ pub struct ProofGate {
     /// Set when an edge understood the proof and refused it: the binding may be stale (an owner's
     /// reset), so the enrolment worker should look for a new one soon.
     proof_refused: std::sync::atomic::AtomicBool,
+    /// Wakes the enrolment worker when a proof is refused, however long it was going to sleep.
+    refused_wake: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -318,7 +320,7 @@ struct GateState {
 
 impl ProofGate {
     pub fn new(files: Option<AgentKeyFiles>) -> ProofGate {
-        ProofGate { files, state: Mutex::new(GateState::default()), proof_refused: std::sync::atomic::AtomicBool::new(false) }
+        ProofGate { files, state: Mutex::new(GateState::default()), proof_refused: std::sync::atomic::AtomicBool::new(false), refused_wake: tokio::sync::Notify::new() }
     }
 
     /// Register over `conn`: with the proof when there is a usable key and the last proof did
@@ -342,7 +344,7 @@ impl ProofGate {
                     "the edge does not support it yet"
                 } else if e.downcast_ref::<KeyProofRefused>().is_some() {
                     self.note_unanswered(false);
-                    self.proof_refused.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.note_proof_refused();
                     "the edge refused it (does it trust the issuer of this binding?)"
                 } else if e.downcast_ref::<ProofUnanswered>().is_some() {
                     if !self.note_unanswered(true) {
@@ -362,14 +364,22 @@ impl ProofGate {
         }
     }
 
-    /// Whether an edge refused the proof since the last [`take_proof_refused`](Self::take_proof_refused).
+    /// An edge understood the proof and refused it: the binding may be stale (an owner's reset
+    /// made it older than the tunnel's floor). Stays set until a new binding is installed, and
+    /// wakes the enrolment worker.
+    pub fn note_proof_refused(&self) {
+        self.proof_refused.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.refused_wake.notify_one();
+    }
+
+    /// Whether a refused proof is still waiting for a new binding.
     pub fn proof_refused_pending(&self) -> bool {
         self.proof_refused.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// [`proof_refused_pending`](Self::proof_refused_pending), and clear it.
-    pub fn take_proof_refused(&self) -> bool {
-        self.proof_refused.swap(false, std::sync::atomic::Ordering::Relaxed)
+    /// Completes when a proof is refused (or one was, since the last time this was awaited).
+    pub async fn proof_refused_wake(&self) {
+        self.refused_wake.notified().await;
     }
 
     /// A new binding was written: the next registration may use the proof again at once instead

@@ -13,7 +13,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ct_agent::agent_key::{AgentKeyFiles, LoadedKey, ProofGate};
-use ct_agent::agent_key_enrol::{check_cp_url, cp_url_from_env_with, Enroller};
+use ct_agent::agent_key_enrol::{check_cp_url, cp_url_from_env_with, plain_http_beyond_this_machine, run_after, Enroller};
 use ct_common::agent_binding::{
     enrol_challenge_check, enrol_challenge_mint, token_hash, verify_enrol, AgentBinding, EnrolPurpose, SignedAgentBinding, ENROL_CHALLENGE_LEN,
 };
@@ -201,13 +201,16 @@ async fn a_binding_that_is_not_for_this_key_or_token_or_is_already_expired_is_no
 }
 
 #[test]
-fn the_control_plane_address_must_be_https_or_this_machine() {
-    assert!(check_cp_url("https://cp.example.org/").is_ok());
+fn the_control_plane_address_must_be_https_or_local() {
     assert_eq!(check_cp_url("https://cp.example.org/").unwrap(), "https://cp.example.org");
-    assert!(check_cp_url("http://127.0.0.1:8080").is_ok());
-    assert!(check_cp_url("http://localhost:8080").is_ok());
-    assert!(check_cp_url("http://cp.example.org").is_err(), "the routing token would travel in the clear");
-    assert!(check_cp_url("http://10.0.0.5").is_err());
+    for local in ["http://127.0.0.1:8080", "http://localhost:8080", "http://control-plane:8090", "http://10.0.0.5"] {
+        assert!(check_cp_url(local).is_ok(), "{local}");
+    }
+    assert!(!plain_http_beyond_this_machine("http://127.0.0.1:8080"));
+    assert!(plain_http_beyond_this_machine("http://control-plane:8090"), "a LAN address is allowed, with a warning");
+    assert!(!plain_http_beyond_this_machine("https://cp.example.org"));
+    assert!(check_cp_url("http://cp.example.org").is_err(), "the routing token would cross the internet in the clear");
+    assert!(check_cp_url("http://93.184.216.34").is_err());
     assert!(check_cp_url("ftp://x").is_err());
     assert!(check_cp_url("nonsense").is_err());
 }
@@ -219,4 +222,36 @@ fn the_address_comes_from_cp_url_or_the_edge_cert_url_and_empty_means_none() {
     assert_eq!(with(&[("CT_AGENT_CP_URL", "  ")]), None);
     assert_eq!(with(&[("CT_AGENT_EDGE_CERT_URL", "https://b")]).as_deref(), Some("https://b"));
     assert_eq!(with(&[("CT_AGENT_CP_URL", "https://a"), ("CT_AGENT_EDGE_CERT_URL", "https://b")]).as_deref(), Some("https://a"));
+}
+
+/// A refused proof must wake the worker whatever it was sleeping for: with a binding that has
+/// two weeks to live the worker looks again in an hour, and an owner's reset cannot wait for that.
+/// And it asks the control plane at most once per gap (a minute in production) however often the edge refuses.
+#[tokio::test]
+async fn a_refused_proof_wakes_the_worker_but_it_asks_only_once_per_gap() {
+    let cp = start_cp(Mode::Offers, 14 * 24 * 3600).await;
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(&dir);
+    let gate = Arc::new(ProofGate::new(Some(files.clone())));
+    let worker = tokio::spawn(run_after(std::time::Duration::ZERO, std::time::Duration::from_secs(2), files.clone(), cp.url.clone(), token(), gate.clone()));
+    let binds = || cp.binds.lock().unwrap().len();
+    let until = |n: usize| async move {
+        for _ in 0..50 {
+            if binds() >= n {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    };
+    assert!(until(1).await, "first enrolment");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(binds(), 1, "a fresh two-week binding is left alone");
+    gate.note_proof_refused();
+    assert!(until(2).await, "the refusal woke the worker long before its hour was up");
+    assert!(!gate.proof_refused_pending(), "the new binding settles it");
+    gate.note_proof_refused();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(binds(), 2, "not again within the gap");
+    worker.abort();
 }
