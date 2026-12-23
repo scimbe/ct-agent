@@ -97,7 +97,24 @@ partitioning exist), the claim in its commit message is corrected here.
 - **Sign-in**: per application by default (K derived from the app host, one member). A common K
   for several applications is a configuration, not built for 0.9.
 - **Kill switch**: the provider's `control` document is polled by K; kill wipes K and tells the
-  relay. User's own kill: the button in K's frame on the status page (`/.ct-wrap/`).
+  relay. User's own kill: a link on the status page opens `https://K/.ct-wrap/forget` as a
+  **top-level window** (`rel=noopener`); that page sends `X-Frame-Options: DENY` and
+  `frame-ancestors 'none'`, so A cannot frame, overlay or restyle it, and it shows K's host in
+  the address bar. The wipe needs a click on that page. (A script in A can still open the
+  window, but cannot click in it; at worst it prompts the user, which is a nuisance, not a loss.)
+  There is no `forget` in the iframe at all, so clickjacking has nothing to aim at.
+- **What `exchange` hands back and accepts**: K removes `Set-Cookie`, `Set-Cookie2`,
+  `Authorization`, `Proxy-Authorization` and anything it added from the jar from every answer, and
+  returns no jar content, grant or token. The request is `{method, path+query, headers, body}`:
+  the host is fixed by K (the service's own), a path below `/.ct-wrap/` and the stream targets of
+  the control plane and of grant renewal are refused, so A cannot reach renewal or any endpoint of
+  the provider through K. Tested by name (`exchange never returns Set-Cookie`, `exchange refuses
+  /.ct-wrap/ paths`).
+- **Costs against the current shell** (to be measured on the demo application): one tunnel session
+  per tab instead of one per worker (more handshakes, more sessions at the provider); a
+  navigation with no open tab of A and a non-HTML answer (a download link typed or opened from
+  outside) errors, while a link opened in a new tab from an open tab works: the worker asks the
+  open tab's relay.
 
 ### Naming and the provider
 
@@ -105,7 +122,9 @@ partitioning exist), the claim in its commit message is corrected here.
 there is no wildcard certificate, one certificate per application host would otherwise be needed, so
 the control plane must treat K as a second name of the same tunnel: claimed with the host, revoked
 with it (see "CADS-Tunnel"). First labels ending in `-keys` are not claimable as application
-hosts (collision), nor over 58 characters.
+hosts (collision), nor over 58 characters. Collision rule in the control plane, both ways: refuse
+claiming `<x>-keys` when `<x>` belongs to somebody else, and `<x>` when `<x>-keys` already belongs
+to somebody else; K is released with the application host.
 
 The agent (`expose --web`) and the reference provider choose by `Host`: the application host
 serves what it did (page, worker, relay, calls); K serves `/.ct-wrap/k.html`, the engine files
