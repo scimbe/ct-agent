@@ -750,3 +750,40 @@ fn a_rekey_end_is_told_from_every_other_end_of_a_channel_command() {
     assert!(!is_rekey_end(text.as_ref()), "only the session's own io error counts");
     assert_eq!(REKEY_EXIT, 75);
 }
+
+/// F1: the PQ handshake budget of the direct listener is per client address, with the total as a
+/// second bound, and a flood at the direct port cannot use up the relayed streams' budget.
+#[test]
+fn one_direct_client_cannot_drain_the_pq_handshake_budget() {
+    use ct_common::ctwrap::e2e::KemGate;
+    let (node, peer) = (Node::new(), Node::new());
+    let key = node.key_path();
+    let peers_path = node.dir.path().join("peers-gate");
+    std::fs::write(&peers_path, format!("{}\n", peer.descriptor().encode())).unwrap();
+    let peers = peers_path.to_str().unwrap();
+    let s = MeshPqSettings::from_lookup(bare_lookup(&[
+        ("CT_MESH_PQ_KEY", &key),
+        ("CT_TUNNEL_PQ_CLIENTS", peers),
+        ("CT_TUNNEL_PQ_HANDSHAKES_PER_10S", "16"),
+    ]))
+    .unwrap()
+    .unwrap();
+    let ip = |s: &str| TunnelSource::Direct(s.parse().unwrap());
+    let drain = |from: TunnelSource, gate: &WindowKemGate<fn() -> u64>| (0..64).filter(|_| gate.admit(&from.gate_key())).count();
+
+    // One anonymous address gets its share (16 / 8) and no more ...
+    assert_eq!(drain(ip("203.0.113.7"), &s.direct_gate), 2);
+    // ... and everybody else is still served: two more addresses take their shares ...
+    assert_eq!(drain(ip("203.0.113.8"), &s.direct_gate), 2);
+    assert_eq!(drain(ip("2001:db8:1:2::1"), &s.direct_gate), 2);
+    // ... an IPv6 client is one source per /64, however its low bits vary ...
+    assert_eq!(drain(ip("2001:db8:1:2:ffff::9"), &s.direct_gate), 0);
+    assert_eq!(drain(ip("2001:db8:1:3::1"), &s.direct_gate), 2);
+    // ... an IPv4-mapped address is the IPv4 address ...
+    assert_eq!(drain(ip("::ffff:203.0.113.7"), &s.direct_gate), 0);
+    // ... the global bound still holds (16 in all, 4 sources of 2 used so far; 4 more fit) ...
+    let many: usize = (0..64u8).map(|n| drain(ip(&format!("198.51.100.{n}")), &s.direct_gate)).sum();
+    assert_eq!(many, 16 - 8, "the total is the second bound");
+    // ... and the relayed streams' bucket was never touched by any of it.
+    assert_eq!(drain(TunnelSource::Relayed, &s.tunnel_gate), 16);
+}

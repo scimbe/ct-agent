@@ -1595,7 +1595,7 @@ where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    serve_noise_stream_with_policy(send, recv, origin, origin_keys, metrics, gate, None, None).await
+    serve_noise_stream_with_policy(send, recv, origin, origin_keys, metrics, gate, None, None, None).await
 }
 
 /// A stream half that fails with `TimedOut` once `deadline` has passed, until [`PreAuth::lift`]
@@ -1653,6 +1653,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PreAuth<T> {
     }
 }
 
+/// The PQ admission source of a stream: the client's address on the direct path, the Edge
+/// (one source) when relayed (F1).
+fn tunnel_source(peer_ip: Option<std::net::IpAddr>) -> crate::mesh_pq::TunnelSource {
+    peer_ip.map_or(crate::mesh_pq::TunnelSource::Relayed, crate::mesh_pq::TunnelSource::Direct)
+}
+
 /// [`serve_noise_stream`] with the direct-connect routing-token check
 /// (ct-agent#45 slice 1). `direct_policy = Some(..)` is the direct path
 /// ([`serve_direct`]): the initiator's handshake payload is parsed as a
@@ -1671,6 +1677,7 @@ pub async fn serve_noise_stream_with_policy<S, R>(
     gate: &local_auth::LocalAuthGate,
     direct_policy: Option<&DirectTokenPolicy>,
     preauth_deadline: Option<tokio::time::Instant>,
+    peer_ip: Option<std::net::IpAddr>,
 ) -> Result<(), BoxError>
 where
     S: AsyncWrite + Unpin,
@@ -1692,7 +1699,7 @@ where
     // Profile mesh-pq (mesh_pq.rs): with CT_TUNNEL_E2E unset this is `read_frame` and the
     // classic handshake below, unchanged. Otherwise a client that opens with the ct-e2e/1
     // preamble gets the whole hybrid handshake here, direct-token check included.
-    let opening = crate::mesh_pq::read_tunnel_opening(&mut send, &mut recv, origin_keys, |payload| {
+    let opening = crate::mesh_pq::read_tunnel_opening(&mut send, &mut recv, origin_keys, tunnel_source(peer_ip), |payload| {
         check_direct_token(direct_policy, payload).is_ok()
     })
     .await;
@@ -1800,7 +1807,7 @@ where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    serve_noise_udp_with_policy(send, recv, origin, origin_keys, None, None).await
+    serve_noise_udp_with_policy(send, recv, origin, origin_keys, None, None, None).await
 }
 
 /// [`serve_noise_udp`] with the direct-connect routing-token check (ct-agent#45
@@ -1814,6 +1821,7 @@ pub async fn serve_noise_udp_with_policy<S, R>(
     origin_keys: &[[u8; 32]],
     direct_policy: Option<&DirectTokenPolicy>,
     preauth_deadline: Option<tokio::time::Instant>,
+    peer_ip: Option<std::net::IpAddr>,
 ) -> Result<(), BoxError>
 where
     S: AsyncWrite + Unpin,
@@ -1828,7 +1836,7 @@ where
     let mut send = PreAuth::new(send, preauth_deadline);
     let mut recv = PreAuth::new(recv, preauth_deadline);
     // Profile mesh-pq: see serve_noise_stream_with_policy.
-    let opening = crate::mesh_pq::read_tunnel_opening(&mut send, &mut recv, origin_keys, |payload| {
+    let opening = crate::mesh_pq::read_tunnel_opening(&mut send, &mut recv, origin_keys, tunnel_source(peer_ip), |payload| {
         check_direct_token(direct_policy, payload).is_ok()
     })
     .await?;
@@ -2020,6 +2028,7 @@ pub(crate) async fn serve_direct_within(
                         &gate,
                         Some(&policy),
                         Some(deadline),
+                        Some(conn.remote_address().ip()),
                     )
                     .await
                 }
@@ -2031,6 +2040,7 @@ pub(crate) async fn serve_direct_within(
                         &keys,
                         Some(&policy),
                         Some(deadline),
+                        Some(conn.remote_address().ip()),
                     )
                     .await
                 }
@@ -5634,6 +5644,7 @@ mod tests {
                 &gate,
                 policy.as_ref(),
                 None,
+                None,
             )
             .await
         });
@@ -5856,7 +5867,7 @@ mod tests {
         let (a_read, a_write) = tokio::io::split(agent_cipher);
         let origin_priv = origin_kp.private;
         let agent = tokio::spawn(async move {
-            serve_noise_udp_with_policy(a_write, a_read, origin_addr, &[origin_priv], Some(&policy), None)
+            serve_noise_udp_with_policy(a_write, a_read, origin_addr, &[origin_priv], Some(&policy), None, None)
                 .await
         });
 
