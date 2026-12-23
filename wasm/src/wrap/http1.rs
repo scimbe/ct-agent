@@ -129,7 +129,12 @@ pub fn encode_request_head(
         }
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(b": ");
-        out.extend_from_slice(value.trim().as_bytes());
+        // A header value reaches us as a JS string of bytes (fetch headers are byte strings):
+        // a character up to U+00FF is that one byte, not its two-byte UTF-8 form. Anything
+        // above U+00FF cannot have come from a byte string.
+        for c in value.trim_matches(|c| c == ' ' || c == '\t').chars() {
+            out.push(u8::try_from(u32::from(c)).map_err(|_| HttpError::BadHeader)?);
+        }
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"Accept-Encoding: identity\r\nConnection: close\r\n");
@@ -205,13 +210,17 @@ pub struct ResponseParser {
     state: State,
     buf: Vec<u8>,
     head_request: bool,
+    /// Where the next search for the end of the head starts: what was searched before cannot
+    /// hold it (minus the last three bytes, which may be the start of it). Without this a head
+    /// that arrives in tiny pieces is rescanned from the start each time.
+    scan_from: usize,
 }
 
 impl ResponseParser {
     /// `head_request`: the request was a HEAD, so the response has no body whatever its
     /// headers say.
     pub fn new(head_request: bool) -> Self {
-        Self { state: State::Head, buf: Vec::new(), head_request }
+        Self { state: State::Head, buf: Vec::new(), head_request, scan_from: 0 }
     }
 
     /// True once [`HttpEvent::End`] was returned.
@@ -233,7 +242,9 @@ impl ResponseParser {
                     return Ok(events);
                 }
                 State::Head => {
-                    let Some(end) = find(&self.buf, b"\r\n\r\n") else {
+                    let from = self.scan_from.min(self.buf.len());
+                    let Some(end) = find(&self.buf[from..], b"\r\n\r\n").map(|at| at + from) else {
+                        self.scan_from = self.buf.len().saturating_sub(3);
                         if self.buf.len() > MAX_HEAD_LEN {
                             return Err(HttpError::HeadTooLarge);
                         }
@@ -242,6 +253,7 @@ impl ResponseParser {
                     if end + 4 > MAX_HEAD_LEN {
                         return Err(HttpError::HeadTooLarge);
                     }
+                    self.scan_from = 0;
                     let head_bytes: Vec<u8> = self.buf.drain(..end + 4).collect();
                     let (head, body) = parse_head(&head_bytes[..end], self.head_request)?;
                     match head {
@@ -511,6 +523,43 @@ mod tests {
         assert!(!String::from_utf8(get).unwrap().contains("Content-Length"));
         let post = encode_request_head("POST", "/", "h", &[], None).unwrap();
         assert!(String::from_utf8(post).unwrap().contains("Content-Length: 0\r\n"));
+    }
+
+    #[test]
+    fn header_values_are_bytes_not_utf8() {
+        // U+00E9 from a JS byte string is the single byte 0xE9.
+        let out = encode_request_head("GET", "/", "h", &h(&[("X-Name", "caf\u{e9}")]), None).unwrap();
+        assert!(out.windows(8).any(|w| w == b"X-Name: " ) && out.windows(4).any(|w| w == b"caf\xe9"), "{out:?}");
+        assert!(!out.windows(2).any(|w| w == [0xc3, 0xa9]), "no UTF-8 form of e-acute");
+        // A character a byte string cannot hold.
+        assert_eq!(encode_request_head("GET", "/", "h", &h(&[("X", "\u{20ac}")]), None), Err(HttpError::BadHeader));
+    }
+
+    #[test]
+    fn a_head_in_tiny_pieces_is_found_and_the_limit_still_holds() {
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
+        let (events, done) = run(wire, false, 1).unwrap();
+        assert!(done);
+        assert_eq!(body_of(&events), b"hi");
+        // A head with no end, one byte at a time, is refused at the limit.
+        let mut parser = ResponseParser::new(false);
+        let mut refused = false;
+        for _ in 0..(MAX_HEAD_LEN + 8) {
+            if matches!(parser.feed(b"a"), Err(HttpError::HeadTooLarge)) {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused);
+        // The end marker split across feeds, at every position.
+        for cut in 1..4 {
+            let mut p = ResponseParser::new(false);
+            let marker = b"HTTP/1.1 204 No Content\r\n\r\n";
+            let at = marker.len() - 4 + cut;
+            assert!(p.feed(&marker[..at]).unwrap().is_empty());
+            let events = p.feed(&marker[at..]).unwrap();
+            assert!(matches!(events.first(), Some(HttpEvent::Head(_))), "{events:?}");
+        }
     }
 
     #[test]
