@@ -507,6 +507,26 @@ echo "ctq1 accept holder abcd" > "$T/bad.txt"
 badout="$(E=(CT_QS_SIDE=accept); run_qs "$T/mbad" channel --role member --yes --inbox "$T/bad.txt" 2>&1 || true)"
 check "a pasted line with the wrong hex length is ignored with a warning" grep -q 'expected 64 hex characters' <<<"$badout"
 
+# --- the setup.sh fetched when none sits next to the script is pinned by SHA-256 -------------
+sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+check "the pinned SETUP_SH_SHA256 is the hash of scripts/setup.sh (update it with setup.sh)" \
+  grep -q "^SETUP_SH_SHA256=\"$(sha "$ROOT/scripts/setup.sh")\"$" "$QS"
+fetch() { # fetch <url> [sha] : run only the download branch of setup_sh from a copy with no setup.sh beside it
+  local d="$T/dl-$RANDOM"; mkdir -p "$d/bin" "$d/work"; echo "$d" > "$T/lastd"; cp "$QS" "$d/bin/quickstart.sh"
+  ( cd "$d" && env -i PATH="$PATH" HOME="$d" CT_QS_SETUP_URL="$1" ${2:+CT_QS_SETUP_SHA256="$2"} \
+      bash -c "set -uo pipefail; C_B='' C_G='' C_Y='' C_R='' C_0=''; WORK='$d/work'; source '$d/bin/quickstart.sh' tunnel; p=\$(setup_sh) && echo \"path=\$p\"" 2>&1 )
+}
+mkdir -p "$T/srv"; printf '#!/bin/sh\necho real-setup\n' > "$T/srv/setup.sh"
+good="$(sha "$T/srv/setup.sh")"
+out="$(fetch "file://$T/srv/setup.sh" "$good")"
+check "a downloaded setup.sh with the pinned hash is used" grep -q '^path=.*/setup.sh$' <<<"$out"
+printf '#!/bin/sh\necho tampered\n' > "$T/srv/setup.sh"
+out="$(fetch "file://$T/srv/setup.sh" "$good")"
+check "a downloaded setup.sh with another hash is refused" grep -q 'does not match' <<<"$out"
+check "the refused file is not left to be run" test ! -e "$(cat "$T/lastd")/ct-quickstart/setup.sh"
+out="$(fetch "file://$T/srv/setup.sh")"
+check "without an override the pinned hash applies (a foreign file is refused)" grep -q 'does not match' <<<"$out"
+
 echo
 if [ "$fail" -eq 0 ]; then echo "all quickstart.sh checks passed"; else echo "quickstart.sh checks FAILED" >&2; fi
 exit "$fail"
