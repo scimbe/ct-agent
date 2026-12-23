@@ -305,26 +305,26 @@ const SIGNAL_TYPE_BYE: u8 = 4;
 const SIGNAL_NO_MLINE_INDEX: u16 = u16::MAX;
 
 impl SignalMessage {
-    fn encode(&self) -> Vec<u8> {
+    fn encode(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         match self {
             SignalMessage::Offer { sdp } => {
                 out.push(SIGNAL_TYPE_OFFER);
-                push_u16_str(&mut out, sdp);
+                push_u16_str(&mut out, sdp)?;
             }
             SignalMessage::Answer { sdp } => {
                 out.push(SIGNAL_TYPE_ANSWER);
-                push_u16_str(&mut out, sdp);
+                push_u16_str(&mut out, sdp)?;
             }
             SignalMessage::IceCandidate { candidate, sdp_mid, sdp_mline_index } => {
                 out.push(SIGNAL_TYPE_ICE);
-                push_u16_str(&mut out, candidate);
-                push_u8_str(&mut out, sdp_mid.as_deref().unwrap_or(""));
+                push_u16_str(&mut out, candidate)?;
+                push_u8_str(&mut out, sdp_mid.as_deref().unwrap_or(""))?;
                 out.extend_from_slice(&sdp_mline_index.unwrap_or(SIGNAL_NO_MLINE_INDEX).to_be_bytes());
             }
             SignalMessage::Bye => out.push(SIGNAL_TYPE_BYE),
         }
-        out
+        Ok(out)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, String> {
@@ -349,13 +349,19 @@ impl SignalMessage {
     }
 }
 
-fn push_u16_str(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+// A length that does not fit its prefix is an error, not a silently cut prefix in front of
+// the whole string (that would shift every field after it).
+fn push_u16_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    let len = u16::try_from(s.len()).map_err(|_| format!("signal message field of {} bytes exceeds {}", s.len(), u16::MAX))?;
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
-fn push_u8_str(out: &mut Vec<u8>, s: &str) {
-    out.push(s.len() as u8);
+fn push_u8_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    let len = u8::try_from(s.len()).map_err(|_| format!("signal message field of {} bytes exceeds {}", s.len(), u8::MAX))?;
+    out.push(len);
     out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 fn take_n<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
     if cur.len() < n {
@@ -380,14 +386,14 @@ fn take_u8_str(cur: &mut &[u8]) -> Result<String, String> {
 /// Encode a WebRTC SDP offer for sending -- encrypt the returned bytes with
 /// [`NoiseTransport::encrypt`] before putting them on the wire.
 #[wasm_bindgen(js_name = encodeSignalOffer)]
-pub fn encode_signal_offer(sdp: &str) -> Vec<u8> {
-    SignalMessage::Offer { sdp: sdp.to_string() }.encode()
+pub fn encode_signal_offer(sdp: &str) -> Result<Vec<u8>, JsError> {
+    SignalMessage::Offer { sdp: sdp.to_string() }.encode().map_err(|e| JsError::new(&e))
 }
 
 /// Encode a WebRTC SDP answer for sending.
 #[wasm_bindgen(js_name = encodeSignalAnswer)]
-pub fn encode_signal_answer(sdp: &str) -> Vec<u8> {
-    SignalMessage::Answer { sdp: sdp.to_string() }.encode()
+pub fn encode_signal_answer(sdp: &str) -> Result<Vec<u8>, JsError> {
+    SignalMessage::Answer { sdp: sdp.to_string() }.encode().map_err(|e| JsError::new(&e))
 }
 
 /// Encode a trickle-ICE candidate for sending. `sdp_mid`/`sdp_mline_index`
@@ -395,14 +401,14 @@ pub fn encode_signal_answer(sdp: &str) -> Vec<u8> {
 /// / `undefined` (JS) for "absent", matching a candidate gathered before the
 /// remote description is set.
 #[wasm_bindgen(js_name = encodeSignalIceCandidate)]
-pub fn encode_signal_ice_candidate(candidate: &str, sdp_mid: Option<String>, sdp_mline_index: Option<u16>) -> Vec<u8> {
-    SignalMessage::IceCandidate { candidate: candidate.to_string(), sdp_mid, sdp_mline_index }.encode()
+pub fn encode_signal_ice_candidate(candidate: &str, sdp_mid: Option<String>, sdp_mline_index: Option<u16>) -> Result<Vec<u8>, JsError> {
+    SignalMessage::IceCandidate { candidate: candidate.to_string(), sdp_mid, sdp_mline_index }.encode().map_err(|e| JsError::new(&e))
 }
 
 /// Encode the "hanging up" signal.
 #[wasm_bindgen(js_name = encodeSignalBye)]
-pub fn encode_signal_bye() -> Vec<u8> {
-    SignalMessage::Bye.encode()
+pub fn encode_signal_bye() -> Result<Vec<u8>, JsError> {
+    SignalMessage::Bye.encode().map_err(|e| JsError::new(&e))
 }
 
 /// Decode a signal message received from the peer (after [`NoiseTransport::decrypt`])
@@ -532,10 +538,22 @@ mod tests {
             SignalMessage::Answer { sdp: "v=0\r\no=- 3 4 IN IP4 127.0.0.1\r\n".to_string() },
             SignalMessage::Bye,
         ] {
-            let encoded = msg.encode();
+            let encoded = msg.encode().unwrap();
             let decoded = SignalMessage::decode(&encoded).unwrap();
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn overlong_signal_fields_are_refused_not_truncated() {
+        let sdp_ok = "a".repeat(usize::from(u16::MAX));
+        assert!(SignalMessage::Offer { sdp: sdp_ok }.encode().is_ok(), "exactly the largest length still encodes");
+        let err = SignalMessage::Offer { sdp: "a".repeat(usize::from(u16::MAX) + 1) }.encode().unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        let mid = SignalMessage::IceCandidate { candidate: "c".into(), sdp_mid: Some("m".repeat(256)), sdp_mline_index: None };
+        assert!(mid.encode().is_err(), "an sdpMid above 255 bytes");
+        let mid_ok = SignalMessage::IceCandidate { candidate: "c".into(), sdp_mid: Some("m".repeat(255)), sdp_mline_index: None };
+        assert_eq!(SignalMessage::decode(&mid_ok.encode().unwrap()).unwrap(), mid_ok);
     }
 
     #[test]
@@ -545,7 +563,7 @@ mod tests {
             sdp_mid: Some("audio".to_string()),
             sdp_mline_index: Some(0),
         };
-        assert_eq!(SignalMessage::decode(&full.encode()).unwrap(), full);
+        assert_eq!(SignalMessage::decode(&full.encode().unwrap()).unwrap(), full);
 
         // Both optional fields absent (a candidate gathered before the remote
         // description sets mid/mline-index) -- proves None isn't confused with
@@ -555,7 +573,7 @@ mod tests {
             sdp_mid: None,
             sdp_mline_index: None,
         };
-        assert_eq!(SignalMessage::decode(&bare.encode()).unwrap(), bare);
+        assert_eq!(SignalMessage::decode(&bare.encode().unwrap()).unwrap(), bare);
 
         // mline_index genuinely 0 (a real, valid index) must NOT decode as absent.
         let mline_zero = SignalMessage::IceCandidate {
@@ -563,7 +581,7 @@ mod tests {
             sdp_mid: None,
             sdp_mline_index: Some(0),
         };
-        let decoded = SignalMessage::decode(&mline_zero.encode()).unwrap();
+        let decoded = SignalMessage::decode(&mline_zero.encode().unwrap()).unwrap();
         assert_eq!(decoded, mline_zero);
         assert_ne!(decoded, bare, "Some(0) must stay distinguishable from None");
     }

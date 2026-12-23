@@ -20,6 +20,7 @@
   const COOKIE_AAD = 'ct-wrap cookie jar v1';
   const GRANT_TARGET = 'ct-wrap:grant';
   const GRANT_MAX_LEN = 16384;
+  const RENEW_TIMEOUT_MS = 30000;
   const WRITE_SLICE = 65536;
 
   class CtWrapError extends Error {
@@ -496,15 +497,29 @@
       const reader = stream.readable.getReader();
       const parts = [];
       let total = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.length;
-        if (total > GRANT_MAX_LEN) {
-          stream.reset();
-          throw new CtWrapError('grant_invalid', 'the renewal answer is too long');
+      // A renewal that never answers would leave the member without a retry (the caller
+      // holds `_renewing` until this returns): give it a deadline.
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        stream.reset();
+      }, RENEW_TIMEOUT_MS);
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.length;
+          if (total > GRANT_MAX_LEN) {
+            stream.reset();
+            throw new CtWrapError('grant_invalid', 'the renewal answer is too long');
+          }
+          parts.push(value);
         }
-        parts.push(value);
+      } catch (e) {
+        if (timedOut) throw new CtWrapError('timeout', 'the grant renewal did not answer in ' + RENEW_TIMEOUT_MS / 1000 + ' s');
+        throw e;
+      } finally {
+        clearTimeout(timer);
       }
       stream.finish();
       const grant = new Uint8Array(total);
@@ -644,6 +659,23 @@
       });
     },
 
+    // Store `value` under `key` unless something is there already. True if this call stored it.
+    async putIfAbsent(key, value) {
+      const db = await this._open();
+      const tx = db.transaction(DB_STORE, 'readwrite');
+      const request = tx.objectStore(DB_STORE).add(value, key);
+      let stored = true;
+      request.onerror = (event) => {
+        // ConstraintError: another context was first. Not a failure of the transaction.
+        stored = false;
+        event.preventDefault();
+      };
+      return new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve(stored);
+        tx.onerror = tx.onabort = () => reject(new CtWrapError('storage', String(tx.error)));
+      });
+    },
+
     async del(key) {
       const db = await this._open();
       const tx = db.transaction(DB_STORE, 'readwrite');
@@ -672,9 +704,10 @@
       let key = await this.get('seal-key');
       if (!key) {
         key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-        await this.put('seal-key', key);
-        // Another context may have stored one at the same time; whichever is in the
-        // database is the key.
+        // `add`, not `put`: the page and the worker may both get here on the first use, and
+        // a later put would replace the key the other already sealed a record with. The
+        // first one stays; whichever is in the database is the key.
+        await this.putIfAbsent('seal-key', key);
         key = await this.get('seal-key');
       }
       return key;
@@ -779,7 +812,7 @@
   // operator's hybrid signature (Ed25519 and ML-DSA-65) over channel id and manifest. The
   // channel id is the anchor: it comes from the invite code, later from the stored member,
   // never from this origin's TLS certificate.
-  //   expect.build, expect.wasmSha256, expect.swSha256: what the running code was built with
+  //   expect.build, expect.version, expect.wasmSha256, expect.swSha256: what the running code was built with
   //     (CT_WRAP_BUILD); each given value must be the signed one.
   //   options.base: the provider's ct-wrap path, default '/.ct-wrap/'
   //   options.files: names of bundle files to fetch and compare with the signed hashes
@@ -812,6 +845,19 @@
     if (want.build && manifest.build !== want.build) {
       throw refuse('this code is build ' + want.build + ', the operator signed build ' + manifest.build);
     }
+    // Freshness: the manifest names a version number (a counter the build carries; the
+    // statement signs the manifest, so the operator signs the number). This code is the
+    // signed version, and this browser never goes back below the highest one it has seen
+    // verified: a provider cannot keep a member on an older build the operator signed
+    // before, however consistent that build is in itself.
+    if (!Number.isSafeInteger(manifest.version) || manifest.version < 1) throw refuse('the signed manifest names no version');
+    if (want.version !== undefined && manifest.version !== want.version) {
+      throw refuse('this code is version ' + want.version + ', the operator signed version ' + manifest.version);
+    }
+    const floor = await Store.get('shell-floor');
+    if (Number.isSafeInteger(floor) && manifest.version < floor) {
+      throw refuse('the operator signed version ' + manifest.version + ' but this browser has seen version ' + floor + ': older builds are refused');
+    }
     if (want.wasmSha256 && signed('ct-wrap.wasm') !== want.wasmSha256) throw refuse('the wasm module of this code is not the signed one');
     if (want.swSha256 && signed('sw.js') !== want.swSha256) throw refuse('the service worker of this code is not the signed one');
     for (const name of (options && options.files) || []) {
@@ -824,6 +870,8 @@
       const digest = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
       if (digest !== signed(name)) throw refuse(name + ' is not the signed one (sha256 ' + digest + ')');
     }
+    // Raise the floor only once every check passed.
+    if (!Number.isSafeInteger(floor) || manifest.version > floor) await Store.put('shell-floor', manifest.version);
     return manifest;
   }
 

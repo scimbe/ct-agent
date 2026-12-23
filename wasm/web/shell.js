@@ -2,7 +2,7 @@
 // application". The provider agent delivers this page for every navigation the service
 // worker does not answer, and at /.ct-wrap/ as the status page.
 //
-// The build writes window.CT_WRAP_BUILD = { build, wasmSha256, swSha256 } in front. The
+// The build writes window.CT_WRAP_BUILD = { build, version, wasmSha256, swSha256 } in front. The
 // chain of integrity: index.html names this file, the SDK and the wasm glue with SRI; this
 // file names the wasm module and the service worker by SHA-256 and checks both before use.
 //
@@ -12,6 +12,8 @@
 // worker is registered only if this code is the signed build and every file the provider
 // delivers has the signed hash. What stays: this file is the one that checks. Who replaces
 // the page as a whole on its way runs code that does not (ADR-0028, "Browser path").
+// `version` (wasm/web/VERSION) is signed with the manifest; the browser keeps the highest it
+// has verified and refuses a lower one, so a signed older build cannot be put back.
 (function () {
   'use strict';
 
@@ -19,7 +21,7 @@
   const BUILD = window.CT_WRAP_BUILD;
   const RELOAD_KEY = 'ct-wrap-reloads';
   const SIGNED = {
-    expect: { build: BUILD.build, wasmSha256: BUILD.wasmSha256, swSha256: BUILD.swSha256 },
+    expect: { build: BUILD.build, version: BUILD.version, wasmSha256: BUILD.wasmSha256, swSha256: BUILD.swSha256 },
     files: ['index.html', 'shell.js', 'shell.css', 'ct-wrap.js', 'ct-wrap-wasm.js', 'ct-wrap.wasm', 'sw.js'],
   };
   const $ = (id) => document.getElementById(id);

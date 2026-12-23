@@ -38,7 +38,9 @@ if [ "$locked" != "$WASM_BINDGEN_VERSION" ]; then
 fi
 
 sha() { sha256sum "$1" | cut -d' ' -f1; }
-sri() { printf 'sha384-%s' "$(openssl dgst -sha384 -binary "$1" | base64 -w0)"; }
+# base64 without line breaks, portable (GNU and BSD base64 differ in the flag for it)
+sri() { printf 'sha384-%s' "$(openssl dgst -sha384 -binary "$1" | base64 | tr -d '\n')"; }
+size() { wc -c < "$1" | tr -d ' '; }
 
 build_into() {
   local src=$1 dst=$2 target=$3
@@ -52,6 +54,7 @@ build_into() {
 
   local work
   work=$(mktemp -d)
+  trap "rm -rf '$work'" RETURN
   wasm-bindgen --target no-modules --no-typescript --out-dir "$work" --out-name ct-wrap-wasm \
     "$target/wasm32-unknown-unknown/release/ct_agent_wasm.wasm"
 
@@ -67,20 +70,27 @@ build_into() {
   local build
   build=$( {
     for f in ct-wrap.wasm ct-wrap-wasm.js ct-wrap.js shell.css; do printf '%s %s\n' "$f" "$(sha "$dst/$f")"; done
-    for f in sw.js shell.js index.html; do printf 'src/%s %s\n' "$f" "$(sha "$src/wasm/web/$f")"; done
+    for f in sw.js shell.js index.html VERSION; do printf 'src/%s %s\n' "$f" "$(sha "$src/wasm/web/$f")"; done
   } | sha256sum | cut -d' ' -f1)
   local wasm_sha
   wasm_sha=$(sha "$dst/ct-wrap.wasm")
+  # The version is a counter someone raises on purpose (wasm/web/VERSION). It is signed with
+  # the manifest, and a browser refuses a signed version below the highest it has verified.
+  local version
+  version=$(tr -d ' \n' < "$src/wasm/web/VERSION")
+  case "$version" in
+    ''|*[!0-9]*|0*) echo "build.sh: wasm/web/VERSION must be a positive integer, got '$version'" >&2; exit 1 ;;
+  esac
 
   # The service worker is one file: a worker cannot check a script it imports before it runs.
   {
-    printf 'self.CT_WRAP_BUILD = {"build":"%s","wasmSha256":"%s"};\n' "$build" "$wasm_sha"
+    printf 'self.CT_WRAP_BUILD = {"build":"%s","version":%s,"wasmSha256":"%s"};\n' "$build" "$version" "$wasm_sha"
     cat "$dst/ct-wrap-wasm.js"; printf '\n'
     cat "$dst/ct-wrap.js"; printf '\n'
     cat "$src/wasm/web/sw.js"
   } > "$dst/sw.js"
   {
-    printf 'window.CT_WRAP_BUILD = {"build":"%s","wasmSha256":"%s","swSha256":"%s"};\n' "$build" "$wasm_sha" "$(sha "$dst/sw.js")"
+    printf 'window.CT_WRAP_BUILD = {"build":"%s","version":%s,"wasmSha256":"%s","swSha256":"%s"};\n' "$build" "$version" "$wasm_sha" "$(sha "$dst/sw.js")"
     cat "$src/wasm/web/shell.js"
   } > "$dst/shell.js"
 
@@ -104,13 +114,13 @@ build_into() {
     esac
   }
   {
-    printf '{\n  "v": 1,\n  "build": "%s",\n  "files": {\n' "$build"
+    printf '{\n  "v": 1,\n  "build": "%s",\n  "version": %s,\n  "files": {\n' "$build" "$version"
     local first=1
     for f in ct-wrap-wasm.js ct-wrap.js ct-wrap.wasm index.html shell.css shell.js sw.js; do
       [ $first = 1 ] || printf ',\n'
       first=0
       printf '    "%s": {"sha256": "%s", "sri": "%s", "bytes": %s, "type": "%s"}' \
-        "$f" "$(sha "$dst/$f")" "$(sri "$dst/$f")" "$(stat -c %s "$dst/$f")" "$(type_of "$f")"
+        "$f" "$(sha "$dst/$f")" "$(sri "$dst/$f")" "$(size "$dst/$f")" "$(type_of "$f")"
     done
     printf '\n  }\n}\n'
   } > "$dst/manifest.json"
