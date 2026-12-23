@@ -110,7 +110,7 @@ base64 = "0.22"
 # snow::TransportState explicitly (ct_common::noise already depends on it at
 # the same version -- this makes the already-transitive dependency direct so
 # the type can be spelled in a function signature).
-snow = "0.9"
+snow = "0.10"
 # ct-wrap: `wrap.toml`, the configuration of an `expose` (parse only).
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 # ct-wrap: the public half of a stored X25519 key, and wiping key material read from disk.
