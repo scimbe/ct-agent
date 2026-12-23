@@ -271,7 +271,11 @@ impl Args {
 
 /// `90d`, `24h`, `30m`, `45s`.
 pub fn parse_span(text: &str) -> Result<u64, String> {
-    let (digits, unit) = text.split_at(text.len().saturating_sub(1));
+    // The last CHARACTER, not the last byte: `5д` ends in a two-byte character.
+    let (digits, unit) = match text.char_indices().next_back() {
+        Some((at, _)) => text.split_at(at),
+        None => ("", ""),
+    };
     let factor = match unit {
         "s" => 1,
         "m" => 60,
@@ -2217,6 +2221,10 @@ mod tests {
         assert_eq!(parse_span("24h").unwrap(), 86_400);
         assert_eq!(parse_span("90d").unwrap(), 7_776_000);
         assert!(parse_span("0h").is_err() && parse_span("h").is_err() && parse_span("12").is_err() && parse_span("").is_err());
+        // F24: a multi-byte last character is a usage error, not a panic at a non-boundary split.
+        for bad in ["5д", "д", "12日", "5h日", "🙂"] {
+            assert!(parse_span(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
