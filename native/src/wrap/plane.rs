@@ -141,7 +141,7 @@ pub struct Shared {
     /// Unix time a leg was last parked at an edge relay (or a member paired to one); 0 if never.
     pub relay_parked_at: AtomicU64,
     signed_revocations: Mutex<Option<(u64, u64, Vec<u8>)>>,
-    redeem_window: Mutex<(u64, u32)>,
+    redeem_budget: Mutex<RedeemBudget>,
     /// The newest short-lived grant of each member of the browser entrance: member, when it
     /// was signed, the lifetime that was asked for, its bytes. Asked again for the same
     /// lifetime within a quarter of it, a member gets the same bytes: no signature and no
@@ -164,7 +164,25 @@ pub enum RenewRefusal {
 pub const HANDSHAKES_PER_SOURCE: u32 = 20;
 /// Handshakes all sources together may start per 10 s.
 pub const HANDSHAKES_TOTAL: u32 = 400;
+/// Redemptions that reach the signature checks per 10 s, all sources together: a backstop for
+/// what costs crypto, no longer the first line (F15).
 const REDEMPTIONS_PER_WINDOW: u32 = 40;
+/// ... one source address may make per 10 s.
+pub const REDEMPTIONS_PER_SOURCE: u32 = 8;
+/// ... against one invitation (its seed commitment) per 10 s, whatever the source.
+pub const REDEMPTIONS_PER_INVITATION: u32 = 8;
+/// Distinct sources and invitations remembered per window; beyond it the window's table is full
+/// and an unseen key is refused (its own window ends in 10 s).
+const REDEMPTION_TABLE_MAX: usize = 4096;
+
+/// The redemption budget of one 10 s window.
+#[derive(Default)]
+struct RedeemBudget {
+    window: u64,
+    total: u32,
+    sources: std::collections::HashMap<std::net::IpAddr, u32>,
+    invitations: std::collections::HashMap<[u8; 32], u32>,
+}
 
 impl Shared {
     /// Assemble the shared state of an `expose` about to run.
@@ -193,7 +211,7 @@ impl Shared {
             published_at: AtomicU64::new(0),
             relay_parked_at: AtomicU64::new(0),
             signed_revocations: Mutex::new(None),
-            redeem_window: Mutex::new((0, 0)),
+            redeem_budget: Mutex::new(RedeemBudget::default()),
             web_grants: Mutex::new(HashMap::new()),
             state,
         }))
@@ -270,28 +288,71 @@ impl Shared {
         std::fs::read(self.state.dir.join("invitations").join(hex_encode(commit))).ok()
     }
 
-    fn redemption_allowed(&self) -> bool {
+    /// Charge one redemption attempt against its source, its invitation and the global backstop.
+    /// Called only for a request that names an invitation this journal knows (F15): a flood of
+    /// requests for invitations that do not exist, which anyone can send, never reaches it.
+    fn redemption_allowed(&self, source: Option<std::net::IpAddr>, commit: &[u8; 32]) -> bool {
         let window = kem_window();
-        let mut w = self.redeem_window.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if w.0 != window {
-            *w = (window, 0);
+        let mut b = self.redeem_budget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if b.window != window {
+            *b = RedeemBudget { window, ..RedeemBudget::default() };
         }
-        w.1 += 1;
-        w.1 <= REDEMPTIONS_PER_WINDOW
+        let charge = |count: &mut u32, limit: u32| {
+            *count += 1;
+            *count <= limit
+        };
+        let by_invitation = if b.invitations.len() >= REDEMPTION_TABLE_MAX && !b.invitations.contains_key(commit) {
+            false
+        } else {
+            charge(b.invitations.entry(*commit).or_insert(0), REDEMPTIONS_PER_INVITATION)
+        };
+        let by_source = match source {
+            None => true,
+            Some(ip) if b.sources.len() >= REDEMPTION_TABLE_MAX && !b.sources.contains_key(&ip) => false,
+            Some(ip) => charge(b.sources.entry(ip).or_insert(0), REDEMPTIONS_PER_SOURCE),
+        };
+        if !(by_invitation && by_source) {
+            return false;
+        }
+        b.total += 1;
+        b.total <= REDEMPTIONS_PER_WINDOW
+    }
+
+    /// [`redeem_from`](Self::redeem_from) for a request whose source is not known (a request a
+    /// control plane deposited): it is charged to its invitation and the global backstop only.
+    pub fn redeem(&self, body: &[u8]) -> (StatusCode, Vec<u8>) {
+        self.redeem_from(body, None)
+    }
+
+    /// Whether the journal has an entry for the invitation with this seed commitment (looked at
+    /// again after a reload, as `expose invite` is another process).
+    fn knows_invitation(&self, commit: &[u8; 32]) -> bool {
+        let mut journal = self.journal();
+        if journal.lookup(commit).is_some() {
+            return true;
+        }
+        self.reload(&mut journal).is_ok() && journal.lookup(commit).is_some()
     }
 
     /// Answer a redemption request: issue the grant, or keep the request for `expose confirm`.
-    pub fn redeem(&self, body: &[u8]) -> (StatusCode, Vec<u8>) {
+    /// `source` is who sent it, when that is known: the budget is per source, per invitation and,
+    /// as a backstop, global, and it is charged only once the invitation is one of this journal's.
+    pub fn redeem_from(&self, body: &[u8], source: Option<std::net::IpAddr>) -> (StatusCode, Vec<u8>) {
         let Ok(request) = RedeemRequest::decode(body) else {
             return (StatusCode::BAD_REQUEST, b"malformed request".to_vec());
         };
         if request.invitation.invitation.channel != self.channel {
             return (StatusCode::NOT_FOUND, b"unknown channel".to_vec());
         }
-        if !self.redemption_allowed() {
+        let commit = request.invitation.invitation.seed_commit;
+        // An invitation this journal never issued is refused as before, without costing anyone
+        // else a share of the budget: the channel id is public, so anybody can send these.
+        if !self.knows_invitation(&commit) {
+            return (StatusCode::FORBIDDEN, b"refused".to_vec());
+        }
+        if !self.redemption_allowed(source, &commit) {
             return (StatusCode::TOO_MANY_REQUESTS, b"busy".to_vec());
         }
-        let commit = request.invitation.invitation.seed_commit;
         let Ok(_lock) = lock(&self.state.dir) else {
             return (StatusCode::SERVICE_UNAVAILABLE, b"journal unavailable".to_vec());
         };
@@ -448,12 +509,16 @@ struct DepositReq {
     request: String,
 }
 
-async fn post_redemption(State(shared): State<Arc<Shared>>, Json(req): Json<DepositReq>) -> Api {
+async fn post_redemption(
+    State(shared): State<Arc<Shared>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(req): Json<DepositReq>,
+) -> Api {
     let Some(body) = unhex(&req.request) else {
         return Err(refusal(StatusCode::BAD_REQUEST, "malformed request"));
     };
     // Two signature checks and an fsync: not on the reactor.
-    let (status, answer) = tokio::task::spawn_blocking(move || shared.redeem(&body))
+    let (status, answer) = tokio::task::spawn_blocking(move || shared.redeem_from(&body, Some(peer.ip())))
         .await
         .unwrap_or((StatusCode::INTERNAL_SERVER_ERROR, b"internal error".to_vec()));
     match status {
@@ -1025,7 +1090,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let app = router(shared.clone());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap()
+        });
         let client = PlaneClient::new(&url, &shared.channel).unwrap();
         Rig { _tmp: tmp, shared, client, url }
     }
@@ -1171,6 +1238,69 @@ mod tests {
         // Nothing was spent: the real request still works.
         let req = request(&rig, &inv, &m).await;
         assert!(matches!(rig.client.redeem(req).await.unwrap(), Redeemed::Grant(_)));
+    }
+
+    /// F15: requests for invitations this journal never issued are refused without spending the
+    /// budget a real invitation needs. The channel id is public, so anybody can send these.
+    #[tokio::test]
+    async fn garbage_for_unknown_invitations_does_not_use_up_the_budget_of_a_real_one() {
+        let rig = rig(false).await;
+        let real = invite(&rig, 600);
+        let m = member(&rig, "m");
+        let now = now_unix();
+        // Signed by this operator for this channel, but never recorded in the journal.
+        let phantom = create_invitation(
+            &rig.shared.state.operator,
+            &rig.shared.descriptor,
+            Direction::Initiate,
+            Rights::ReadWrite,
+            now + 600,
+            now + 3600,
+            &rig.url,
+            &mut OsRng,
+        )
+        .unwrap();
+        let bogus =
+            RedeemRequest::build(&phantom.code, &phantom.signed, &rig.shared.descriptor, &m.holder, &m.noise_public, m.mlkem.public(), now)
+                .unwrap()
+                .encode();
+        for i in 0..(REDEMPTIONS_PER_WINDOW * 3) {
+            let source = std::net::IpAddr::from([198, 51, 100, (i % 250) as u8]);
+            assert_eq!(rig.shared.redeem_from(&bogus, Some(source)).0, StatusCode::FORBIDDEN);
+        }
+        let req = request(&rig, &real, &m).await;
+        assert!(matches!(rig.client.redeem(req).await.unwrap(), Redeemed::Grant(_)), "the real invitation still redeems");
+    }
+
+    /// F15: one source, or one invitation, runs out of its own budget -- nobody else's.
+    #[tokio::test]
+    async fn a_source_and_an_invitation_each_run_out_of_their_own_share_only() {
+        // The budgets are per 10 s window: start early in one, so the counts below cannot straddle two.
+        while now_unix() % 10 > 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let rig = rig(false).await;
+        let (inv_a, inv_b, inv_c) = (invite(&rig, 600), invite(&rig, 600), invite(&rig, 600));
+        let m = member(&rig, "m");
+        let (req_a, req_b, req_c) = (request(&rig, &inv_a, &m).await, request(&rig, &inv_b, &m).await, request(&rig, &inv_c, &m).await);
+        let ip = |n: u8| std::net::IpAddr::from([203, 0, 113, n]);
+        // One source asking again and again (an idempotent replay costs nothing but budget).
+        for _ in 0..REDEMPTIONS_PER_SOURCE {
+            assert_eq!(rig.shared.redeem_from(&req_a, Some(ip(1))).0, StatusCode::OK);
+        }
+        assert_eq!(rig.shared.redeem_from(&req_a, Some(ip(1))).0, StatusCode::TOO_MANY_REQUESTS, "the source is out");
+        assert_eq!(rig.shared.redeem_from(&req_b, Some(ip(2))).0, StatusCode::OK, "another source, another invitation");
+        assert_eq!(
+            rig.shared.redeem_from(&req_b, Some(ip(1))).0,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the exhausted source is refused for every invitation"
+        );
+        // One invitation asked for by many sources.
+        for n in 0..REDEMPTIONS_PER_INVITATION {
+            assert_eq!(rig.shared.redeem_from(&req_c, Some(ip(10 + n as u8))).0, StatusCode::OK);
+        }
+        assert_eq!(rig.shared.redeem_from(&req_c, Some(ip(99))).0, StatusCode::TOO_MANY_REQUESTS, "the invitation is out");
+        assert_eq!(rig.shared.redeem_from(&req_b, Some(ip(98))).0, StatusCode::OK, "other invitations are not affected");
     }
 
     #[tokio::test]
