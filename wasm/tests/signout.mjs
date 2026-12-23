@@ -111,7 +111,8 @@ for (const layout of ['sibling', 'cross']) {
       // record is gone from the store, asked of the browser.
       await page.waitForSelector('html[data-ct-wrap=invite]', { timeout: 20000 });
       assert.equal(await hasMember(frame()), false, 'the member of the key origin is gone');
-      assert.equal((await stack.sockets()) <= 1, true);
+      // Only the reference provider can be asked how many tunnel sockets are open.
+      if (stack.sockets) assert.ok((await stack.sockets()) <= 1, 'no second session was opened');
     });
 
     test(`the window of its own says what it found: ${name}, ${layout}`, async (t) => {

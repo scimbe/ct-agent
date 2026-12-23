@@ -20,15 +20,23 @@ export const LAYOUTS = {
   cross: { app: 'app.localhost', keys: 'app-keys.localhost', sibling: 'evil.localhost', foreign: 'foreign.localhost' },
 };
 
-export function freePort() {
-  return new Promise((resolve, reject) => {
+// `count` different free ports, held until `release`: whoever listens on port 0 meanwhile (the
+// recorders) cannot be given one of them.
+export async function reservePorts(count) {
+  const servers = await Promise.all(Array.from({ length: count }, () => new Promise((resolve, reject) => {
     const server = createServer();
     server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  })));
+  const ports = servers.map((s) => s.address().port);
+  const release = () => Promise.all(servers.map((s) => new Promise((resolve) => s.close(resolve))));
+  return { ports, release };
+}
+
+export async function freePort() {
+  const { ports: [port], release } = await reservePorts(1);
+  await release();
+  return port;
 }
 
 function start(command, args, log) {
@@ -68,7 +76,7 @@ async function startAgentStack(options) {
   const agent = process.env.CT_WRAP_AGENT;
   const bundle = options.bundle || process.env.CT_WRAP_BUNDLE;
   if (!bundle) throw new Error('CT_WRAP_BUNDLE must be set (use run.sh)');
-  const [appPort, port] = [await freePort(), await freePort()];
+  const { ports: [appPort, port], release } = await reservePorts(2);
   const log = [];
   const state = mkdtempSync(path.join(tmpdir(), 'ct-wrap-agent-'));
   const env = { ...process.env, CT_AGENT_STATE_DIR: state, CT_AGENT_LOG_FORMAT: 'json' };
@@ -80,11 +88,12 @@ async function startAgentStack(options) {
         else resolve(stdout.trim());
       });
     });
-  const app = start('python3', [path.join(here, 'webapp', 'app.py'), String(appPort)], log);
   // The browser always talks to a relay in front of the entrance; with options.record it and
   // one on the application's leg keep what they carry.
   const front = await recorder(port);
   const back = options.record ? await recorder(appPort) : null;
+  await release();
+  const app = start('python3', [path.join(here, 'webapp', 'app.py'), String(appPort)], log);
   const names = LAYOUTS[options.layout || process.env.CT_WRAP_LAYOUT || 'sibling'];
   const origin = (options.tls ? 'https' : 'http') + '://' + names.app + ':' + front.port;
   let child = null;
@@ -184,13 +193,14 @@ export async function startStack(options = {}) {
   const provider = process.env.CT_WRAP_PROVIDER;
   const bundle = options.bundle || process.env.CT_WRAP_BUNDLE;
   if (!provider || !bundle) throw new Error('CT_WRAP_PROVIDER and CT_WRAP_BUNDLE must be set (use run.sh)');
-  const [appPort, port, adminPort] = [await freePort(), await freePort(), await freePort()];
+  const { ports: [appPort, port, adminPort], release } = await reservePorts(3);
   const log = [];
-  const app = start('python3', [path.join(here, 'webapp', 'app.py'), String(appPort)], log);
   // options.record: a recorder on each leg. The browser talks to the one in front of the
   // provider, the provider to the one in front of the application.
   const front = options.record ? await recorder(port) : null;
   const back = options.record ? await recorder(appPort) : null;
+  await release();
+  const app = start('python3', [path.join(here, 'webapp', 'app.py'), String(appPort)], log);
   const publicPort = front ? front.port : port;
   const args = ['--listen', '127.0.0.1:' + port, '--admin', '127.0.0.1:' + adminPort, '--app', '127.0.0.1:' + (back ? back.port : appPort),
     '--bundle', bundle, '--grant-secs', String(options.grantSecs || 900)];
