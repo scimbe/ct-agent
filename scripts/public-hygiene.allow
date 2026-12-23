@@ -1,0 +1,6 @@
+# Lines that scripts/check-public-hygiene.sh would flag and that are there on purpose.
+# One entry per line:  <path><TAB><sha256 of the line, without a leading "+" or a newline>
+#   printf '%s' 'THE LINE' | sha256sum
+# The line must also carry the marker "public-hygiene: allow". The check reads this file from the
+# BASE revision of a change, so a change cannot waive its own lines; an entry is reviewed when
+# it is merged. Commit messages, PR text, branch names and file names cannot be waived.
