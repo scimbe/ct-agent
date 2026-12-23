@@ -334,6 +334,17 @@ SSH through the tunnel (scimbe/ct-agent#204), like cloudflared's `access ssh`. T
         <hostname>:443 (SNI = hostname, TLS 1.3/1.2, no ALPN) trusting the public roots plus
         every certificate in --ca, piping ssh's stdin/stdout through the session. Diagnostics go
         to stderr prefixed `ct-agent ssh:`; stdout is the SSH byte stream and carries nothing else.
+    Agent key (scimbe/ct-agent#524): an edge that holds issuer keys can require that whoever registers
+        a tunnel proves it holds the key an issuer bound to that routing token (role 'V'); knowing the
+        token is then not enough. The key is in CT_AGENT_KEY_FILE and the issuer's signed binding in
+        CT_AGENT_KEY_BINDING_FILE (defaults <CT_AGENT_STATE_DIR>/agent-key.key and agent-key.binding;
+        both are re-read at every registration, so a renewed binding needs no restart). Without a key
+        the agent registers exactly as before. `ct-agent agent-key init` creates the key and prints its
+        public key (hex), which the issuer binds to the token; `agent-key show` prints it again;
+        `agent-key install <binding-file>` checks a binding against the key (and CT_AGENT_TOKEN, when
+        set) and stores it. An edge that does not know the proof, or does not trust the binding's
+        issuer, is served the old registration for 5 minutes before the proof is tried again.
+        Redundant agents of one token share one key file: the edge pins one key per tunnel.
 ";
 
 
@@ -666,6 +677,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Err(e) => {
                 eprint!("{}", ct_agent::ssh_access::SSH_USAGE);
                 eprintln!("ct-agent ssh-config: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+
+    // `agent-key init|show|install` (scimbe/ct-agent#524): manage the key the agent proves to the
+    // edge. `init` creates it if there is none and prints its public key (hex, stdout) -- the
+    // value an issuer binds to the routing token; `show` prints the same and what is installed;
+    // `install <file>` stores a binding after checking it against the key (and CT_AGENT_TOKEN).
+    if std::env::args().nth(1).as_deref() == Some("agent-key") {
+        let sub = std::env::args().nth(2).unwrap_or_default();
+        let files = ct_agent::agent_key::AgentKeyFiles::from_env_with(&|k| std::env::var(k).ok())?.ok_or(
+            "ct-agent agent-key: set CT_AGENT_STATE_DIR, or CT_AGENT_KEY_FILE and CT_AGENT_KEY_BINDING_FILE",
+        )?;
+        match sub.as_str() {
+            "init" => {
+                let (id, created) = ct_agent::agent_key::init_key(&files.key).map_err(|e| format!("ct-agent agent-key: {e}"))?;
+                eprintln!("ct-agent agent-key: {} {}", if created { "generated" } else { "already present at" }, files.key.display());
+                println!("{}", ct_agent::agent_key::public_key_hex(&id));
+            }
+            "show" => {
+                let id = ct_agent::identity::AgentIdentity::load_secret_from(&files.key)
+                    .map_err(|e| format!("ct-agent agent-key: {}: {e} (`ct-agent agent-key init` creates it)", files.key.display()))?;
+                println!("{}", ct_agent::agent_key::public_key_hex(&id));
+                match std::fs::read(&files.binding).ok().and_then(|b| ct_common::agent_binding::SignedAgentBinding::decode(&b).ok()) {
+                    Some(b) => eprintln!(
+                        "ct-agent agent-key: binding {} for tunnel '{}', issued at {}, expires at {} (unix time)",
+                        files.binding.display(),
+                        b.binding.tunnel_id,
+                        b.binding.issued_at,
+                        b.binding.expires_at
+                    ),
+                    None => eprintln!("ct-agent agent-key: no usable binding at {}", files.binding.display()),
+                }
+            }
+            "install" => {
+                let source = std::env::args().nth(3).ok_or("ct-agent agent-key install: give the binding file")?;
+                let token = match std::env::var("CT_AGENT_TOKEN") {
+                    Ok(s) if !s.trim().is_empty() => Some(parse_routing_token_hex(&s).ok_or("CT_AGENT_TOKEN is not a valid routing token")?),
+                    _ => None,
+                };
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let b = ct_agent::agent_key::install_binding(&files, std::path::Path::new(&source), token.as_ref(), now)
+                    .map_err(|e| format!("ct-agent agent-key install: {e}"))?;
+                eprintln!("ct-agent agent-key: installed {} (expires at unix time {})", files.binding.display(), b.binding.expires_at);
+            }
+            other => {
+                eprintln!("ct-agent agent-key: unknown subcommand '{other}' (expected init|show|install <binding-file>)");
                 std::process::exit(1);
             }
         }
