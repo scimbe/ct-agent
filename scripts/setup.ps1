@@ -1053,6 +1053,27 @@ function Install-Docker {
 }
 
 # --- 6. bring up to Gelb (default) or Grün ---------------------------------------
+# One admission poll. The routing token goes in the x-ct-agent-token header, like the agent's own
+# poll (acme_orchestrate.rs): a token in a URL path ends up in proxy and access logs. The old
+# token-in-path route is used ONLY when the control plane answers 404 on the new one (a control
+# plane from before the header route, ct-agent#98/#171); any other failure is a failed poll.
+$script:AdmissionLegacyNoted = $false
+function Get-AdmissionStatus {
+  $base = $env:CT_AGENT_CP_URL.TrimEnd('/')
+  try {
+    return Invoke-RestMethod -Uri "$base/agent/acme-admission/$($env:CT_AGENT_HOSTNAME)" -Headers @{ 'x-ct-agent-token' = $env:CT_AGENT_TOKEN } -MaximumRedirection 0
+  } catch {
+    $code = $null
+    if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+    if ($code -ne 404) { throw }
+  }
+  if (-not $script:AdmissionLegacyNoted) {
+    $script:AdmissionLegacyNoted = $true
+    Warn "this control plane has no header route for the admission status; falling back to the old token-in-URL route (upgrade the control plane)"
+  }
+  return Invoke-RestMethod -Uri "$base/agent/acme-admission/$($env:CT_AGENT_TOKEN)/$($env:CT_AGENT_HOSTNAME)"
+}
+
 $script:FinalStatus = 'unknown'
 function Wait-ForTier {
   Log "checking certificate tier (Rot -> Gelb -> Grün)"
@@ -1061,7 +1082,7 @@ function Wait-ForTier {
   $last = ''
   while ((Get-Date) -lt $deadline) {
     try {
-      $resp = Invoke-RestMethod -Uri "$($env:CT_AGENT_CP_URL.TrimEnd('/'))/agent/acme-admission/$($env:CT_AGENT_TOKEN)/$($env:CT_AGENT_HOSTNAME)"
+      $resp = Get-AdmissionStatus
       $status = $resp.status
     } catch { $status = '' }
     if ($status -and $status -ne $last) {

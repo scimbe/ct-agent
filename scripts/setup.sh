@@ -986,18 +986,43 @@ install_docker() {
 }
 
 # --- 6. bring up to Gelb (default) or Grün --------------------------------------
+# One admission poll; on success the JSON answer is in $ADMISSION_BODY.
+# The routing token goes in the x-ct-agent-token header, like the agent's own poll
+# (acme_orchestrate.rs): a token in a URL path ends up in proxy and access logs. Both the URL and
+# the header go through curl's stdin config, so neither is readable via ps (ct-agent#348). The old
+# token-in-path route is used ONLY when the control plane answers 404 on the new one (a control
+# plane from before the header route, ct-agent#98/#171); any other failure is just a failed poll.
+# No -L: a redirect would carry the header to wherever it points.
+ADMISSION_BODY=""
+ADMISSION_LEGACY_NOTED=0
+admission_poll() {
+  local base="${CT_AGENT_CP_URL%/}" out code
+  ADMISSION_BODY=""
+  out=$(printf 'url = "%s"\nheader = "x-ct-agent-token: %s"\n' \
+    "$base/agent/acme-admission/${CT_AGENT_HOSTNAME}" "${CT_AGENT_TOKEN}" \
+    | curl -sS --config - -w '\n%{http_code}' 2>/dev/null) || return 1
+  code="${out##*$'\n'}"
+  case "$code" in
+    2??) ADMISSION_BODY="${out%$'\n'*}"; return 0 ;;
+    404) ;;
+    *) return 1 ;;
+  esac
+  if [ "$ADMISSION_LEGACY_NOTED" -eq 0 ]; then
+    ADMISSION_LEGACY_NOTED=1
+    warn "this control plane has no header route for the admission status; falling back to the old token-in-URL route (upgrade the control plane)"
+  fi
+  out=$(printf 'url = "%s"\n' "$base/agent/acme-admission/${CT_AGENT_TOKEN}/${CT_AGENT_HOSTNAME}" \
+    | curl -fsS --config - 2>/dev/null) || return 1
+  ADMISSION_BODY="$out"
+}
+
 poll_status() {
   log "checking certificate tier (Rot -> Gelb -> Grün)"
   local deadline=$((SECONDS + 120))
   local status="" last=""
   while [ "$SECONDS" -lt "$deadline" ]; do
-    local resp
-    # ct-agent#348: the URL on argv would be readable by any local user via ps /
-    # /proc/<pid>/cmdline for as long as this curl runs, every 3s for up to 120s --
-    # the URL goes through stdin (printf is a builtin) instead, same treatment
-    # quickstart.sh's cp_add_member already gives the bearer header.
-    resp=$(printf 'url = "%s"\n' "${CT_AGENT_CP_URL%/}/agent/acme-admission/${CT_AGENT_TOKEN}/${CT_AGENT_HOSTNAME}" \
-      | curl -fsSL --config - 2>/dev/null || true)
+    local resp=""
+    admission_poll && resp="$ADMISSION_BODY"
     status=$(printf '%s' "$resp" | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
     if [ -n "$status" ] && [ "$status" != "$last" ]; then
       case "$status" in
