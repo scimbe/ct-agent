@@ -36,7 +36,8 @@ use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
 use ct_common::ctwrap::invite::{create_invitation, issue_grant, MemoryJournal, RedeemRequest, RedemptionJournal, SignedWrapInvitation};
 use ct_common::ctwrap::mlkem::MlKemKeypair;
 use ct_common::noise::frame;
-use ct_wrap_shell::{is_navigation, provider_headers, Bundle, Delivery, Outcome, ProviderCall, Settings, Trust, MAX_PROVIDER_BODY};
+use ct_wrap_shell::keyhost::{place_of, Names};
+use ct_wrap_shell::{is_navigation, provider_headers, Bundle, Delivery, Outcome, ProviderCall, Req, Settings, Trust, MAX_PROVIDER_BODY};
 use futures_util::{SinkExt, StreamExt};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -174,7 +175,19 @@ impl Provider {
 async fn serve(provider: Arc<Provider>, mut stream: TcpStream, peer: SocketAddr) {
     let Some(head) = read_head(&mut stream).await else { return };
     let navigation = is_navigation(head.headers.get("accept").map(String::as_str), head.headers.get("sec-fetch-mode").map(String::as_str));
-    let outcome = provider.state.lock().unwrap().delivery.respond(&head.method, &head.path, navigation);
+    // Which of the two names of the application the request is for: the Host decides. A host
+    // that has no key origin (an address) gets nothing.
+    let place = match place_of(&Names::default(), head.headers.get("host").map(String::as_str)) {
+        Ok(place) => place,
+        Err(_) => return write_response(&mut stream, 421, &provider_headers(), b"no key origin can be named for this host").await,
+    };
+    let req = Req {
+        method: &head.method,
+        path: &head.path,
+        navigation,
+        if_none_match: head.headers.get("if-none-match").map(String::as_str),
+    };
+    let outcome = provider.state.lock().unwrap().delivery.respond(&place, &req);
     match outcome {
         Outcome::Response(r) => write_response(&mut stream, r.status, &r.headers, &r.body).await,
         Outcome::Provider(ProviderCall::Channel) => {
@@ -212,10 +225,9 @@ async fn serve(provider: Arc<Provider>, mut stream: TcpStream, peer: SocketAddr)
             let Some(key) = head.headers.get("sec-websocket-key") else {
                 return write_response(&mut stream, 400, &provider_headers(), b"websocket expected").await;
             };
-            // The tunnel socket is for pages of this origin only.
-            let host = head.headers.get("host").cloned().unwrap_or_default();
+            // The tunnel socket is for pages of the key origin only.
             let origin = head.headers.get("origin").cloned().unwrap_or_default();
-            if origin != format!("http://{host}") && origin != format!("https://{host}") {
+            if !place.is_keys_origin(&origin) {
                 return write_response(&mut stream, 403, &provider_headers(), b"foreign origin").await;
             }
             let accept = derive_accept_key(key.as_bytes());

@@ -53,7 +53,8 @@ use axum::response::IntoResponse;
 use ct_common::ctwrap::e2e::{e2e_respond, Admission, Authorized, E2eError, SUITE_NAME};
 use ct_common::ctwrap::grant::{authorize_handshake_peer, SignedChannelGrantV2};
 use ct_common::ctwrap::hybrid_sig::HybridPublicKey;
-use ct_wrap_shell::{is_navigation, provider_headers, Bundle, Delivery, Outcome, ProviderCall, Settings, Trust, MAX_PROVIDER_BODY};
+use ct_wrap_shell::keyhost::{place_of, Place, PlaceError};
+use ct_wrap_shell::{is_navigation, provider_headers, Bundle, Delivery, Outcome, ProviderCall, Req, Settings, Trust, MAX_PROVIDER_BODY};
 use futures_util::{SinkExt, StreamExt};
 use rand::rngs::OsRng;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -302,15 +303,23 @@ fn header(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// Whether a page of `origin` may have the tunnel socket: pages of the entrance's own origin
-/// and no other. Without a configured origin that is the origin the request itself names.
-fn origin_allowed(config: &WebConfig, origin: Option<&str>, host: Option<&str>) -> bool {
-    let Some(origin) = origin else { return false };
-    match (&config.origin, host) {
-        (Some(own), _) => origin.eq_ignore_ascii_case(own),
-        (None, Some(host)) => origin == format!("http://{host}") || origin == format!("https://{host}"),
-        (None, None) => false,
-    }
+/// Whether a page of `origin` may have the tunnel socket: pages of the key origin and no other.
+/// (The application's own host has no socket: it holds no key.)
+fn origin_allowed(place: &Place, origin: Option<&str>) -> bool {
+    origin.is_some_and(|origin| place.is_keys_origin(origin))
+}
+
+/// The answer to a request for a host this entrance does not serve (or cannot serve: no key
+/// origin can be named for it).
+fn misdirected(why: PlaceError) -> Response<Body> {
+    let text = match why {
+        PlaceError::NoHost => "ct-wrap: no Host header\n",
+        PlaceError::NotServed => "ct-wrap: this host is not served here\n",
+        PlaceError::NoKeyOrigin => {
+            "ct-wrap: the browser entrance needs a host that has a key origin (app.example.org -> app-keys.example.org): an address or a single label has none. Name the application's host (--web-origin) or the key origin (--web-keys-host)\n"
+        }
+    };
+    answer(421, &provider_headers(), text.as_bytes().to_vec())
 }
 
 /// Who the rate limit counts a tunnel socket against.
@@ -333,7 +342,14 @@ async fn handle(web: Arc<Web>, peer: SocketAddr, request: Request<Body>, shutdow
     let (mut parts, body) = request.into_parts();
     let navigation = is_navigation(header(&parts.headers, header::ACCEPT), parts.headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()));
     let delivery = if web.killed() { &web.off } else { &web.on };
-    let call = match delivery.respond(parts.method.as_str(), parts.uri.path(), navigation) {
+    let host = header(&parts.headers, header::HOST).map(str::to_string);
+    let place = match place_of(&web.config.names(), host.as_deref()) {
+        Ok(place) => place,
+        Err(why) => return misdirected(why),
+    };
+    let if_none_match = header(&parts.headers, header::IF_NONE_MATCH).map(str::to_string);
+    let req = Req { method: parts.method.as_str(), path: parts.uri.path(), navigation, if_none_match: if_none_match.as_deref() };
+    let call = match delivery.respond(&place, &req) {
         // For HEAD the server sends the headers of this answer, its length among them, and no body.
         Outcome::Response(r) => return answer(r.status, &r.headers, r.body),
         Outcome::Provider(call) => call,
@@ -361,7 +377,7 @@ async fn handle(web: Arc<Web>, peer: SocketAddr, request: Request<Body>, shutdow
             }
         }
         ProviderCall::Socket => {
-            if !origin_allowed(&web.config, header(&parts.headers, header::ORIGIN), header(&parts.headers, header::HOST)) {
+            if !origin_allowed(&place, header(&parts.headers, header::ORIGIN)) {
                 return provider_answer(403, "foreign origin");
             }
             let source = socket_source(&web.config, peer, &parts.headers);
