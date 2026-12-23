@@ -1,8 +1,10 @@
 //! Fetching the edge's trust root from `CT_AGENT_EDGE_CERT_URL` (`GET <url>/pki/ca`) -- F22.
 //!
 //! The certificate this returns is the ONLY trust anchor the agent dials the edge with, so the
-//! fetch is held to more than "got some bytes": the URL must be `https` (a loopback host and the
-//! explicit lab opt-out [`INSECURE_ENV`] excepted), a redirect may not leave the origin or leave
+//! fetch is held to more than "got some bytes": the URL must be `https`. Excepted are a host on the
+//! same machine or local network (loopback; a container name such as `control-plane`; a private
+//! address), which is how an agent next to a self-hosted control plane is set up and which gets a
+//! warning unless it is loopback, and the explicit opt-out [`INSECURE_ENV`]. A redirect may not leave the origin or leave
 //! https (the shared client's policy, see `http.rs`), the body is capped, and it must parse as an
 //! X.509 certificate. `CT_AGENT_EDGE_CERT_SHA256` additionally pins the DER's SHA-256 for setups
 //! that can distribute a fingerprint out of band.
@@ -16,8 +18,33 @@ pub const PIN_ENV: &str = "CT_AGENT_EDGE_CERT_SHA256";
 /// A CA certificate is a few hundred bytes to a few KiB; anything bigger is not one.
 pub const MAX_CERT_BYTES: usize = 16 * 1024;
 
-/// The URL a certificate may be fetched from. Pure.
-pub fn check_url(url: &str, allow_insecure: bool) -> Result<(), String> {
+/// How a plain-http host is treated: loopback never leaves the machine; a name without a dot (a
+/// container or compose service name) or a private address stays on the local network.
+#[derive(Debug, PartialEq, Eq)]
+enum Reach {
+    Loopback,
+    Local,
+    Public,
+}
+
+fn reach(host: &str) -> Reach {
+    use std::net::IpAddr;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Reach::Loopback;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(ip) if ip.is_loopback() => Reach::Loopback,
+        Ok(IpAddr::V4(v4)) if v4.is_private() || v4.is_link_local() => Reach::Local,
+        // fc00::/7 and fe80::/10
+        Ok(IpAddr::V6(v6)) if (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80 => Reach::Local,
+        Ok(_) => Reach::Public,
+        Err(_) if !host.is_empty() && !host.contains('.') => Reach::Local,
+        Err(_) => Reach::Public,
+    }
+}
+
+/// The URL a certificate may be fetched from; `Ok(Some(_))` carries a warning to print. Pure.
+pub fn check_url(url: &str, allow_insecure: bool) -> Result<Option<String>, String> {
     let bad = |why: &str| {
         format!(
             "CT_AGENT_EDGE_CERT_URL {url:?} {why}: the edge trust root must come over https (set {INSECURE_ENV}=1 \
@@ -26,13 +53,18 @@ pub fn check_url(url: &str, allow_insecure: bool) -> Result<(), String> {
     };
     let parsed = reqwest::Url::parse(url.trim()).map_err(|_| bad("is not a URL"))?;
     match parsed.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            let host = parsed.host_str().unwrap_or("").trim_matches(['[', ']']);
-            let loopback = host.eq_ignore_ascii_case("localhost")
-                || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-            if loopback || allow_insecure { Ok(()) } else { Err(bad("is plain http to a non-loopback host")) }
-        }
+        "https" => Ok(None),
+        "http" => match reach(parsed.host_str().unwrap_or("").trim_matches(['[', ']'])) {
+            Reach::Loopback => Ok(None),
+            Reach::Local => Ok(Some(format!(
+                "WARNING: the edge trust root is fetched over plain http from {url:?}; whoever controls that local \
+                 network can replace it. Use https, or pin it with {PIN_ENV}"
+            ))),
+            Reach::Public if allow_insecure => Ok(Some(format!(
+                "WARNING: {INSECURE_ENV} is on, the edge trust root is fetched over plain http from {url:?}"
+            ))),
+            Reach::Public => Err(bad("is plain http to a public host")),
+        },
         _ => Err(bad("is not an http(s) URL")),
     }
 }
@@ -68,8 +100,12 @@ pub fn pin_from(value: Option<&str>) -> Result<Option<[u8; 32]>, String> {
 /// Fetch and check the edge certificate from the control plane at `base`.
 pub async fn fetch(base: &str) -> Result<Vec<u8>, String> {
     let allow = crate::envflag::env_flag(INSECURE_ENV, false);
-    check_url(base, allow)?;
+    let warning = check_url(base, allow)?;
     let pin = pin_from(std::env::var(PIN_ENV).ok().as_deref())?;
+    // A pinned certificate cannot be replaced on the way, however it is fetched.
+    if let Some(w) = warning.filter(|_| pin.is_none()) {
+        eprintln!("ct-agent: {w}");
+    }
     let url = format!("{}/pki/ca", base.trim().trim_end_matches('/'));
     // The shared client follows only same-origin redirects that never leave https (http.rs).
     let mut resp = crate::http::shared().get(&url).send().await.map_err(|e| format!("GET {url}: {e}"))?;
@@ -92,15 +128,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_https_loopback_or_an_explicit_lab_opt_out_is_accepted() {
-        assert!(check_url("https://cp.example", false).is_ok());
-        assert!(check_url("http://127.0.0.1:8080", false).is_ok());
-        assert!(check_url("http://localhost:8080/", false).is_ok());
-        assert!(check_url("http://[::1]:8080", false).is_ok());
-        let err = check_url("http://cp.example", false).unwrap_err();
-        assert!(err.contains(INSECURE_ENV) && err.contains("https"), "{err}");
-        assert!(check_url("http://cp.example", true).is_ok(), "the lab opt-out");
+    fn a_public_host_needs_https_or_the_opt_out() {
+        assert_eq!(check_url("https://cp.example", false), Ok(None));
+        for u in ["http://cp.example", "http://203.0.113.7:8090", "http://[2001:db8::1]:8090", "http://10.example.org"] {
+            let err = check_url(u, false).unwrap_err();
+            assert!(err.contains(INSECURE_ENV) && err.contains("https"), "{u}: {err}");
+            assert!(matches!(check_url(u, true), Ok(Some(_))), "{u}: the opt-out warns");
+        }
         assert!(check_url("ftp://cp.example", true).is_err() && check_url("not a url", true).is_err());
+    }
+
+    /// Agents next to a self-hosted control plane fetch from `http://control-plane:8090` over the
+    /// container network. An update must not stop them.
+    #[test]
+    fn the_local_network_keeps_working_over_http_with_a_warning() {
+        for u in ["http://127.0.0.1:8080", "http://localhost:8080/", "http://[::1]:8080"] {
+            assert_eq!(check_url(u, false), Ok(None), "{u}: never leaves the machine");
+        }
+        for u in ["http://control-plane:8090", "http://192.168.1.5:8090", "http://10.0.0.2", "http://[fd00::1]:8090"] {
+            assert!(matches!(check_url(u, false), Ok(Some(w)) if w.contains(PIN_ENV)), "{u}");
+        }
     }
 
     #[test]
