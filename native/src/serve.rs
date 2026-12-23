@@ -31,7 +31,7 @@ use crate::local_auth;
 use crate::task_guard::{tracked, LiveGauge, TaskGuard, TASKS_LIVE};
 use crate::transport::{
     await_ping_phase_end, bind_hostname, dial_quic, dial_quic_or_blocked_error,
-    is_registration_refusal, register_tunnel, register_tunnel_stream,
+    is_registration_refusal, register_tunnel_stream,
     register_tunnel_stream_browser,
     register_tunnel_stream_browser_framed_capable, register_tunnel_stream_browser_ping_capable,
     register_tunnel_stream_ping_capable,
@@ -2388,6 +2388,20 @@ pub async fn run_agent(
     // #16 escape hatch: CT_AGENT_REGISTER_TCP_ONLY pins the agent to the TLS-TCP
     // fallback permanently — no QUIC dial, no probing, no upgrade. For operators
     // whose UDP path is known-flaky and who prefer the stable transport outright.
+    // scimbe/ct-agent#524: `'V'` when there is an agent key and the edge takes it, `'A'` as before
+    // otherwise; one gate for the whole run, so the loop and the pool's QUIC reprobe share the
+    // memory of a failed proof.
+    let proof_gate = Arc::new(crate::agent_key::ProofGate::new(config.agent_key.clone()));
+    // scimbe/ct-agent#524: fetch and renew the key binding in the background when a control
+    // plane address and a state directory are configured. Never touches a registration.
+    if let (Some(files), Some(url)) = (&config.agent_key, &config.agent_key_cp_url) {
+        match crate::agent_key_enrol::check_cp_url(url) {
+            Ok(url) => {
+                tokio::spawn(crate::agent_key_enrol::run(files.clone(), url, token.clone(), Arc::clone(&proof_gate)));
+            }
+            Err(why) => eprintln!("ct-agent: agent-key enrolment off: {why}"),
+        }
+    }
     let fallback_ctx = FallbackCtx {
         config: config.clone(),
         edge_cert: edge_cert.clone(),
@@ -2397,6 +2411,7 @@ pub async fn run_agent(
         revocation: Arc::clone(&revocation),
         terminator: terminator.clone(),
         metrics: Arc::clone(&metrics),
+        proof_gate: Arc::clone(&proof_gate),
     };
     if config.register_tcp_only {
         eprintln!(
@@ -2523,7 +2538,7 @@ pub async fn run_agent(
             // ct-agent#178: one connection id per registration attempt; every event
             // until the next attempt carries it.
             crate::events::next_conn_id();
-            if let Err(e) = register_tunnel(&conn, &token).await {
+            if let Err(e) = proof_gate.register(&conn, &token).await {
                 // #45 slice 3: a wire `NO` here means the token is revoked at the
                 // plane; a dial/stream error means nothing about the token.
                 revocation_tracker.note(RevocationTracker::classify_failure(&e, true));
@@ -3119,6 +3134,7 @@ async fn quic_reprobe(
     edge_cert: CertificateDer<'static>,
     token: RoutingToken,
     register: bool,
+    proof_gate: Arc<crate::agent_key::ProofGate>,
 ) -> ReprobeOutcome {
     let edge = config.resolve_edge_or(config.edge).await;
     let conn = match tokio::time::timeout(QUIC_REPROBE_TIMEOUT, dial_quic(edge, edge_cert)).await {
@@ -3135,8 +3151,8 @@ async fn quic_reprobe(
     // while every TCP slot is still parked. Only once the edge has accepted that
     // registration does the pool let the parked slots go.
     crate::events::next_conn_id();
-    match register_tunnel(&conn, &token).await {
-        Ok(()) => ReprobeOutcome::Registered(edge, conn),
+    match proof_gate.register(&conn, &token).await {
+        Ok(_) => ReprobeOutcome::Registered(edge, conn),
         Err(e) => {
             conn.close(0u32.into(), b"quic registration failed - staying on the tcp fallback");
             ReprobeOutcome::RegisterFailed(edge, e)
@@ -3193,6 +3209,8 @@ pub(crate) struct FallbackCtx {
     pub(crate) revocation: Arc<RevocationView>,
     pub(crate) terminator: Option<Arc<OriginTerminator>>,
     pub(crate) metrics: Arc<TunnelMetrics>,
+    /// Role `'V'` or `'A'` for the QUIC registration made by a reprobe (scimbe/ct-agent#524).
+    pub(crate) proof_gate: Arc<crate::agent_key::ProofGate>,
 }
 
 #[cfg(test)]
@@ -3214,6 +3232,7 @@ impl FallbackCtx {
             revocation: Arc::new(RevocationView::default()),
             terminator: None,
             metrics: Arc::new(TunnelMetrics::new()),
+            proof_gate: Arc::new(crate::agent_key::ProofGate::new(config.agent_key.clone())),
         }
     }
 }
@@ -3418,6 +3437,7 @@ pub(crate) async fn run_tcp_fallback_pool_on(
                     ctx.edge_cert.clone(),
                     ctx.token.clone(),
                     register,
+                    Arc::clone(&ctx.proof_gate),
                 )));
             }
             outcome = async {
@@ -3671,6 +3691,19 @@ async fn run_agent_tcp_fallback_worker(
     }
 }
 
+/// scimbe/ct-agent#524: [`crate::agent_key::register_tunnel_stream_proven`] over a fallback
+/// connection, signing over THIS connection's TLS exporter value.
+async fn tcp_register_proven(
+    stream: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    token: &RoutingToken,
+    role: u8,
+    host: Option<&str>,
+    key: &crate::agent_key::LoadedKey,
+) -> Result<(), BoxError> {
+    let channel = crate::agent_key::tcp_channel_binding(stream)?;
+    crate::agent_key::register_tunnel_stream_proven(stream, token, role, host, key, &channel).await
+}
+
 /// Connect over TLS-TCP to `target`, register the tunnel over the stream, and
 /// serve one Client's Noise tunnel over it — the single-shot body of the
 /// TCP-fallback reconnect loop (issue #5 / P1.2b), one rung of the #46 ladder.
@@ -3689,7 +3722,7 @@ async fn tcp_connect_register_serve(
     revocation: &mut RevocationTracker,
     consumed: &ConsumedSignal,
 ) -> Result<TcpServed, TcpAttemptEnd> {
-    let FallbackCtx { config, edge_cert, token, origin_keys, gate, terminator, metrics, .. } = ctx;
+    let FallbackCtx { config, edge_cert, token, origin_keys, gate, terminator, metrics, proof_gate, .. } = ctx;
     let terminator = terminator.clone();
     let mut stream = tcp_tls_connect(target, edge_cert.clone()).await?;
     // Browser Plane over the TCP fallback (#41 FB3): register+bind the public
@@ -3744,7 +3777,24 @@ async fn tcp_connect_register_serve(
                 }
             }
             let mut ping_capable = true;
+            // scimbe/ct-agent#524: with a usable agent key, register with the proof first ('P' + 'L');
+            // an edge that does not know it closes the connection and the ladder below runs as before.
+            let mut proven = false;
             if !framed {
+                if let Some(key) = proof_gate.tcp_key(token) {
+                    match tcp_register_proven(&mut stream, token, b'L', Some(host), &key).await {
+                        Ok(()) => {
+                            proof_gate.note_tcp_proof_ok(&key);
+                            proven = true;
+                        }
+                        Err(e) => {
+                            proof_gate.note_tcp_proof_failed(&e);
+                            stream = tcp_tls_connect(target, edge_cert.clone()).await?;
+                        }
+                    }
+                }
+            }
+            if !framed && !proven {
                 if let Err(e) = register_tunnel_stream_browser_ping_capable(&mut stream, token, host).await {
                     eprintln!(
                         "ct-agent: ping-capable browser ('L') registration at {target} failed ({e}); \
@@ -3824,7 +3874,24 @@ async fn tcp_connect_register_serve(
     // tell "didn't understand 'K'" apart from "refused this token", at the cost
     // of one extra dial on a registration that was going to fail anyway.
     let mut ping_capable = true;
-    if let Err(e) = register_tunnel_stream_ping_capable(&mut stream, token).await {
+    // scimbe/ct-agent#524: with a usable agent key, register with the proof first ('P' + 'K'); an
+    // edge that does not know it closes the connection and the ladder below runs as before.
+    let mut proven = false;
+    if let Some(key) = proof_gate.tcp_key(token) {
+        match tcp_register_proven(&mut stream, token, b'K', None, &key).await {
+            Ok(()) => {
+                proof_gate.note_tcp_proof_ok(&key);
+                proven = true;
+            }
+            Err(e) => {
+                proof_gate.note_tcp_proof_failed(&e);
+                stream = tcp_tls_connect(target, edge_cert.clone()).await?;
+            }
+        }
+    }
+    if proven {
+        // Registered with the proof: the edge parked it as a ping-capable registration.
+    } else if let Err(e) = register_tunnel_stream_ping_capable(&mut stream, token).await {
         eprintln!(
             "ct-agent: ping-capable ('K') registration at {target} failed ({e}); \
              falling back to a plain 'A' registration on a fresh connection"
@@ -6716,6 +6783,118 @@ mod tests {
         let _ = origin.await;
     }
 
+    /// scimbe/ct-agent#524: a state directory with an agent key and a binding for `token`.
+    fn tcp_proof_key_files(token: &RoutingToken) -> (tempfile::TempDir, crate::agent_key::AgentKeyFiles, ed25519_dalek::VerifyingKey) {
+        use ct_common::agent_binding::{AgentBinding, SignedAgentBinding};
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let identity = crate::identity::AgentIdentity::generate();
+        identity.save_secret_to(&dir.path().join("agent-key.key")).unwrap();
+        let issuer = ed25519_dalek::SigningKey::from_bytes(&[0x53; 32]);
+        let issued_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 60;
+        let binding = AgentBinding {
+            tunnel_id: "tunnel-tcp".to_string(),
+            token_hash: Sha256::digest(token.0).into(),
+            agent_pubkey: identity.public_key_bytes(),
+            issued_at,
+            expires_at: issued_at + 3600,
+        };
+        std::fs::write(dir.path().join("agent-key.binding"), SignedAgentBinding::mint(&issuer, binding).encode()).unwrap();
+        let files = crate::agent_key::AgentKeyFiles::from_env_with(&|k| (k == "CT_AGENT_STATE_DIR").then(|| dir.path().display().to_string()))
+            .unwrap()
+            .unwrap();
+        (dir, files, issuer.verifying_key())
+    }
+
+    /// The agent with a key registers over the fallback WITH the proof ('P' + 'K'), signed over the
+    /// exporter value of the very TLS session the edge sees; against an edge that predates 'P' it
+    /// costs one dropped connection and then registers exactly as before ('K' on a fresh dial).
+    #[tokio::test]
+    async fn tcp_fallback_registers_with_the_key_proof_and_as_before_on_an_old_edge() {
+        use ct_edge::pki::{build_dual_edge_from_ca, Ca};
+        use std::net::Ipv4Addr;
+        for new_edge in [true, false] {
+            let ca = Ca::new("p-e2e-ca").unwrap();
+            let (_ep, tcp_listener, acceptor, ca_root) = build_dual_edge_from_ca(
+                &ca,
+                (Ipv4Addr::LOCALHOST, 0).into(),
+                (Ipv4Addr::LOCALHOST, 0).into(),
+                vec!["localhost".to_string()],
+            )
+            .await
+            .unwrap();
+            let tcp_addr = tcp_listener.local_addr().unwrap();
+            let token = RoutingToken([0x6c; 32]);
+            let (_dir, files, issuer_pub) = tcp_proof_key_files(&token);
+            let (origin_addr, origin) = echo_origin().await;
+            let t = token.clone();
+            // The mock edge: roles seen, in order, and whether a proof verified.
+            let edge = tokio::spawn(async move {
+                let mut seen: Vec<u8> = Vec::new();
+                let mut verified = false;
+                for _ in 0..2 {
+                    let (tcp, _) = tcp_listener.accept().await.unwrap();
+                    let mut tls = acceptor.accept(tcp).await.unwrap();
+                    let mut role = [0u8; 1];
+                    tls.read_exact(&mut role).await.unwrap();
+                    seen.push(role[0]);
+                    if role[0] == b'P' {
+                        if !new_edge {
+                            drop(tls); // what an edge without 'P' does with an unknown role byte
+                            continue;
+                        }
+                        let mut hdr = [0u8; 33];
+                        tls.read_exact(&mut hdr).await.unwrap();
+                        assert_eq!(hdr[0], b'K');
+                        assert_eq!(&hdr[1..], &t.0);
+                        let nonce = [0x77u8; 32];
+                        tls.write_all(&nonce).await.unwrap();
+                        let mut len = [0u8; 2];
+                        tls.read_exact(&mut len).await.unwrap();
+                        let mut binding = vec![0u8; u16::from_be_bytes(len) as usize];
+                        tls.read_exact(&mut binding).await.unwrap();
+                        let mut sig = [0u8; 64];
+                        tls.read_exact(&mut sig).await.unwrap();
+                        let mut channel = [0u8; 32];
+                        tls.get_ref().1.export_keying_material(&mut channel[..], ct_common::agent_binding::CHANNEL_BINDING_LABEL, None).unwrap();
+                        let signed = ct_common::agent_binding::SignedAgentBinding::decode(&binding).unwrap();
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                        verified = ct_common::agent_binding::verify_registration_v2(&[issuer_pub.to_bytes()], &signed, &t.0, &nonce, &channel, &sig, now).is_ok();
+                        tls.write_all(b"OK").await.unwrap();
+                        tls.flush().await.unwrap();
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return (seen, verified);
+                    }
+                    // A plain registration ('K'): token, OK, hold.
+                    let mut tok = [0u8; 32];
+                    tls.read_exact(&mut tok).await.unwrap();
+                    tls.write_all(b"OK").await.unwrap();
+                    tls.flush().await.unwrap();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    return (seen, verified);
+                }
+                (seen, verified)
+            });
+            let mut cfg = AgentConfig::parse(&tcp_addr.to_string(), &origin_addr.to_string()).unwrap();
+            cfg.tcp_fallback_pool_size = 1;
+            cfg.agent_key = Some(files);
+            let agent = tokio::spawn(async move {
+                let (gate, _) = local_auth::LocalAuthGate::from_env(None, |_| None).unwrap();
+                let _ = run_agent_tcp_fallback(&cfg, ca_root, token, Arc::new(vec![[0u8; 32]]), Arc::new(gate)).await;
+            });
+            let (seen, verified) = tokio::time::timeout(Duration::from_secs(20), edge).await.expect("the mock edge saw a registration").unwrap();
+            agent.abort();
+            if new_edge {
+                assert_eq!(seen, vec![b'P'], "one registration, with the proof");
+                assert!(verified, "the proof verifies over the edge's own exporter value of that connection");
+            } else {
+                assert_eq!(seen, vec![b'P', b'K'], "one dropped 'P', then exactly the old registration");
+                assert!(!verified);
+            }
+            origin.abort();
+        }
+    }
+
     /// A test-side Edge peer for the framed relay: the two halves of the duplex,
     /// each wrapped in the very codec the real Edge uses. One owner for the write
     /// half, exactly as the #528 contract demands of both endpoints.
@@ -8747,6 +8926,8 @@ mod tests {
             masque_fallback: None,
             direct_require_token: false,
             origin_tls: crate::config::OriginTls::Passthrough,
+            agent_key: None,
+            agent_key_cp_url: None,
         };
         let token_a = token.clone();
         let origin_priv = origin_kp.private;

@@ -208,6 +208,13 @@ pub struct AgentConfig {
     /// the Browser-Plane raw-forward paths (`CT_AGENT_MODE=browser`); the Noise path never
     /// carries client TLS. See [`OriginTls`] for the Grün/Gelb reasoning.
     pub origin_tls: OriginTls,
+    /// scimbe/ct-agent#524: where the agent key and its signed binding are read from, when the
+    /// agent is to prove its key to the edge (role `'V'`). `None` = register as before (`'A'`).
+    /// See [`crate::agent_key`].
+    pub agent_key: Option<crate::agent_key::AgentKeyFiles>,
+    /// Where to ask for key bindings (`CT_AGENT_CP_URL`, else `CT_AGENT_EDGE_CERT_URL`); see
+    /// [`crate::agent_key_enrol`]. `None`: no enrolment.
+    pub agent_key_cp_url: Option<String>,
 }
 
 /// The four values `dial_quic_via_masque` needs, read together (ADR-0024 M3-followup).
@@ -528,6 +535,8 @@ impl AgentConfig {
             masque_fallback: None,
             direct_require_token: DIRECT_REQUIRE_TOKEN_DEFAULT,
             origin_tls: OriginTls::Passthrough,
+            agent_key: None,
+            agent_key_cp_url: None,
         })
     }
 
@@ -625,6 +634,8 @@ impl AgentConfig {
         cfg.masque_fallback = parse_masque_fallback(&get)?;
         // scimbe/ct-agent#204: terminate TLS here for an sshd-style Origin, or pass it through.
         cfg.origin_tls = OriginTls::from_env_with(&get)?;
+        cfg.agent_key = crate::agent_key::AgentKeyFiles::from_env_with(&get)?;
+        cfg.agent_key_cp_url = crate::agent_key_enrol::cp_url_from_env_with(&get);
         Ok(cfg)
     }
 }

@@ -581,7 +581,7 @@ where
 /// never got far enough to be parked (and later die) at all. The round trip is
 /// normally sub-second; 15s is generous headroom for a loaded edge or a slow
 /// path, while still being finite so the ladder can recover on its own.
-const REGISTER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const REGISTER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One request/ack round trip on a fresh QUIC control stream, bounded by
 /// [`REGISTER_ACK_TIMEOUT`]. The agent's own QUIC keepalive keeps the connection

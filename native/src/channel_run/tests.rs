@@ -5737,6 +5737,7 @@ async fn pipe_member_with_local_eof_still_receives_over_the_ka_park_pump_299() {
                 &pairer,
                 None,
                 true, // keepalive: the pump every agent leg runs through (#500 K2)
+                None, // no path watch: this test does not look at the leg's path
             )
             .await
             .expect("admit + pair the :443 member")
