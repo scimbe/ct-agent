@@ -31,9 +31,10 @@ do today with `fetch`. Sees what the application sends it, nothing else.
 
 Cannot: read the identity, seal key, grant, Cookie header or HttpOnly cookies (they never leave
 K); use them after the page is closed (nothing of them is in A, and K answers only a live page of
-A); wipe the keys (there is no such operation for A: `forget` is a button inside K's own frame
-and needs a real click there; the provider's kill switch is polled by K itself); enrol (refused
-once a member exists).
+A; the engine drops keys, jar and sockets 10 s after the last use); wipe the keys (there is no such
+operation for A: signing out is a box inside K's own document that needs a word typed by the user,
+see "Signing out"; the provider's kill switch is polled by K itself); enrol (refused once a member
+exists).
 
 K's operations for A are exactly: `hello`, `status` (enrolled, fingerprint, expiry, connected:
 public values), `enroll` (only while no member exists), `exchange`. No operation returns key
@@ -92,17 +93,29 @@ partitioning exist), the claim in its commit message is corrected here.
   resource gets an error; an application whose CSP forbids a same-origin script or frames of K is
   refused with a clear message instead of working half (a worker rewrite of CSP is not done);
   the added doctype puts a quirks-mode page into standards mode.
-- **Several tabs**: one K iframe and one tunnel session per tab (simple, no SharedWorker needed);
-  grant renewal is serialised by a Web Lock in K.
+- **Several tabs**: one K frame per tab; the engine in K's service worker is shared by all of them
+  (one tunnel session for the browser while any page of A is open); grant renewal is serialised by a Web Lock in K.
 - **Sign-in**: per application by default (K derived from the app host, one member). A common K
   for several applications is a configuration, not built for 0.9.
-- **Kill switch**: the provider's `control` document is polled by K; kill wipes K and tells the
-  relay. User's own kill: a link on the status page opens `https://K/.ct-wrap/forget` as a
-  **top-level window** (`rel=noopener`); that page sends `X-Frame-Options: DENY` and
-  `frame-ancestors 'none'`, so A cannot frame, overlay or restyle it, and it shows K's host in
-  the address bar. The wipe needs a click on that page. (A script in A can still open the
-  window, but cannot click in it; at worst it prompts the user, which is a nuisance, not a loss.)
-  There is no `forget` in the iframe at all, so clickjacking has nothing to aim at.
+- **Kill switch**: the provider's `control` document is polled by K's engine (and by K's page at its
+  start); kill wipes K and tells the relay.
+- **Signing out** works in every browser, in two ways, both ending in K's own document:
+  1. *In the page* (always): the status page's button *Sign out in this page* shows K's frame
+     (`CtWrapRelay.showKeys(true)`, class `ct-keys-open`, fixed overlay). K draws a random word
+     (`maple-42`) that exists only in K's document; the user types it, and presses the button. K acts
+     only if: the hello came from the page of A derived from K's host (a non-app frame stays refused:
+     there is no sign-out at all outside it), the document is visible and focused, the frame is at least
+     280x160, where the browser offers IntersectionObserver v2 (Chromium) the word, field and button are
+     `isVisible`, and `input` and `submit` are `isTrusted` (a script's `requestSubmit()`, `dispatchEvent`
+     or `click()` is not). No message from A starts it or fills it in: K has no such operation, and the
+     word is not in A's DOM. It deletes the database and unregisters the engine, then asks the browser
+     whether the member is still in the store (`indexedDB.databases()` and the engine's own answer);
+     the box says "Deleted" or "Not deleted" from that answer, never from the request.
+  2. *In a window of its own* (`https://K/.ct-wrap/forget`, `rel=noopener`, `X-Frame-Options: DENY`):
+     shows K's host in the address bar and needs a click. Where this top-level page has no keys in
+     its store (WebKit, which keeps the framed store apart from the top-level one; K on another site with
+     partitioned storage) it says so ("nothing was deleted here") and points to 1.
+  Tested in Chromium, Firefox and WebKit, sibling and cross-site layout (`wasm/tests/signout.mjs`).
 - **What `exchange` hands back and accepts**: K removes `Set-Cookie`, `Set-Cookie2`,
   `Authorization`, `Proxy-Authorization` and anything it added from the jar from every answer, and
   returns no jar content, grant or token. The request is `{method, path+query, headers, body}`:
@@ -110,46 +123,64 @@ partitioning exist), the claim in its commit message is corrected here.
   the control plane and of grant renewal are refused, so A cannot reach renewal or any endpoint of
   the provider through K. Tested by name (`exchange never returns Set-Cookie`, `exchange refuses
   /.ct-wrap/ paths`).
-- **Costs against the current shell** (to be measured on the demo application): one tunnel session
-  per tab instead of one per worker (more handshakes, more sessions at the provider); a
-  navigation with no open tab of A and a non-HTML answer (a download link typed or opened from
-  outside) errors, while a link opened in a new tab from an open tab works: the worker asks the
-  open tab's relay.
-  Measured on the current shell (demo application, Chromium, loopback, labor-de): first
-  enrolment + wasm start + handshake + first page 0.6-0.75 s; a second tab loads in 30-70 ms with
-  no further session at the provider (one worker session serves all tabs); a navigation with no
-  tab open 40-60 ms, same session. With a key origin each tab pays its own handshake: bounded by
-  the 0.6-0.75 s above (handshake alone not measured separately), and one provider session per
-  open tab instead of one per browser, which counts against the provider's rate limit and
-  session cap.
+- **Costs**: measured in "As built".
 
 ### As built (deviations, limits, costs)
 
 Tests: `wasm/tests/keys.mjs` (K alone), `isolation.mjs` (a script in A's origin against K, flow control,
-large transfers), `browser.mjs`, `agent.mjs`, `interop.mjs`; `cost.mjs` measures against main.
+large transfers), `signout.mjs` (signing out in every browser and layout), `nav.mjs` (navigations whose body arrives
+late or is large), `browser.mjs` (`CT_WRAP_BROWSER=firefox|webkit` runs it in another browser), `agent.mjs`,
+`interop.mjs`; `cost.mjs` measures against main.
 
-- **A's worker is not verified.** K verifies the signed build (`verifyShell` at K's start and at enrolment,
-  anchored in the stored channel id); the worker on A is stateless and holds nothing, so a changed worker
-  can read what A's application reads and nothing more. Whoever controls what A delivers sees the
-  application's plaintext, not the keys. `shell.js` checks `sw.js` against the hash in K's signed `k.js`
-  header before it enrols.
+- **The engine lives in K's service worker (`ke.js`), not in K's page.** The page of K is a door that holds
+  nothing: it checks who says hello, hands requests to the worker and passes its events on; the wasm
+  module, keys, jar and tunnel socket are in the worker, which outlives pages. Reasons, measured: (1) a
+  navigation in the same tab destroys the old document, with its K frame, when the new one commits, so
+  the rest of a response that was still streaming through the old K never arrived and the new page's
+  HTML was cut off (`/slowpage` in `wasm/tests/nav.mjs` failed deterministically on the page-engine
+  version; the intermittent "never finishes loading" on the agent provider was the same fault, timing
+  dependent, not a retry or a provider matter); (2) every navigation needed a new handshake and
+  provider session. Probed in the three browsers (a throwaway page; not kept): a service worker registered from a
+  framed K survives the parent's navigation with the same instance (Chromium with third-party storage
+  partitioning on, Firefox, WebKit; sibling and cross-site K); a SharedWorker does not (a fresh one after
+  every navigation in all three), so it is unusable.
+  The worker releases keys, jar and sockets after 10 s without a request (`IDLE_MS`; a page's periodic `tick`
+  keeps the worker alive and its control document polled, but is not use, so keys still idle out); the next
+  request opens the member from the sealed store again. Nothing is weaker: the worker is K's origin, its
+  script is the bundle's `ke.js` (the page compares its hash with the one it was built with before it
+  registers it, and the worker verifies the signed manifest at its start and for each page that says hello),
+  and no key leaves K. Limits: Chromium ends an event after 5 minutes, so a single stream that long relies on
+  the page's ticks; an update of `ke.js` takes effect through `skipWaiting` and `clients.claim`.
+- **A's worker is not verified.** K verifies the signed build (`verifyShell` in the engine and for each page of K
+  that says hello, anchored in the stored channel id); the worker on A is stateless and holds nothing, so a
+  changed worker can read what A's application reads and nothing more. Whoever controls what A delivers
+  sees the application's plaintext, not the keys. `shell.js` checks `sw.js` against the hash in K's signed
+  `k.js` header before it enrols.
 - **Relay discovery is by ping.** The worker takes the first ready relay. Any script of A can answer
   and then sees the requests routed to it (it could read them anyway: it runs in A). It cannot reach K's
   secrets through that.
 - **`scriptCookies`** (provider option, off by default): K returns the `visible` cookie lines for cookies
   the application declared script-readable. This is the one place cookie content passes K's boundary.
-- **Forget in WebKit, and in a cross-site K with partitioning**: the top-level forget page of K cannot reach
-  the store of the *framed* K. There, the user clears the website data of K's host, or the provider's
-  kill switch (which K executes from inside the frame) does it. The tests assert this for WebKit.
-- **Every page navigation starts K again** (a K iframe lives and dies with its page; a SharedWorker is
-  excluded by the design): one handshake and one provider session per navigation, not per browser.
-  Measured with `wasm/tests/cost.mjs` (Chromium, loopback, median of 5; main -> key origin): first load
-  from the invitation 581 -> 580 ms; a second tab opened from the open page 159 -> 115 ms, 0 new sessions
-  (it uses the opening page's relay); a download in a new tab 254 -> 238 ms, 0 sessions; a navigation in
-  the same tab 101 -> 278 ms with 0 -> 19 provider sessions per 20 navigations; the first request with no
-  tab of the application open 60 -> 38 ms (the worker answers with the bootstrap page, the page follows).
-  A navigation from a page that is no relay (a non-HTML document) waits 300 ms before it starts its own.
-  The provider's session cap and rate limit now count per navigation, not per browser.
+  In WebKit a worker's `cookieStore.set` resolves and `cookieStore.get` finds nothing (measured), so scripts
+  do not see them there; the jar still sends them. This is main's code path, unchanged.
+- **Costs** (`wasm/tests/cost.mjs`, Chromium, loopback, median of 7, main and this branch measured back to back):
+
+  | | main | key origin |
+  |---|---|---|
+  | first load from the invitation | 623 ms | 567 ms |
+  | a second tab opened from the open page | 167 ms | 139 ms |
+  | a download in a new tab | 236 ms | 267 ms |
+  | a navigation in the same tab | 100 ms | 173 ms |
+  | provider sessions per 20 navigations | 0 | 0 |
+  | the first request with no tab of the application open | 64 ms | 40 ms |
+
+  The provider's session cap and rate limit count per browser, as on main, not per navigation. The first
+  version, with the engine in K's page, needed 278 ms and 19 sessions per 20 navigations (an earlier run). What
+  is left of the 73 ms a navigation costs over main is a K frame per page: it loads, says hello, and the worker
+  checks the page's four files and the signed manifest before it answers (not broken down further). A
+  navigation from a page that is no relay (a non-HTML document) waits 300 ms before it starts its own.
+- **Idle**: after the last page of A is closed, the sockets are closed within about 12 s (10 s idle plus the
+  2 s check), asserted in `isolation.mjs`.
 - **Not supported:** WebSocket (a worker cannot intercept them; as on main), 307/308 redirects that
   carry a body, an application CSP without `script-src 'self'` or without `frame-src` for K
   (the page says `csp_incompatible`).

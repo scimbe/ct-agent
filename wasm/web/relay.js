@@ -12,6 +12,7 @@
 //   CtWrapRelay.ready          Promise: { up, enrolled, error }
 //   CtWrapRelay.call(op, data) one operation of the key origin (hello, status, enroll)
 //   CtWrapRelay.keysOrigin     the key origin's origin
+//   CtWrapRelay.showKeys(show) show or hide the key origin's frame (it carries the sign-out box; see k.js)
 (function () {
   'use strict';
 
@@ -28,7 +29,7 @@
     return m && !m[1].endsWith(KEYS_SUFFIX) && m[1].length + KEYS_SUFFIX.length <= 63 ? m[1] + KEYS_SUFFIX + '.' + m[2] : null;
   }
 
-  const state = { settled: false, port: null, up: false, enrolled: null, error: null, keysOrigin: null, next: 1, waiting: new Map(), started: null };
+  const state = { frame: null, settled: false, port: null, up: false, enrolled: null, error: null, keysOrigin: null, next: 1, waiting: new Map(), started: null };
 
   function worker() {
     return navigator.serviceWorker && navigator.serviceWorker.controller;
@@ -74,10 +75,22 @@
     } else {
       state.enrolled = false;
       if (event === 'killed' || event === 'forgotten') state.up = true;
+      showKeys(false);
     }
     const w = worker();
     if (w) w.postMessage({ t: 'ct-event', event, enrolled: state.enrolled });
     window.dispatchEvent(new CustomEvent('ct-wrap-keys', { detail: { event, enrolled: state.enrolled } }));
+  }
+
+  // The key origin's frame, shown (the page that offers the sign-out puts it in front of the user) or hidden.
+  // The frame is the application's to show; what is typed in it is not the application's to see or to fake.
+  function showKeys(show) {
+    if (!state.frame) return;
+    state.frame.hidden = !show;
+    state.frame.className = show ? 'ct-keys-open' : '';
+    state.frame.title = show ? 'Sign out' : '';
+    if (show) state.frame.setAttribute('aria-hidden', 'false');
+    else state.frame.setAttribute('aria-hidden', 'true');
   }
 
   // From the worker: a request for the key origin (the port the answer goes to rides along; the key
@@ -126,6 +139,7 @@
       frame.setAttribute('aria-hidden', 'true');
       frame.referrerPolicy = 'no-referrer';
       frame.src = state.keysOrigin + BASE + 'k.html';
+      state.frame = frame;
       let settled = false;
       const settle = (value) => {
         if (settled) return;
@@ -229,6 +243,7 @@
     get keysOrigin() {
       return state.keysOrigin;
     },
+    showKeys,
   };
 
   if (dataset.start !== 'manual') {

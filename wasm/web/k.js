@@ -1,25 +1,30 @@
-// ct-wrap key origin (docs/wrap-key-origin.md): the page at https://<app>-keys.<domain>/.ct-wrap/k.html.
+// ct-wrap key origin page (docs/wrap-key-origin.md): the page at https://<app>-keys.<domain>/.ct-wrap/k.html.
 //
-// This origin holds what must not be in the application's origin: the member's identity, the
-// seal key, the cookie jar (HttpOnly cookies included), the wasm engine and the tunnel socket.
-// The application's pages frame this page (hidden) and talk to it over a MessageChannel they
-// hand it; the application's worker has no key of any kind.
+// This origin holds what must not be in the application's origin: the member's identity, the seal key, the
+// cookie jar (HttpOnly cookies included), the wasm engine and the tunnel socket. They live in this origin's
+// service worker (ke.js), which outlives the pages: a navigation inside the application does not end the
+// session. This page is the door: the application's pages frame it (hidden) and talk to it over a
+// MessageChannel they hand it; it authenticates them and passes on four operations and nothing else.
 //
 // What a page of the application can ask for, and nothing else:
 //   hello                    -> { build, enrolled }
 //   status { connect }       -> { enrolled, fingerprint, grantExpiresAt, connected, handshakeHash, error }
 //   enroll { code }          -> { fingerprint }; refused (already_enrolled) once a member exists
 //   exchange { request }     -> head, then the body in credited chunks, on the port that came with it
-// No operation returns key material, a grant, a Cookie header or a Set-Cookie; none signs or
-// decrypts what the caller chooses. `exchange` is the one oracle, and it is the application.
+// No operation returns key material, a grant, a Cookie header or a Set-Cookie; none signs or decrypts what
+// the caller chooses. `exchange` is the one oracle, and it is the application.
 //
-// Deleting the keys is not an operation of the framed page. It is a button on this same page
-// opened as a top-level window at /.ct-wrap/forget (delivered so that nothing can frame it).
+// Deleting the keys is not an operation a page of the application can ask for. There are two ways, both
+// started by the user in a document of this origin that the application cannot drive:
+//   * this page, made visible by the application's status page (the application can show it, it cannot
+//     press anything in it): the user types the word this page shows, in this page. It works wherever
+//     the application's pages and this page share storage, which is where the keys are.
+//   * /.ct-wrap/forget, the same file opened by itself in a window of its own (never framed, no opener),
+//     one button. It reports whether it found keys in its own storage: where the browser keeps a window
+//     of its own apart from the frame (WebKit, a key origin on another site) it finds none.
 //
-// The build writes window.CT_WRAP_BUILD = { build, version, wasmSha256 } in front. The chain of
-// integrity: k.html names this file, the SDK and the wasm glue with SRI; this file names the wasm
-// module by SHA-256, and once a member exists checks every file of this origin against the
-// manifest the operator of the member's channel signed (CtWrap.verifyShell).
+// The build writes window.CT_WRAP_BUILD = { build, version, keSha256 } in front. k.html names this file
+// with SRI; the engine (ke.js) checks every file of this origin against the signed manifest at its start.
 (function () {
   'use strict';
 
@@ -27,29 +32,8 @@
   const BUILD = window.CT_WRAP_BUILD;
   const KEYS_SUFFIX = '-keys';
   const FORGET = location.pathname === BASE + 'forget';
-  // The files of this origin; checked against the signed manifest at every start.
-  const SIGNED = {
-    expect: { build: BUILD.build, version: BUILD.version, wasmSha256: BUILD.wasmSha256 },
-    files: ['k.html', 'k.js', 'shell.css', 'ct-wrap.js', 'ct-wrap-wasm.js', 'ct-wrap.wasm'],
-  };
-  const MAX_CONCURRENT = 30;
-  const CONTROL_INTERVAL_MS = 15000;
-  const DEFAULT_MAX_BODY = 64 * 1024 * 1024;
-  // Flow control of an answer's body towards the page: bytes sent but not yet credited.
-  const BODY_WINDOW = 512 * 1024;
-  const CREDIT_TIMEOUT_MS = 120000;
-  // Never handed to the application's page, whatever the provider's application sent.
-  const RESPONSE_DROP = new Set([
-    'set-cookie', 'set-cookie2', 'authorization', 'proxy-authorization', 'connection', 'keep-alive', 'transfer-encoding',
-    'upgrade', 'proxy-connection', 'trailer', 'clear-site-data',
-  ]);
-  // Never taken from the application's page: this origin decides them.
-  const REQUEST_DROP = new Set([
-    'cookie', 'cookie2', 'host', 'content-length', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'proxy-authorization',
-    'proxy-connection', 'te', 'trailer', 'expect',
-  ]);
-  const NULL_BODY = new Set([101, 204, 205, 304]);
-  const nowSecs = () => Math.floor(Date.now() / 1000);
+  const TICK_MS = 10000;
+  const ENGINE_TIMEOUT_MS = 60000;
   const $ = (id) => document.getElementById(id);
 
   // The application's host for this key origin's host: the inverse of `keyhost::key_host`
@@ -61,71 +45,165 @@
     return /^-|-$/.test(base) || base.endsWith(KEYS_SUFFIX) ? null : base + '.' + m[2];
   }
 
+  async function control() {
+    try {
+      const response = await fetch(BASE + 'control', { cache: 'no-store', credentials: 'omit' });
+      return response.ok ? await response.json() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // The origin of the application this key origin belongs to: from its own host name, else (a key host the
+  // provider was given by hand) from the provider's control document.
+  async function appOrigin() {
+    const derived = appHostOf(location.host);
+    if (derived) return location.protocol + '//' + derived;
+    const doc = await control();
+    if (!doc || typeof doc.appHost !== 'string' || !doc.appHost) throw new Error('no application host for this key origin');
+    return location.protocol + '//' + doc.appHost;
+  }
+
+  function coded(e) {
+    return { code: (e && e.code) || 'internal', message: String((e && e.message) || e) };
+  }
+
   // -------------------------------------------------------------------------------------
-  // Control document: the provider's kill switch and settings, polled by this origin itself.
+  // The engine: this origin's service worker
 
-  let control = { kill: false, scriptCookies: false, host: null, appHost: null, maxBodyBytes: DEFAULT_MAX_BODY };
-  let controlAt = 0;
-  let killed = false;
-  let onGone = () => {};
+  let engineWait = null;
+  function engine() {
+    if (!engineWait) {
+      engineWait = (async () => {
+        if (!navigator.serviceWorker) throw Object.assign(new Error('this browser gives this page no service worker'), { code: 'keys_unavailable' });
+        // The engine is the file this page was built with: a worker cannot be given a subresource-integrity
+        // value, so the page compares the bytes (the provider's kill switch replaces them on purpose).
+        const bytes = await (await fetch(BASE + 'ke.js', { cache: 'no-store', credentials: 'omit' })).arrayBuffer();
+        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (x) => x.toString(16).padStart(2, '0')).join('');
+        if (digest !== BUILD.keSha256) {
+          const doc = await control();
+          if (doc && doc.kill === true) throw Object.assign(new Error('the provider switched the connection off'), { code: 'killed' });
+          throw Object.assign(new Error('the engine of this key origin is not the one this page was built with'), { code: 'integrity' });
+        }
+        let registration;
+        try {
+          registration = await navigator.serviceWorker.register(BASE + 'ke.js', { scope: BASE, updateViaCache: 'none' });
+        } catch (e) {
+          throw Object.assign(new Error('the engine could not be started: ' + String((e && e.message) || e)), { code: 'keys_unavailable' });
+        }
+        if (registration.active) return registration;
+        await Promise.race([navigator.serviceWorker.ready, new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error('the engine did not start'), { code: 'keys_unavailable' })), ENGINE_TIMEOUT_MS))]);
+        return (await navigator.serviceWorker.getRegistration(BASE)) || registration;
+      })();
+      engineWait.catch(() => {
+        engineWait = null;
+      });
+    }
+    return engineWait;
+  }
 
-  async function wipe() {
-    killed = true;
-    // Without the SDK (a switched-off provider does not deliver it): the database by name.
-    if (window.CtWrap && window.CtWrap.Store) await window.CtWrap.Store.wipe();
+  // One request to the engine, one answer. The engine may have been ended by the browser since the last
+  // one; posting to it starts it again.
+  async function ask(op, data, timeoutMs) {
+    const registration = await engine();
+    const worker = registration.active || registration.waiting || registration.installing;
+    if (!worker) throw Object.assign(new Error('the engine is not running'), { code: 'keys_unavailable' });
+    return new Promise((resolve, reject) => {
+      const channel = new MessageChannel();
+      const timer = setTimeout(() => {
+        channel.port1.close();
+        reject(Object.assign(new Error('the engine did not answer'), { code: 'timeout' }));
+      }, timeoutMs || ENGINE_TIMEOUT_MS);
+      channel.port1.onmessage = (event) => {
+        clearTimeout(timer);
+        channel.port1.close();
+        resolve(event.data);
+      };
+      worker.postMessage(Object.assign({ op }, data || {}), [channel.port2]);
+    });
+  }
+
+  // -------------------------------------------------------------------------------------
+  // Deleting the keys from a page of this origin
+
+  // Whether this window's storage holds a member (without creating the database by looking).
+  async function memberHere() {
+    try {
+      if (!indexedDB.databases) return null;
+      if (!(await indexedDB.databases()).some((d) => d.name === 'ct-wrap')) return false;
+      return await new Promise((resolve) => {
+        const request = indexedDB.open('ct-wrap');
+        request.onerror = () => resolve(null);
+        request.onsuccess = () => {
+          const db = request.result;
+          if (!db.objectStoreNames.contains('kv')) {
+            db.close();
+            return resolve(false);
+          }
+          const get = db.transaction('kv').objectStore('kv').get('member');
+          get.onsuccess = () => {
+            db.close();
+            resolve(!!get.result);
+          };
+          get.onerror = () => {
+            db.close();
+            resolve(null);
+          };
+        };
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function wipeLocal() {
     await new Promise((resolve) => {
       const request = indexedDB.deleteDatabase('ct-wrap');
       request.onsuccess = request.onerror = request.onblocked = () => resolve();
     });
-  }
-
-  async function refreshControl(force) {
-    if (!force && controlAt && Date.now() - controlAt < CONTROL_INTERVAL_MS) return;
-    controlAt = Date.now();
     try {
-      const response = await fetch(BASE + 'control', { cache: 'no-store', credentials: 'omit' });
-      if (!response.ok) return;
-      const doc = await response.json();
-      if (doc && doc.kill === true) {
-        await wipe();
-        onGone('killed');
-        return;
-      }
-      control = Object.assign({}, control, {
-        scriptCookies: doc.scriptCookies === true,
-        host: typeof doc.host === 'string' && doc.host ? doc.host : null,
-        appHost: typeof doc.appHost === 'string' ? doc.appHost : null,
-        maxBodyBytes: Number.isFinite(doc.maxBodyBytes) && doc.maxBodyBytes > 0 ? doc.maxBodyBytes : DEFAULT_MAX_BODY,
-      });
+      return !(await indexedDB.databases()).some((d) => d.name === 'ct-wrap');
     } catch (_) {
-      // unreachable or unreadable means "no change": the tunnel does not depend on it
+      return false;
     }
   }
 
-  // The origin of the application this key origin belongs to: from its own host name, else (a
-  // key host the provider was given by hand) from the provider's control document.
-  async function appOrigin() {
-    const derived = appHostOf(location.host);
-    if (derived) return location.protocol + '//' + derived;
-    await refreshControl(false);
-    if (!control.appHost) throw new Error('no application host for this key origin');
-    return location.protocol + '//' + control.appHost;
+  // Delete what this window's storage holds for the application, by the engine if there is one here.
+  // Returns { found, wiped }: whether keys were there, and whether the database is gone afterwards.
+  async function wipeKeys() {
+    const found = await memberHere();
+    let wiped = false;
+    let registration = null;
+    try {
+      registration = navigator.serviceWorker ? await navigator.serviceWorker.getRegistration(BASE) : null;
+    } catch (_) {
+      // none
+    }
+    if (registration && (registration.active || registration.waiting)) {
+      try {
+        const answer = await ask('wipe', null, 15000);
+        wiped = answer.ok === true && answer.result && answer.result.wiped === true;
+      } catch (_) {
+        wiped = false;
+      }
+    }
+    if (!wiped) wiped = await wipeLocal();
+    return { found, wiped };
   }
 
   // -------------------------------------------------------------------------------------
   // The page that deletes the keys (top-level only)
 
   function forgetPage() {
-    const E = window.CtWrap && window.CtWrap.CtWrapError;
-    const show = (text) => {
-      $('state').textContent = text;
-    };
     document.documentElement.dataset.ctWrap = 'forget';
     document.body.innerHTML =
       '<main><h1>Delete the keys of this browser</h1><p id="state" role="status"></p>' +
       '<dl><dt>This page</dt><dd id="where"></dd></dl>' +
       '<p><button id="forget" type="button">Sign out and delete the keys of this browser</button></p>' +
-      '<p class="note">This removes the identity, the sealing key and the sign-in cookies that this browser holds for the application. A new invitation is needed afterwards.</p></main>';
+      '<p class="note">This removes the identity, the sealing key and the sign-in cookies that this window\'s storage holds for the application. A new invitation is needed afterwards.</p></main>';
+    const show = (text) => {
+      $('state').textContent = text;
+    };
     $('where').textContent = location.host;
     // Never inside a frame and never with a handle on the window that opened it: nothing of the
     // application can have put this page in front of the user, or can watch it.
@@ -134,322 +212,113 @@
       $('forget').disabled = true;
       return;
     }
-    show('Nothing is deleted until you press the button.');
+    memberHere().then((found) => {
+      if (found === false) {
+        document.documentElement.dataset.ctWrapFound = 'none';
+        show('This window\'s storage holds no keys for the application. Some browsers keep the storage the application\'s pages use apart from the one of a window of its own: if the application still says this browser is set up, go back to it and use "Sign out in this page" there.');
+      } else {
+        show('Nothing is deleted until you press the button.');
+      }
+    });
     $('forget').addEventListener('click', async (event) => {
       if (!event.isTrusted) return;
       $('forget').disabled = true;
       show('Deleting.');
       try {
-        await wipe();
-        try {
-          const channel = new BroadcastChannel('ct-wrap-keys');
-          channel.postMessage({ t: 'forgotten' });
-          channel.close();
-        } catch (_) {
-          // no BroadcastChannel: the framed pages find out at their next request
+        const result = await wipeKeys();
+        if (result.wiped && result.found !== false) {
+          document.documentElement.dataset.ctWrap = 'forgotten';
+          show('The keys of this window\'s storage are deleted. You can close this window.');
+        } else if (result.wiped) {
+          document.documentElement.dataset.ctWrap = 'forgotten';
+          document.documentElement.dataset.ctWrapFound = 'none';
+          show('There were no keys in this window\'s storage, so nothing was deleted. If the application still says this browser is set up, its keys are in the storage of its own pages: go back and use "Sign out in this page".');
+        } else {
+          show('The keys could not be deleted: the storage still holds them.');
+          $('forget').disabled = false;
         }
-        document.documentElement.dataset.ctWrap = 'forgotten';
-        show('The keys of this browser are deleted. You can close this window.');
       } catch (e) {
         show('The keys could not be deleted: ' + String((e && e.message) || e));
         $('forget').disabled = false;
       }
     });
-    void E;
   }
 
   // -------------------------------------------------------------------------------------
   // The framed page
 
-  let booting = null;
-  let pool = null;
-  let jar = null;
-  let jarStale = false;
-  let active = 0;
-  const waiting = [];
-  const CtWrap = () => window.CtWrap;
-
-  function coded(e) {
-    return { code: (e && e.code) || 'internal', message: String((e && e.message) || e) };
-  }
-
-  async function boot() {
-    if (!booting) {
-      booting = (async () => {
-        await refreshControl(true);
-        if (killed) throw Object.assign(new Error('switched off'), { code: 'killed' });
-        const sdk = CtWrap();
-        /* global wasm_bindgen */
-        if (!sdk || typeof wasm_bindgen === 'undefined') throw Object.assign(new Error('a script of the key origin was not loaded'), { code: 'integrity' });
-        await sdk.init({ wasm: BASE + 'ct-wrap.wasm', sha256: BUILD.wasmSha256 });
-        const record = await sdk.Store.get('member');
-        if (record) {
-          // Every start, not only the first: the channel id stored with the member is the anchor.
-          await sdk.verifyShell(record.channel, record.descriptor, SIGNED.expect, { base: BASE, files: SIGNED.files });
-        }
-        await openMember();
-      })();
-      booting.catch(() => {
-        booting = null;
-      });
-    }
-    return booting;
-  }
-
-  // Pool and jar for the member in the store (none, if there is none yet).
-  async function openMember() {
-    const sdk = CtWrap();
-    if (pool) pool.forget();
-    const origin = await appOrigin();
-    const hostname = new URL(origin).hostname;
-    jar = new sdk.wasm.WrapCookieJar(hostname, origin.startsWith('https:'));
-    try {
-      const stored = await sdk.Store.loadCookies();
-      if (stored) jar.import(stored, nowSecs());
-    } catch (_) {
-      // A jar that cannot be opened is an empty jar: the user signs in again.
-    }
-    const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    pool = new sdk.Pool({ url: scheme + location.host + BASE + 'ws', session: { maxStreams: MAX_CONCURRENT + 2 } });
-  }
-
-  // Other framed pages of this origin (other tabs) share one sealed jar in the store: a sign-in
-  // in one tab is seen by the next request of another.
-  let channel = null;
-  function broadcast(message) {
-    try {
-      if (channel) channel.postMessage(message);
-    } catch (_) {
-      // nobody to tell
-    }
-  }
-
-  // The jar is saved before the answer that changed it is handed to the page: the page may navigate
-  // at once, and this frame goes with it; a save that waited would be lost, and the next page's key
-  // origin would start without the cookie (a login would not hold).
-  async function saveCookiesNow() {
-    if (killed) return;
-    if (!jar) return;
-    try {
-      await CtWrap().Store.saveCookies(jar.export(true, nowSecs()));
-      broadcast({ t: 'jar' });
-    } catch (_) {
-      // the next change saves again
-    }
-  }
-
-  async function freshJar() {
-    if (!jarStale || !jar) return;
-    jarStale = false;
-    try {
-      const stored = await CtWrap().Store.loadCookies();
-      if (stored) jar.import(stored, nowSecs());
-    } catch (_) {
-      // keep what is in memory
-    }
-  }
-
-  async function acquire() {
-    if (active >= MAX_CONCURRENT) await new Promise((resolve) => waiting.push(resolve));
-    else active++;
-  }
-
-  function release() {
-    const next = waiting.shift();
-    if (next) next();
-    else active--;
-  }
-
-  function status(connect) {
-    return (async () => {
-      const out = { build: BUILD.build, enrolled: false, connected: false, killed };
+  // The sign-out box of the framed page. The application can show this frame (it is its frame) and cannot
+  // type in it: the user types a word this page draws at random and shows nowhere else. Nothing is deleted
+  // unless: this page was said hello to by the application's own origin; it is displayed (size, visibility,
+  // focus, not covered where the browser can tell); and the typing and the final press are the user's own.
+  function signoutBox(authorised, afterWipe) {
+    const WORDS = ['maple', 'river', 'amber', 'cobalt', 'violet', 'meadow', 'harbor', 'copper', 'willow', 'ember', 'quartz', 'lantern'];
+    const main = document.createElement('main');
+    main.id = 'signout';
+    main.innerHTML =
+      '<h1>Sign out</h1><p id="so-text"></p><form id="so-form" autocomplete="off"><p><label>Type <strong id="so-word"></strong> to confirm: <input id="so-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"></label></p>' +
+      '<p><button id="so-go" type="submit" disabled>Delete the keys of this browser</button></p></form><p id="so-state" role="status"></p>';
+    document.body.appendChild(main);
+    const word = WORDS[crypto.getRandomValues(new Uint32Array(1))[0] % WORDS.length] + '-' + String(crypto.getRandomValues(new Uint32Array(1))[0] % 90 + 10);
+    $('so-word').textContent = word;
+    $('so-text').textContent = 'This removes the identity, the sealing key and the sign-in cookies this browser holds for ' + (appHostOf(location.host) || location.host) + '. A new invitation is needed afterwards.';
+    let seen = true;
+    // Where the browser can tell whether the frame is covered or hidden by something of the application's page,
+    // require it of the three things the user has to see: the word, the field, the button.
+    if (typeof IntersectionObserver !== 'undefined' && 'isVisible' in IntersectionObserverEntry.prototype) {
+      seen = false;
       try {
-        await boot();
-        if (!killed) {
-          try {
-            if (connect) await pool.session();
-            else await pool._load();
-          } catch (_) {
-            // reported through status().error; not enrolled otherwise
-          }
-          Object.assign(out, pool.status());
+        const parts = new Map();
+        const observer = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) parts.set(entry.target, entry.isVisible === true && entry.intersectionRatio >= 0.99);
+            seen = parts.size === 3 && [...parts.values()].every(Boolean);
+          },
+          { threshold: [0, 0.99, 1], trackVisibility: true, delay: 100 },
+        );
+        for (const id of ['so-word', 'so-input', 'so-go']) observer.observe($(id));
+      } catch (_) {
+        seen = true;
+      }
+    }
+    const shown = () =>
+      document.visibilityState === 'visible' && document.hasFocus() && window.innerWidth >= 280 && window.innerHeight >= 160 && seen;
+    const refresh = () => {
+      $('so-go').disabled = !($('so-input').value === word && shown());
+    };
+    $('so-input').addEventListener('input', (event) => {
+      if (!event.isTrusted) {
+        $('so-input').value = '';
+        return;
+      }
+      refresh();
+    });
+    $('so-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      // `submit` is a trusted event only when the user pressed Enter or the button; a script's requestSubmit() is not.
+      if (!event.isTrusted || !authorised() || $('so-input').value !== word || !shown()) return;
+      $('so-go').disabled = true;
+      $('so-input').disabled = true;
+      $('so-state').textContent = 'Deleting.';
+      try {
+        const result = await wipeKeys();
+        if (result.wiped) {
+          $('so-state').textContent = result.found === false ? 'There were no keys here.' : 'Deleted: the keys of this browser are gone.';
+          afterWipe(result);
+        } else {
+          $('so-state').textContent = 'Not deleted: the storage still holds the keys.';
+          $('so-input').disabled = false;
         }
       } catch (e) {
-        out.error = coded(e);
+        $('so-state').textContent = 'Not deleted: ' + String((e && e.message) || e);
+        $('so-input').disabled = false;
       }
-      return out;
-    })();
-  }
-
-  async function enroll(code) {
-    const sdk = CtWrap();
-    if (typeof code !== 'string' || !/^ctw1-/.test(code) || code.length > 4096) throw Object.assign(new Error('an invitation code starts with ctw1-'), { code: 'bad_code' });
-    await boot();
-    const run = async () => {
-      // One identity per browser and key origin. Checked before the invitation is spent, and again
-      // by the store when the member is written (add, never put).
-      if (await sdk.Store.get('member')) throw Object.assign(new Error('this browser holds a member for this application already'), { code: 'already_enrolled' });
-      return sdk.enroll(code, { base: BASE, shell: SIGNED, ifAbsent: true });
-    };
-    const result = navigator.locks ? await navigator.locks.request('ct-wrap-enroll', run) : await run();
-    await openMember();
-    broadcast({ t: 'enrolled' });
-    return { fingerprint: result.fingerprint };
-  }
-
-  // One exchange with the application through the tunnel; answers on `reply` (a MessagePort the
-  // page's worker transferred along). Messages: head, data (credited), end, error.
-  async function exchange(request, reply) {
-    const sdk = CtWrap();
-    const send = (message, transfer) => {
-      try {
-        reply.postMessage(message, transfer || []);
-      } catch (_) {
-        // the other end is gone
-      }
-    };
-    let slot = false;
-    let aborted = false;
-    let answer = null;
-    let reader = null;
-    let credit = BODY_WINDOW;
-    let wake = null;
-    reply.onmessage = (event) => {
-      const m = event.data || {};
-      if (m.t === 'credit' && Number.isFinite(m.n) && m.n > 0) {
-        credit += m.n;
-        if (wake) wake();
-      } else if (m.t === 'abort') {
-        aborted = true;
-        if (answer) answer.abort();
-        if (reader) reader.cancel().catch(() => {});
-        if (wake) wake();
-      }
-    };
-    try {
-      await boot();
-      await refreshControl(false);
-      if (killed) throw Object.assign(new Error('switched off'), { code: 'killed' });
-      const member = await pool._load();
-      if (!member) throw Object.assign(new Error('this browser holds no grant for the channel'), { code: 'not_enrolled' });
-      const method = String(request.method || '').toUpperCase();
-      if (!/^[A-Z]{3,10}$/.test(method) || method === 'CONNECT') throw Object.assign(new Error('method'), { code: 'bad_request' });
-      const target = String(request.target || '');
-      const path = target.split('?')[0];
-      // The host is the service's own, fixed here; the stream is `web`; nothing below the shell's path.
-      if (!target.startsWith('/') || target.startsWith('//') || /[\u0000-\u0020\u007f]/.test(target) || target.length > 8192) {
-        throw Object.assign(new Error('target'), { code: 'bad_request' });
-      }
-      if (path.toLowerCase().startsWith(BASE)) throw Object.assign(new Error('the shell\'s own paths are not the application\'s'), { code: 'refused' });
-      const site = request.site === 0 || request.site === 1 || request.site === 2 ? request.site : 2;
-      let body = null;
-      if (request.body != null) {
-        body = new Uint8Array(request.body);
-        if (body.length > control.maxBodyBytes) throw Object.assign(new Error('the request body exceeds ' + control.maxBodyBytes + ' bytes'), { code: 'body_too_large' });
-      }
-      const headers = [];
-      for (const pair of Array.isArray(request.headers) ? request.headers : []) {
-        if (!Array.isArray(pair) || pair.length !== 2) continue;
-        const [name, value] = [String(pair[0]), String(pair[1])];
-        if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || REQUEST_DROP.has(name.toLowerCase())) continue;
-        headers.push([name, value]);
-      }
-      await acquire();
-      slot = true;
-      await freshJar();
-      // Cookies page scripts set (document.cookie), if the provider lets scripts see cookies at all.
-      let changed = false;
-      if (control.scriptCookies && Array.isArray(request.scriptLines)) {
-        for (const line of request.scriptLines.slice(0, 64)) {
-          if (typeof line === 'string' && line.length < 4200 && jar.setFromScript(line, path, nowSecs())) changed = true;
-        }
-      }
-      const cookie = jar.header(path, site, nowSecs());
-      if (cookie) headers.push(['Cookie', cookie]);
-      const attempt = async (retry) => {
-        let session;
-        try {
-          session = await pool.session();
-          return await session.request({ method, target, host: control.host || control.appHost || new URL(await appOrigin()).host, headers, body });
-        } catch (e) {
-          // A session that died under an idempotent request (the socket idled out) is replaced once.
-          const transient = e && ['closed', 'connect_failed', 'stream_reset', 'decrypt_failed', 'protocol_error', 'forward_error'].includes(e.code);
-          if (retry && transient && (method === 'GET' || method === 'HEAD') && session && !session.alive) return attempt(false);
-          throw e;
-        }
-      };
-      answer = await attempt(true);
-      if (aborted) {
-        answer.abort();
-        send({ t: 'error', code: 'aborted', message: 'the request was aborted' });
-        return;
-      }
-      const out = [];
-      for (const [name, value] of answer.headers) {
-        const lower = name.toLowerCase();
-        if (lower === 'set-cookie') {
-          if (jar.set(value, path, nowSecs())) changed = true;
-          continue;
-        }
-        if (RESPONSE_DROP.has(lower)) continue;
-        out.push([name, value]);
-      }
-      if (changed) await saveCookiesNow();
-      const head = { t: 'head', status: answer.status, reason: answer.reason, headers: out, hasBody: !!answer.body && !NULL_BODY.has(answer.status) && method !== 'HEAD' };
-      // The cookies a page script may see (not HttpOnly), only if the provider allows it.
-      if (control.scriptCookies) head.visible = jar.scriptVisible(nowSecs());
-      if (answer.status < 200 || answer.status > 599) {
-        answer.abort();
-        throw Object.assign(new Error('status ' + answer.status), { code: 'bad_response' });
-      }
-      if (!head.hasBody) {
-        if (answer.body) answer.abort();
-        send(head);
-        send({ t: 'end' });
-        return;
-      }
-      send(head);
-      reader = answer.body.getReader();
-      let sent = 0;
-      for (;;) {
-        if (aborted) break;
-        if (credit <= 0) {
-          // The page stopped taking: wait for its credit, not for ever.
-          await new Promise((resolve, reject) => {
-            const timer = setTimeout(() => reject(Object.assign(new Error('the page stopped reading'), { code: 'aborted' })), CREDIT_TIMEOUT_MS);
-            wake = () => {
-              clearTimeout(timer);
-              wake = null;
-              resolve();
-            };
-          });
-          continue;
-        }
-        const { done, value } = await reader.read();
-        if (done) {
-          send({ t: 'end' });
-          return;
-        }
-        // A chunk of its own buffer, transferred: the bytes are handed over, not copied.
-        const chunk = value.byteOffset === 0 && value.byteLength === value.buffer.byteLength ? value : value.slice();
-        credit -= chunk.byteLength;
-        sent += chunk.byteLength;
-        send({ t: 'data', chunk: chunk.buffer }, [chunk.buffer]);
-      }
-      void sent;
-    } catch (e) {
-      if (answer) answer.abort();
-      send(Object.assign({ t: 'error' }, coded(e)));
-    } finally {
-      if (slot) release();
-      reply.onmessage = null;
-      try {
-        reply.close();
-      } catch (_) {
-        // closed
-      }
-      if (reader) reader.cancel().catch(() => {});
-    }
+    });
+    window.addEventListener('focus', refresh);
+    window.addEventListener('blur', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('resize', refresh);
+    setInterval(refresh, 250);
   }
 
   // The page of the application sent a MessagePort with its hello; everything after is on it.
@@ -461,26 +330,37 @@
         // the page is gone
       }
     };
-    onGone = (why) => {
-      if (pool) pool.forget();
-      pool = null;
-      say({ event: why });
-    };
+    // What the engine says unasked (switched off, deleted, enrolled in another tab) goes to the page.
+    if (navigator.serviceWorker) {
+      navigator.serviceWorker.addEventListener('message', (event) => {
+        const m = event.data;
+        if (m && m.t === 'ct-event' && typeof m.event === 'string') say({ event: m.event });
+      });
+    }
     port.onmessage = async (event) => {
       const m = event.data || {};
       const reply = (payload) => say(Object.assign({ id: m.id }, payload));
       try {
+        if (switchedOff) {
+          // The provider switched the connection off: there are no keys, and nothing to ask the engine.
+          const out = { build: BUILD.build, enrolled: false, connected: false, killed: true };
+          if (m.op === 'hello') reply({ ok: true, build: BUILD.build, enrolled: false, error: null });
+          else if (m.op === 'status') reply({ ok: true, status: out });
+          else if (m.op === 'exchange' && event.ports && event.ports[0]) event.ports[0].postMessage({ t: 'error', code: 'killed', message: 'the provider switched the connection off' });
+          else reply({ ok: false, error: { code: 'killed', message: 'the provider switched the connection off' } });
+          return;
+        }
         switch (m.op) {
           case 'hello': {
-            const s = await status(false);
-            reply({ ok: true, build: BUILD.build, enrolled: s.enrolled, error: s.error || null });
+            const answer = await ask('hello');
+            reply(answer.ok ? { ok: true, build: BUILD.build, enrolled: answer.enrolled, error: answer.error || null } : answer);
             break;
           }
           case 'status':
-            reply({ ok: true, status: await status(m.connect === true) });
+            reply(await ask('status', { connect: m.connect === true }));
             break;
           case 'enroll':
-            reply({ ok: true, result: await enroll(m.code) });
+            reply(await ask('enroll', { code: m.code }));
             break;
           case 'exchange': {
             const replyPort = event.ports && event.ports[0];
@@ -488,7 +368,13 @@
               reply({ ok: false, error: { code: 'bad_request', message: 'an exchange needs a request and a port' } });
               break;
             }
-            exchange(m.request, replyPort);
+            // The answer goes from the engine to the application's worker over the port: this page is not in
+            // its way, and may be gone before the answer ends.
+            const registration = await engine();
+            const worker = registration.active || registration.waiting || registration.installing;
+            const transfer = [replyPort];
+            if (m.request.body instanceof ArrayBuffer) transfer.push(m.request.body);
+            worker.postMessage({ op: 'exchange', request: m.request }, transfer);
             break;
           }
           default:
@@ -496,15 +382,26 @@
             reply({ ok: false, error: { code: 'refused', message: 'unknown operation' } });
         }
       } catch (e) {
-        reply({ ok: false, error: coded(e) });
+        if (m.op === 'exchange' && event.ports && event.ports[0]) {
+          try {
+            event.ports[0].postMessage(Object.assign({ t: 'error' }, coded(e)));
+          } catch (_) {
+            // gone
+          }
+        } else {
+          reply({ ok: false, error: coded(e) });
+        }
       }
     };
   }
 
-  function frame() {
+  let switchedOff = false;
+
+  async function frame() {
     document.documentElement.dataset.ctWrap = 'keys';
     const allowedFor = appOrigin().catch(() => null);
     let served = false;
+    let authorisedOrigin = null;
     // Registered before anything is awaited: the page that frames this one says hello as soon as
     // this document has loaded.
     window.addEventListener('message', async (event) => {
@@ -517,40 +414,36 @@
       const allowed = await allowedFor;
       if (served || !allowed || event.origin !== allowed) return;
       served = true;
+      authorisedOrigin = allowed;
       serve(event.ports[0]);
       event.ports[0].postMessage({ t: 'ct-ready' });
     });
-    try {
-      channel = new BroadcastChannel('ct-wrap-keys');
-      channel.onmessage = (event) => {
-        const t = event.data && event.data.t;
-        if (t === 'jar') jarStale = true;
-        else if (t === 'forgotten') {
-          killed = false;
-          if (pool) pool.forget();
-          pool = null;
-          booting = null;
-          onGone('forgotten');
-        } else if (t === 'enrolled') {
-          booting = null;
-          onGone('enrolled');
-        }
-      };
-    } catch (_) {
-      // single tab behaviour
+    signoutBox(
+      () => served && authorisedOrigin !== null && window.parent !== window,
+      (result) => {
+        // Told to the application's page by the engine (event 'forgotten'); if there is no engine here, by this.
+        void result;
+      },
+    );
+    // The provider's kill switch: seen by the engine; also here, so that a page that finds the provider switched
+    // off deletes this origin's storage and engine even if the engine was never started again (no
+    // Clear-Site-Data in WebKit).
+    const doc = await control();
+    if (doc && doc.kill === true) {
+      switchedOff = true;
+      await wipeKeys();
+      try {
+        const registration = navigator.serviceWorker && (await navigator.serviceWorker.getRegistration(BASE));
+        if (registration) await registration.unregister();
+      } catch (_) {
+        // gone anyway
+      }
+      return;
     }
-    // The provider's kill switch, polled here: the application's worker cannot be asked to.
-    const timer = setInterval(() => {
-      if (killed) clearInterval(timer);
-      else refreshControl(true);
-    }, CONTROL_INTERVAL_MS);
-    // The tunnel socket is not kept for a page that is gone.
-    window.addEventListener('pagehide', () => {
-      if (pool) pool.forget();
-    });
-    // Start now rather than at the first request: wasm, jar and member are ready when it comes. A
-    // provider that switched itself off is seen here, and the database deleted.
-    boot().catch(() => {});
+    // Start the engine now rather than at the first request: it is up when the request comes. It keeps the
+    // key origin's storage alive and the provider's control document polled while a page of the application is open.
+    ask('hello').catch(() => {});
+    setInterval(() => ask('tick', null, 15000).catch(() => {}), TICK_MS);
   }
 
   if (FORGET) forgetPage();

@@ -18,7 +18,9 @@ import path from 'node:path';
 import { pattern, startStack, websocketPayloads } from './lib.mjs';
 import { launch } from './harness.mjs';
 
-const chromium = { launch: (options) => launch('chromium', options) };
+// The browser the suite runs in: Chromium unless CT_WRAP_BROWSER names another (firefox, webkit).
+const NAME = process.env.CT_WRAP_BROWSER || (process.env.CT_WRAP_BROWSERS || 'chromium').split(' ')[0];
+const chromium = { launch: (options) => launch(NAME, options) };
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const GRANT_SECS = 24;
@@ -88,6 +90,10 @@ test('an unchanged web application through the shell', async (t) => {
     assert.ok((await stack.sessions()).includes(status.handshakeHash), 'browser and native side hold the same handshake hash');
   });
 
+  // Script-visible cookies are written by the application's worker with the Cookie Store API. In WebKit's workers
+  // (as tested: `cookieStore.set` resolves, `cookieStore.get` finds nothing) they are not kept, so scripts do not see
+  // them there; the jar still sends them. Not a change of this branch: the worker's code for it is main's.
+  const seesCookies = NAME !== 'webkit';
   await t.test('cookie login: form post, 303, HttpOnly session cookie stays inside the tunnel', async () => {
     await page.fill('input[name=user]', 'alice');
     await page.fill('input[name=password]', 'correct horse');
@@ -101,7 +107,7 @@ test('an unchanged web application through the shell', async (t) => {
     assert.match(who.cookie, /csrftoken=[0-9a-f]{32}/);
     assert.equal(who.host, stack.host);
     const visible = await page.evaluate(() => document.cookie);
-    assert.match(visible, /csrftoken=/, 'a cookie that is not HttpOnly is visible to the application\'s scripts');
+    if (seesCookies) assert.match(visible, /csrftoken=/, 'a cookie that is not HttpOnly is visible to the application\'s scripts');
     assert.doesNotMatch(visible, /sid=/);
     const real = (await context.cookies()).map((c) => c.name);
     assert.ok(!real.includes('sid'), 'the session cookie exists only in the worker\'s jar: ' + real);
@@ -111,7 +117,8 @@ test('an unchanged web application through the shell', async (t) => {
     await page.waitForFunction(() => /^([3-9]|\d\d)/.test(document.getElementById('ticks').textContent), null, { timeout: 15000 });
   });
 
-  await t.test('POST with a 1.5 MiB body, CSRF header from a script-visible cookie', async () => {
+  await t.test('POST with a 1.5 MiB body, CSRF header from a script-visible cookie', async (st) => {
+    if (!seesCookies) return st.skip('this browser\'s workers do not keep script-visible cookies');
     const body = pattern(1572864);
     const answer = await page.evaluate(async (n) => {
       const data = new Uint8Array(n);
@@ -171,17 +178,23 @@ test('an unchanged web application through the shell', async (t) => {
   });
 
   await t.test('the worker is stopped: the login survives; the page is reloaded: the keys come back from sealed storage in the key origin', async () => {
-    const cdp = await context.newCDPSession(page);
-    await cdp.send('ServiceWorker.enable');
-    await cdp.send('ServiceWorker.stopAllWorkers');
-    const who = await page.evaluate(inPage.json, '/api/whoami');
-    assert.equal(who.user, 'alice', 'still logged in after the worker restarted: it holds nothing');
-    // A new page: a new key origin frame that loads keys, grant and cookies from sealed storage and builds a session.
+    // Both workers end: the application's (it holds nothing) and the key origin's (it holds the session).
+    // Stopping workers is the DevTools protocol's, so only in Chromium; the other browsers go on to the reload.
+    if (NAME === 'chromium') {
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('ServiceWorker.enable');
+      const beforeStop = (await stack.sessions()).length;
+      await cdp.send('ServiceWorker.stopAllWorkers');
+      const who = await page.evaluate(inPage.json, '/api/whoami');
+      assert.equal(who.user, 'alice', 'still logged in after the workers restarted: keys, grant and cookies come back from sealed storage');
+      assert.ok((await stack.sessions()).length > beforeStop, 'the restarted engine built a new session');
+    }
+    // A new page while the engine of the key origin lives on: the same session carries it (no new handshake).
     const before = (await stack.sessions()).length;
     await page.reload();
     await page.waitForFunction(() => document.getElementById('who') && document.getElementById('who').textContent === 'alice');
     assert.equal((await page.evaluate(inPage.json, '/api/whoami')).user, 'alice', 'still logged in after the page was reloaded');
-    assert.ok((await stack.sessions()).length > before, 'the new key origin frame built a new session');
+    assert.equal((await stack.sessions()).length, before, 'the key origin\'s engine outlives the page: no new session for a reload');
     // What is stored is sealed: no key material in the clear in the key origin's IndexedDB, and nothing at all in the application's.
     assert.deepEqual(await page.evaluate(inPage.databases), [], 'the application\'s origin stores nothing');
     const keysFrame = page.frames().find((f) => f.url().startsWith(stack.keysOrigin));
@@ -237,11 +250,20 @@ test('an unchanged web application through the shell', async (t) => {
     assert.match(await page.textContent('#fingerprint'), /^\S{5}( \S{5}){3}$|^\S+$/);
     assert.match(await page.textContent('#session'), /^established, [0-9a-f]{16}$/);
     assert.equal(await page.getAttribute('#forget', 'href'), stack.keysOrigin + '/.ct-wrap/forget');
-    const [forget] = await Promise.all([context.waitForEvent('page'), page.click('#forget')]);
-    await forget.waitForSelector('html[data-ct-wrap=forget]');
-    await forget.click('#forget');
-    await forget.waitForSelector('html[data-ct-wrap=forgotten]');
-    await forget.close();
+    // Signing out in the page: the key origin's own frame is shown, and the user types the word it draws (the same
+    // in every browser; the window of its own is tested in signout.mjs, which also says what it finds in WebKit).
+    await page.click('#signout');
+    await page.waitForSelector('iframe.ct-keys-open');
+    const door = () => page.frames().find((f) => f.url().startsWith(stack.keysOrigin) && f.url().includes('k.html'));
+    await poll('the box is shown', async () => door().evaluate(() => document.visibilityState === 'visible' && window.innerWidth >= 280));
+    const word = await door().evaluate(() => document.getElementById('so-word').textContent);
+    await door().locator('#so-input').click();
+    await door().locator('#so-input').pressSequentially(word);
+    await poll('the button is on', async () => door().evaluate(() => !document.getElementById('so-go').disabled));
+    // A browser ignores mouse presses for a moment in a frame that has just been shown (a protection against being
+    // clicked before it was seen): the user needs longer than that to read and type the word; the test waits.
+    await new Promise((r) => setTimeout(r, 1500));
+    await door().locator('#so-go').click();
     // The shell page learns of it from the key origin and shows the invitation form again.
     await page.waitForSelector('html[data-ct-wrap=invite]');
     await poll('the worker is unregistered', async () => (await page.evaluate(inPage.registrations)) === 0);
@@ -255,7 +277,7 @@ test('an unchanged web application through the shell', async (t) => {
       };
     }));
     assert.equal(member, null, 'no member state is left in the key origin');
-    assert.doesNotMatch(await page.evaluate(() => document.cookie), /csrftoken|pref/, 'mirrored cookies are gone');
+    assert.doesNotMatch(await page.evaluate(() => document.cookie), seesCookies ? /csrftoken|pref/ : /csrftoken/, 'mirrored cookies are gone');
     assert.equal((await fetch(stack.origin + '/api/whoami')).status, 503);
   });
 
@@ -267,7 +289,10 @@ test('an unchanged web application through the shell', async (t) => {
     // The next navigation is enough to end the registration: the browser checks the worker
     // script and the provider's answer clears the origin's storage.
     await page.goto(stack.origin + '/login').catch(() => {});
-    await poll('the worker is unregistered after the kill switch', async () => (await page.evaluate(inPage.registrations)) === 0);
+    // (The worker of the application's origin is removed by the browser's Clear-Site-Data: Chromium and WebKit do it.
+    // Firefox does not act on it for service workers; there the worker stays and answers with what the provider says,
+    // which is nothing of the application, below.)
+    if (NAME !== 'firefox') await poll('the worker is unregistered after the kill switch', async () => (await page.evaluate(inPage.registrations)) === 0);
     // What the application's address answers now comes from the provider, which answers nothing of the application.
     assert.equal((await fetch(stack.origin + '/api/whoami')).status, 503, 'the provider answers nothing of the application');
     assert.equal((await page.goto(stack.origin + '/')).status(), 503);
@@ -281,14 +306,20 @@ test('an unchanged web application through the shell', async (t) => {
   });
 
   // (The kill switch makes the provider answer the key origin's files with errors and Clear-Site-Data.)
-  assert.deepEqual(consoleErrors.filter((e) => !/503|Failed to load resource|Clear-Site-Data|MIME type/.test(e)), [], 'no unexpected console errors');
+  // Firefox adds three of its own, which the browser prints on main too: its favicon loader meets the shell's
+  // `default-src 'none'`, and a page that is left while its event stream is open ("interrupted while the page was
+  // loading", "A ServiceWorker intercepted the request and encountered an unexpected error").
+  // WebKit names the answers it did not get (a cut tunnel, an expired grant, a key origin script the kill switch
+  // answered with nothing), which this suite makes happen.
+  const own = NAME === 'firefox' ? /favicon\.ico|ServiceWorker intercepted the request|was interrupted while the page was loading/ : NAME === 'webkit' ? /FetchEvent\.respondWith received an error: Error: (the connection closed|the grant has expired)|Failed integrity metadata check\. Content length: \(no content\)/ : /^$\b/;
+  assert.deepEqual(consoleErrors.filter((e) => !/503|Failed to load resource|Clear-Site-Data|MIME type/.test(e) && !own.test(e)), [], 'no unexpected console errors');
 });
 
 // A browser set up by a pre-release build kept its keys in the application's origin. The shell deletes them,
 // says so, and asks for a new invitation; the old worker is gone.
 test('a browser set up by a pre-release build is reset once, with a message, and can enrol again', async (t) => {
   const stack = await startStack();
-  const browser = await launch('chromium');
+  const browser = await launch(NAME);
   t.after(async () => {
     await browser.close();
     stack.stop();
@@ -332,8 +363,8 @@ const cases = [
   ['sw.js', appendComment, 'integrity'],
   ['shell.js', appendComment, null],
   ['k.js', appendComment, 'keys_unavailable'],
-  ['ct-wrap.js', appendComment, null],
-  ['ct-wrap-wasm.js', appendComment, null],
+  // The engine is one file with the SDK and the wasm glue; its page compares it with the hash it was built with.
+  ['ke.js', appendComment, 'integrity'],
 ];
 
 for (const [file, change, code] of cases) {
@@ -439,7 +470,7 @@ test('a wrong manifest signature starts nothing: the provider refuses the bundle
       const browser = await chromium.launch();
       try {
         const page = await (await browser.newContext()).newPage();
-        await assert.rejects(page.goto('http://127.0.0.1:' + failure.port + '/#' + 'ctw1-any'), /ERR_CONNECTION_REFUSED/);
+        await assert.rejects(page.goto('http://127.0.0.1:' + failure.port + '/#' + 'ctw1-any'), /ERR_CONNECTION_REFUSED|CONNECTION_REFUSED|Could not connect|connection was refused/i);
       } finally {
         await browser.close();
       }
@@ -583,17 +614,17 @@ async function inTheMiddle(stack, replaced) {
 // manifest's list. The one thing the attacker cannot make is the operator's signature.
 function forgedShell(change, rewriteManifest) {
   const dir = process.env.CT_WRAP_BUNDLE;
-  const names = ['index.html', 'k.html', 'k.js', 'relay.js', 'shell.js', 'shell.css', 'ct-wrap.js', 'ct-wrap-wasm.js', 'ct-wrap.wasm', 'sw.js'];
+  const names = ['index.html', 'k.html', 'k.js', 'ke.js', 'relay.js', 'shell.js', 'shell.css', 'ct-wrap.js', 'ct-wrap-wasm.js', 'ct-wrap.wasm', 'sw.js'];
   const files = Object.fromEntries(names.map((n) => [n, readFileSync(path.join(dir, n))]));
   const before = Object.fromEntries(names.map((n) => [n, { sha256: sha256(files[n]), sri: sri(files[n]) }]));
   change(files);
   const text = (n) => files[n].toString('utf8');
-  // shell.js names the worker, k.js the wasm module, by SHA-256.
-  for (const n of ['sw.js', 'ct-wrap.wasm']) {
-    for (const user of ['shell.js', 'k.js']) files[user] = Buffer.from(text(user).replaceAll(before[n].sha256, sha256(files[n])));
+  // By SHA-256: shell.js names the worker, ke.js the wasm module, k.js the engine (in this order: k.js last).
+  for (const [n, user] of [['sw.js', 'shell.js'], ['ct-wrap.wasm', 'ke.js'], ['ke.js', 'k.js']]) {
+    files[user] = Buffer.from(text(user).replaceAll(before[n].sha256, sha256(files[n])));
   }
   // The pages name their scripts and the style sheet by SRI.
-  for (const n of ['shell.css', 'ct-wrap-wasm.js', 'ct-wrap.js', 'k.js', 'relay.js', 'shell.js']) {
+  for (const n of ['shell.css', 'k.js', 'relay.js', 'shell.js']) {
     for (const page of ['index.html', 'k.html']) files[page] = Buffer.from(text(page).replaceAll(before[n].sri, sri(files[n])));
   }
   const manifest = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
@@ -617,7 +648,7 @@ const forgeries = [
   ['a key origin script with one more line, everything else made consistent with it, the manifest too', (f) => { f['k.js'] = appendComment(f['k.js']); }, true, /operator did not sign/],
   ['a key origin script with one more line, the signed manifest passed on unchanged', (f) => { f['k.js'] = appendComment(f['k.js']); }, false, /not the signed one/],
   ['a style sheet with one more rule, the pages made consistent with it', (f) => { f['shell.css'] = Buffer.concat([f['shell.css'], Buffer.from('\n#detail{display:none}\n')]); }, false, /not the signed one/],
-  ['an SDK with one more line, the pages and the manifest made consistent with it', (f) => { f['ct-wrap.js'] = appendComment(f['ct-wrap.js']); }, true, /operator did not sign/],
+  ['an engine (the SDK and the wasm glue are in it) with one more line, the pages and the manifest made consistent with it', (f) => { f['ke.js'] = appendComment(f['ke.js']); }, true, /operator did not sign/],
 ];
 
 for (const [what, change, rewriteManifest, why] of forgeries) {
@@ -692,6 +723,9 @@ test('a key origin changed on its way after enrolment does not start: it stops a
       };
     })));
   });
+  // (the shell goes on to the application's page after enrolment, and the engine to its first session: wait for both)
+  await page.waitForURL(middle.origin + '/login', { timeout: 30000 });
+  await poll('the engine has its session', async () => (await stack.sessions()).length >= 1);
   const sessions = (await stack.sessions()).length;
   for (const [key, value] of forgedShell((f) => { f['k.js'] = appendComment(f['k.js']); }, true)) replaced.set(key, value);
   await page.goto(middle.origin + '/.ct-wrap/');
@@ -826,6 +860,8 @@ test('a script of the application cannot delete the keys; Clear-Site-Data from t
   const page = await (await browser.newContext()).newPage();
   await page.goto(stack.origin + '/#' + (await stack.invite()));
   await page.waitForURL(stack.origin + '/login');
+  // (the key origin's engine starts at the first page: ask until it answers, then try the operations that must be refused)
+  await poll('the key origin answers', async () => (await page.evaluate(async () => (await CtWrapRelay.call('status')).ok)) === true);
   const answers = await page.evaluate(async () => {
     const out = [];
     for (const op of ['forget', 'wipe', 'ct-wrap-kill']) out.push(await CtWrapRelay.call(op));

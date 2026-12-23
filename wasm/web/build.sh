@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Build the ct-wrap browser bundle: the wasm module, its glue and the SDK, the key origin's page
-# and script, the application's page, relay, service worker and shell, with a manifest of
-# SHA-256 hashes and SRI values. (The application's host delivers index.html, shell.js,
-# shell.css, relay.js and sw.js; the key origin delivers k.html, k.js, the engine and shell.css:
-# docs/wrap-key-origin.md.)
+# and script (the door) and its service worker (the engine: ke.js holds the glue and the SDK too), the
+# application's page, relay, service worker and shell, with a manifest of SHA-256 hashes and SRI
+# values. (The application's host delivers index.html, shell.js, shell.css, relay.js and sw.js; the key
+# origin delivers k.html, k.js, ke.js, the wasm module and shell.css: docs/wrap-key-origin.md.)
 #
 #   wasm/web/build.sh [OUT_DIR]        default OUT_DIR: wasm/dist
 #
@@ -73,7 +73,7 @@ build_into() {
   local build
   build=$( {
     for f in ct-wrap.wasm ct-wrap-wasm.js ct-wrap.js shell.css; do printf '%s %s\n' "$f" "$(sha "$dst/$f")"; done
-    for f in sw.js shell.js relay.js index.html k.html k.js VERSION; do printf 'src/%s %s\n' "$f" "$(sha "$src/wasm/web/$f")"; done
+    for f in sw.js shell.js relay.js index.html k.html k.js ke.js VERSION; do printf 'src/%s %s\n' "$f" "$(sha "$src/wasm/web/$f")"; done
   } | sha256sum | cut -d' ' -f1)
   local wasm_sha
   wasm_sha=$(sha "$dst/ct-wrap.wasm")
@@ -96,16 +96,24 @@ build_into() {
     printf 'window.CT_WRAP_BUILD = {"build":"%s","version":%s,"swSha256":"%s"};\n' "$build" "$version" "$(sha "$dst/sw.js")"
     cat "$src/wasm/web/shell.js"
   } > "$dst/shell.js"
-  # The key origin's script: the engine's integrity chain starts here (it names the wasm module by hash).
+  # The key origin's service worker: the engine (keys, jar, tunnel socket), in one file with the wasm glue and
+  # the SDK, because a worker cannot check a script it imports before it runs. It names the wasm module by hash.
   {
-    printf 'window.CT_WRAP_BUILD = {"build":"%s","version":%s,"wasmSha256":"%s"};\n' "$build" "$version" "$wasm_sha"
+    printf 'self.CT_WRAP_BUILD = {"build":"%s","version":%s,"wasmSha256":"%s"};\n' "$build" "$version" "$wasm_sha"
+    cat "$dst/ct-wrap-wasm.js"; printf '\n'; cat "$dst/ct-wrap.js"; printf '\n'
+    cat "$src/wasm/web/ke.js"
+  } > "$dst/ke.js"
+  # The key origin's page script: the door the application's pages talk to. It holds nothing, and names the
+  # engine by hash before it starts it.
+  {
+    printf 'window.CT_WRAP_BUILD = {"build":"%s","version":%s,"keSha256":"%s"};\n' "$build" "$version" "$(sha "$dst/ke.js")"
     cat "$src/wasm/web/k.js"
   } > "$dst/k.js"
 
   local page name
   for name in index.html k.html; do
     page=$(cat "$src/wasm/web/$name")
-    for f in shell.css ct-wrap-wasm.js ct-wrap.js k.js relay.js shell.js; do
+    for f in shell.css k.js relay.js shell.js; do
       page=${page//"@SRI:$f@"/$(sri "$dst/$f")}
     done
     if printf '%s' "$page" | grep -q '@SRI:'; then
@@ -126,7 +134,7 @@ build_into() {
   {
     printf '{\n  "v": 1,\n  "build": "%s",\n  "version": %s,\n  "files": {\n' "$build" "$version"
     local first=1
-    for f in ct-wrap-wasm.js ct-wrap.js ct-wrap.wasm index.html k.html k.js relay.js shell.css shell.js sw.js; do
+    for f in ct-wrap-wasm.js ct-wrap.js ct-wrap.wasm index.html k.html k.js ke.js relay.js shell.css shell.js sw.js; do
       [ $first = 1 ] || printf ',\n'
       first=0
       printf '    "%s": {"sha256": "%s", "sri": "%s", "bytes": %s, "type": "%s"}' \

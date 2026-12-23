@@ -381,11 +381,29 @@ the key origin and removes it from the address bar. After that the application's
 
 - Third-party storage blocked, or frames from other hosts blocked by an extension: the page says the keys
   could not be reached. Allow `app-keys.example.org` (the key origin) for `app.example.org`.
-- *Sign out and delete this browser's keys* on the status page (`/.ct-wrap/`) opens the key origin's own page in
-  a new tab; one click there deletes the keys. In Safari (WebKit) the page cannot reach the store the framed key
-  origin uses: clear the website data of `app-keys.example.org` there, or ask the provider for the kill switch
-  (`expose web off`), which deletes it from inside.
+- *Sign out in this page* on the status page (`/.ct-wrap/`) shows the key origin's own frame: type the word it
+  shows (it is in that frame only) and press the button; the frame says whether the keys were deleted, and means
+  it (it asks the browser's store afterwards). It works in every browser, Safari (WebKit) included. *Sign out in a
+  window of its own* does the same in a window with the key origin's address in the address bar; where that window
+  cannot see the keys (Safari, or a key origin on another site with partitioned storage) it says so and deletes
+  nothing: use the in-page button then. The provider's kill switch (`expose web off`) deletes them as well.
 - A browser that was set up with an earlier candidate is reset once and asks for a new invitation.
+
+**What the key origin does and does not protect (plainly):**
+
+- A script of the application can still send requests as the member while a page is open, exactly as its own
+  `fetch` could. It cannot read the keys, the grant, the cookie jar or HttpOnly cookies, cannot keep access
+  after the page is closed (the engine drops its keys after 10 seconds without a page), cannot enrol over a
+  member and cannot delete the keys.
+- The application's own worker (`/.ct-wrap/sw.js`) is no longer checked against the signed build: only the key
+  origin is. Whoever controls what the application's host delivers sees the application's plaintext
+  (requests and answers as the page sees them) but gets no keys.
+- The application's pages find the relay between page and key origin by a ping. Any script of the application
+  can answer that ping and then sees the requests routed to it (it could read them anyway: it runs in the
+  application's origin). It does not reach the keys that way.
+- `scriptCookies` is a provider option, off by default. It is the one place the content of cookies leaves the
+  key origin: the cookies the application declared script-readable are handed to the page. Leave it off unless
+  the application's scripts need to read their own cookies.
 
 **Limits:** WebSockets of the application are not carried (a service worker cannot intercept them). The
 application's own Content-Security-Policy must allow the script `/.ct-wrap/relay.js` of its own origin and a

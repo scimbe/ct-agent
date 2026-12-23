@@ -139,6 +139,7 @@
     if (!ready.up) throw new ShellError((ready.error && ready.error.code) || 'keys_unavailable', (ready.error && ready.error.message) || 'the key origin is not available');
     if (ready.error) throw new ShellError(ready.error.code, ready.error.message);
     $('forget').href = relay.keysOrigin + BASE + 'forget';
+    $('signout').addEventListener('click', () => relay.showKeys(true));
     await checkWorker();
 
     const onStatusPage = location.pathname === BASE || location.pathname === BASE.slice(0, -1) || location.pathname === BASE + 'index.html';

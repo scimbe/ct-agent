@@ -114,7 +114,9 @@ for (const name of BROWSERS) {
       await login(page, stack);
       const mine = writes.filter((w) => w.startsWith(stack.origin + '|'));
       assert.deepEqual(mine, [], 'no storage write by a script of the application\'s origin, on any page of the flow');
-      assert.ok(writes.some((w) => w.startsWith(stack.keysOrigin + '|idb.')), 'the hooks see writes where there are some: the key origin\'s: ' + writes);
+      // (The key origin writes from its worker, which these page hooks do not see: look at its storage instead.)
+      const frame = page.frames().find((f) => f.url().startsWith(stack.keysOrigin));
+      assert.ok((await frame.evaluate(() => indexedDB.databases())).some((d) => d.name === 'ct-wrap'), 'the member is in the key origin');
       for (const request of toApplicationOrigin) {
         assert.ok(!request.url.includes(code) && !request.post.includes(code), 'the invitation code is in a request to the application\'s origin: ' + request.url);
       }

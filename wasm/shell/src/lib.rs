@@ -26,9 +26,9 @@
 //!
 //! One listener serves two names (docs/wrap-key-origin.md). The application's host delivers the page,
 //! the service worker and the relay script, and holds no keys. The key origin -- a sibling host,
-//! first label plus `-keys` -- delivers the page that holds them (`k.html`, `k.js`, the wasm module
-//! and its glue) and answers the four provider calls; it is framed, hidden, by the application's
-//! pages and by nothing else (`frame-ancestors`). The Host header decides ([`keyhost::place_of`]).
+//! first label plus `-keys` -- delivers the page that talks for them (`k.html`, `k.js`) and the
+//! service worker that holds them (`ke.js`, with the wasm module and its glue) and answers the four
+//! provider calls; it is framed, hidden, by the application's pages and by nothing else (`frame-ancestors`). The Host header decides ([`keyhost::place_of`]).
 //!
 //! ## What is checked when
 //!
@@ -72,13 +72,14 @@ pub const MANIFEST_SIGNATURE_DOMAIN: &[u8] = b"ct-wrap shell manifest v1";
 
 /// The files a bundle consists of. A manifest that names anything else, or lacks one of these,
 /// is not a bundle of this version.
-pub const BUNDLE_FILES: [&str; 10] = [
+pub const BUNDLE_FILES: [&str; 11] = [
     "ct-wrap-wasm.js",
     "ct-wrap.js",
     "ct-wrap.wasm",
     "index.html",
     "k.html",
     "k.js",
+    "ke.js",
     "relay.js",
     "shell.css",
     "shell.js",
@@ -87,7 +88,7 @@ pub const BUNDLE_FILES: [&str; 10] = [
 
 /// What the application's host delivers (`Role::App`): page, worker, relay. No engine, no keys.
 const APP_FILES: [&str; 5] = ["index.html", "relay.js", "shell.css", "shell.js", "sw.js"];
-/// What the key origin delivers (`Role::Keys`): its page, its script and the engine.
+/// What the key origin delivers (`Role::Keys`): its page, its script and what its worker (`ke.js`, the engine, delivered by its own rule) imports.
 const KEYS_FILES: [&str; 6] = ["ct-wrap-wasm.js", "ct-wrap.js", "ct-wrap.wasm", "k.html", "k.js", "shell.css"];
 
 const MAX_FILE_LEN: u64 = 16 * 1024 * 1024;
@@ -112,6 +113,14 @@ self.addEventListener('activate', (e) => e.waitUntil((async () => {\n\
   for (const client of await self.clients.matchAll({ type: 'window', includeUncontrolled: true })) {\n\
     try { await client.navigate(client.url); } catch (_) {}\n\
   }\n\
+})()));\n";
+
+/// The worker that replaces `ke.js` when the kill switch is on: it deletes the key origin's database and
+/// takes itself away. (The running engine also sees the control document and does the same.)
+pub const KILL_KEYS_WORKER: &str = "self.addEventListener('install', (e) => e.waitUntil(self.skipWaiting()));\n\
+self.addEventListener('activate', (e) => e.waitUntil((async () => {\n\
+  await new Promise((done) => { const r = indexedDB.deleteDatabase('ct-wrap'); r.onsuccess = r.onerror = r.onblocked = () => done(); });\n\
+  await self.registration.unregister();\n\
 })()));\n";
 
 fn kill_page(place: &Place) -> String {
@@ -421,21 +430,25 @@ base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 /// The key origin's page, framed by the application's pages (and by them only).
 fn keys_page_csp(place: &Place) -> String {
     format!(
-        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' {}; \
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; worker-src 'self'; \
 base-uri 'none'; form-action 'none'; frame-ancestors {}",
-        ws_origins(place),
         list(place.app_origins())
     )
+}
+
+/// The key origin's service worker (`ke.js`): the engine. It compiles the wasm module and opens the
+/// tunnel socket to its own origin; it fetches nothing else.
+fn keys_worker_csp(place: &Place) -> String {
+    format!("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' {}", ws_origins(place))
 }
 
 /// The page that deletes the keys: the same bytes as `k.html`, delivered so that nothing can
 /// frame it (a script of the application cannot overlay or restyle it) and nothing that opened it
 /// keeps a handle on it.
-fn forget_page_csp(place: &Place) -> String {
+fn forget_page_csp(_place: &Place) -> String {
     format!(
-        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' {}; \
-base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-        ws_origins(place)
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; worker-src 'self'; \
+base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     )
 }
 
@@ -576,7 +589,7 @@ impl Delivery {
     /// | | application's host | key origin |
     /// |---|---|---|
     /// | page | `/.ct-wrap/`, `index.html`, any navigation | `k.html` (frameable by the application), `forget` (not frameable) |
-    /// | files | `shell.js`, `shell.css`, `relay.js`, `sw.js` | `k.js`, `ct-wrap.js`, `ct-wrap-wasm.js`, `ct-wrap.wasm`, `shell.css` |
+    /// | files | `shell.js`, `shell.css`, `relay.js`, `sw.js` | `k.js`, `ke.js`, `ct-wrap.js`, `ct-wrap-wasm.js`, `ct-wrap.wasm`, `shell.css` |
     /// | calls | `control` | `control`, `manifest.json`, `shell.sig`, `ws`, `channel`, `redeem`, `invitation/<hex>` |
     pub fn respond(&self, place: &Place, req: &Req<'_>) -> Outcome {
         let (method, path) = (req.method, req.path);
@@ -632,6 +645,21 @@ impl Delivery {
             "k.html" | "forget" => return self.text(405, "ct-wrap: method not allowed\n"),
             // The script that deletes the key origin's own database when the control document says so.
             "k.js" if get && kill => return self.file("k.js", req, Vec::new()),
+            // The engine: a worker of this origin. While switched off, one that deletes the database and goes.
+            "ke.js" if get => {
+                let mut headers = self.common("text/javascript; charset=utf-8", "no-store");
+                headers.push(("Content-Security-Policy", keys_worker_csp(place)));
+                let body = if kill {
+                    KILL_KEYS_WORKER.as_bytes().to_vec()
+                } else {
+                    match self.bundle.asset("ke.js") {
+                        Some(asset) => asset.bytes.clone(),
+                        None => return self.text(500, "ct-wrap: the bundle has no engine"),
+                    }
+                };
+                return Outcome::Response(Response { status: 200, headers, body });
+            }
+            "ke.js" => return self.text(405, "ct-wrap: method not allowed\n"),
             "ws" | "channel" | "redeem" if kill => return self.text(503, "ct-wrap: switched off\n"),
             "ws" if req.method == "GET" => return Outcome::Provider(ProviderCall::Socket),
             "channel" if req.method == "GET" => return Outcome::Provider(ProviderCall::Channel),
@@ -815,7 +843,7 @@ mod tests {
         }
         // Everything that is the key origin's is not here: not the engine, not the page that
         // holds the keys, not a call of the provider.
-        for name in ["ct-wrap.wasm", "ct-wrap.js", "ct-wrap-wasm.js", "k.html", "k.js", "forget", "manifest.json", "shell.sig", "ws", "channel", "redeem"] {
+        for name in ["ct-wrap.wasm", "ct-wrap.js", "ct-wrap-wasm.js", "k.html", "k.js", "ke.js", "forget", "manifest.json", "shell.sig", "ws", "channel", "redeem"] {
             assert_eq!(response(app(&d, "GET", &format!("/.ct-wrap/{name}"), false)).status, 404, "{name} on the application's host");
         }
         assert_eq!(response(app(&d, "POST", "/.ct-wrap/redeem", false)).status, 404);
@@ -837,8 +865,13 @@ mod tests {
         assert_eq!((page.status, page.body.as_slice()), (200, &b"content of k.html"[..]));
         let csp = page.header("content-security-policy").unwrap();
         assert!(csp.contains("frame-ancestors https://app.example.org") && !csp.contains("frame-ancestors 'none'"), "{csp}");
-        assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval'") && !csp.contains("unsafe-inline"), "{csp}");
-        assert!(csp.contains("connect-src 'self' wss://app-keys.example.org"), "{csp}");
+        assert!(csp.contains("script-src 'self';") && !csp.contains("unsafe"), "the page runs no wasm: {csp}");
+        assert!(csp.contains("worker-src 'self'"), "{csp}");
+        let engine = response(keys(&d, "GET", "/.ct-wrap/ke.js"));
+        assert_eq!((engine.status, engine.body.as_slice()), (200, &b"content of ke.js"[..]));
+        let wcsp = engine.header("content-security-policy").unwrap();
+        assert!(wcsp.contains("script-src 'self' 'wasm-unsafe-eval'") && wcsp.contains("connect-src 'self' wss://app-keys.example.org"), "{wcsp}");
+        assert_eq!(response(keys(&d, "POST", "/.ct-wrap/ke.js")).status, 405);
         assert_eq!(page.header("x-frame-options"), None, "frame-ancestors names the one origin that may frame it");
         for name in ["k.js", "ct-wrap.js", "ct-wrap-wasm.js", "shell.css"] {
             assert_eq!(response(keys(&d, "GET", &format!("/.ct-wrap/{name}"))).status, 200, "{name}");
@@ -955,6 +988,7 @@ mod tests {
         let k = response(keys(&d, "GET", "/.ct-wrap/k.html"));
         assert_eq!((k.status, k.header("clear-site-data")), (200, Some("\"storage\"")));
         assert_eq!(response(keys(&d, "GET", "/.ct-wrap/k.js")).status, 200);
+        assert_eq!(response(keys(&d, "GET", "/.ct-wrap/ke.js")).body, KILL_KEYS_WORKER.as_bytes(), "the engine is replaced by one that deletes and goes");
         let kc = response(keys(&d, "GET", "/.ct-wrap/control"));
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&kc.body).unwrap()["kill"], true);
         for (method, path) in [("GET", "/.ct-wrap/ws"), ("GET", "/.ct-wrap/channel"), ("POST", "/.ct-wrap/redeem")] {

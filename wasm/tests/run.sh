@@ -4,11 +4,12 @@
 # provider: the reference provider of the shell crate, and the product, `ct-agent expose
 # --web` (plus agent.mjs, which tests what only the product has).
 #
-#   wasm/tests/run.sh [interop|browser|keys|isolation|all]      default: all
+#   wasm/tests/run.sh [interop|browser|keys|isolation|signout|nav|all]      default: all
 #
 #   CT_WRAP_PROVIDERS="reference agent"   which providers (default: both)
 #   CT_WRAP_AGENT=/path/to/ct-agent       use this binary as the product instead of building one
-#   CT_WRAP_BROWSERS="chromium firefox webkit"   browsers for the suites that run in several (default: chromium)
+#   CT_WRAP_BROWSERS="chromium firefox webkit"   browsers for the suites that run in several (default: chromium;
+#                                       browser.mjs takes the first, or CT_WRAP_BROWSER)
 #
 # Needs: the Rust toolchain with wasm32-unknown-unknown, wasm-bindgen (see ../web/build.sh),
 # node >= 22, python3, and for the browser test the Chromium of the pinned playwright-core
@@ -64,6 +65,12 @@ for provider in $providers; do
   if [ "$provider" = reference ] && { [ "$what" = isolation ] || [ "$what" = all ]; }; then
     # (the oracle for "no access remains" is the reference provider's count of open tunnel sockets)
     timeout 1800 node --test --test-reporter=spec isolation.mjs || status=1
+  fi
+  if [ "$what" = signout ] || [ "$what" = all ]; then
+    timeout 900 node --test --test-reporter=spec signout.mjs || status=1
+  fi
+  if [ "$what" = nav ] || [ "$what" = all ]; then
+    timeout 600 node --test --test-reporter=spec nav.mjs || status=1
   fi
   if [ "$what" = browser ] || [ "$what" = all ]; then
     timeout 1200 node --test --test-reporter=spec browser.mjs || status=1
