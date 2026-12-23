@@ -388,7 +388,7 @@ jobs:
           ref: ${{ needs.version-matches-tag.outputs.sha }}
           persist-credentials: false
           sparse-checkout: |
-            scripts/ct-release-verify.py
+            scripts
             native/release-keys
 
       - name: Does this build pin a hybrid release key?
