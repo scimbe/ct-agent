@@ -704,7 +704,7 @@ dependencies = [
 [[package]]
 name = "ct-client"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=8948933081f325e6ac539c2eb221fecf62942f96#8948933081f325e6ac539c2eb221fecf62942f96"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=6dd5d824614ea4d1d9f56e18a91397d2e7f783bd#6dd5d824614ea4d1d9f56e18a91397d2e7f783bd"
 dependencies = [
  "ct-common",
  "futures-util",
@@ -717,7 +717,7 @@ dependencies = [
 [[package]]
 name = "ct-common"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=8948933081f325e6ac539c2eb221fecf62942f96#8948933081f325e6ac539c2eb221fecf62942f96"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=6dd5d824614ea4d1d9f56e18a91397d2e7f783bd#6dd5d824614ea4d1d9f56e18a91397d2e7f783bd"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -740,7 +740,7 @@ dependencies = [
 [[package]]
 name = "ct-control-plane"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=8948933081f325e6ac539c2eb221fecf62942f96#8948933081f325e6ac539c2eb221fecf62942f96"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=6dd5d824614ea4d1d9f56e18a91397d2e7f783bd#6dd5d824614ea4d1d9f56e18a91397d2e7f783bd"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -767,7 +767,7 @@ dependencies = [
 [[package]]
 name = "ct-dns"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=8948933081f325e6ac539c2eb221fecf62942f96#8948933081f325e6ac539c2eb221fecf62942f96"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=6dd5d824614ea4d1d9f56e18a91397d2e7f783bd#6dd5d824614ea4d1d9f56e18a91397d2e7f783bd"
 dependencies = [
  "axum",
  "hickory-resolver 0.26.4",
@@ -780,14 +780,16 @@ dependencies = [
 [[package]]
 name = "ct-edge"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=8948933081f325e6ac539c2eb221fecf62942f96#8948933081f325e6ac539c2eb221fecf62942f96"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=6dd5d824614ea4d1d9f56e18a91397d2e7f783bd#6dd5d824614ea4d1d9f56e18a91397d2e7f783bd"
 dependencies = [
  "axum",
  "ct-common",
+ "ed25519-dalek",
  "futures-util",
  "hmac",
  "hyper",
  "hyper-util",
+ "libc",
  "quinn",
  "rand 0.8.8",
  "rcgen",
