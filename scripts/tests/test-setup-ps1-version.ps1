@@ -45,6 +45,11 @@ $savedEnv = @{ V = $env:CT_AGENT_VERIFIER; C = $env:CT_AGENT_ALLOW_CLASSIC_RELEA
 $env:CT_AGENT_VERIFIER = $null; $env:CT_AGENT_ALLOW_CLASSIC_RELEASE = $null; $env:CT_AGENT_PYTHON = $null
 Check 'a named candidate needs the checker' $true (Test-ReleaseCheckerNeeded $true '0.9.0-ctwrap.rc.3' 'direct')
 Check 'v0.8.1 is pinned by SHA-256 and needs none' $false (Test-ReleaseCheckerNeeded $true '0.8.1' 'direct')
+Check 'v0.8.2 is pinned by SHA-256 and needs none' $false (Test-ReleaseCheckerNeeded $true '0.8.2' 'direct')
+foreach ($other in @('0.8.0', '0.8.3', '0.8.10', '0.8.22', '0.9.0', '0.8.2-rc.1', 'v0.8.2', '0.8.2 ', '')) {
+  Check "'$other' is not one of the pinned releases" $false (Test-PreHybridVersion $other)
+}
+Check 'the pinned versions are 0.8.1 and 0.8.2' $true ((Test-PreHybridVersion '0.8.1') -and (Test-PreHybridVersion '0.8.2'))
 Check 'without -Version the question is asked at the download' $false (Test-ReleaseCheckerNeeded $false '' 'direct')
 Check 'the Docker mode downloads no binary' $false (Test-ReleaseCheckerNeeded $true '0.9.0-ctwrap.rc.3' 'docker')
 $env:CT_AGENT_VERIFIER = 'C:\ct-agent.exe'
@@ -52,6 +57,24 @@ Check 'an installed ct-agent is the checker' $false (Test-ReleaseCheckerNeeded $
 $env:CT_AGENT_VERIFIER = $null; $env:CT_AGENT_ALLOW_CLASSIC_RELEASE = '1'
 Check 'a private mirror on its classic checks needs none' $false (Test-ReleaseCheckerNeeded $true '0.7.0' 'direct')
 $env:CT_AGENT_ALLOW_CLASSIC_RELEASE = $null
+
+# The pinned digests: every one is 64 hex digits (a TODO-FILL placeholder left in the v0.8.2 block
+# fails here), each Windows asset has one for v0.8.1 and one for v0.8.2, and the table decides.
+$winAssets = @('ct-agent-windows-aarch64.exe', 'ct-agent-windows-i686.exe', 'ct-agent-windows-x86_64.exe')
+foreach ($a in $winAssets) {
+  $all = @($PreHybridSha256[$a])
+  Check "$a pins two digests (v0.8.1, v0.8.2)" 2 $all.Count
+  foreach ($d in $all) { Check "$a pins a 64-hex digest ($d)" $true ($d -cmatch '^[0-9a-f]{64}$') }
+  Check "$a (v0.8.1 digest) is accepted" $true (Test-PreHybridDigest $a $all[0])
+  Check "$a (v0.8.2 digest) is accepted" $true (Test-PreHybridDigest $a $all[1])
+  Check "$a (upper-case spelling of a pinned digest) is accepted" $true (Test-PreHybridDigest $a $all[0].ToUpperInvariant())
+  Check "$a (unknown digest) is refused" $false (Test-PreHybridDigest $a ('0' * 64))
+  Check "$a (empty digest) is refused" $false (Test-PreHybridDigest $a '')
+  $other = $winAssets | Where-Object { $_ -ne $a } | Select-Object -First 1
+  Check "$a (digest of another asset) is refused" $false (Test-PreHybridDigest $a @($PreHybridSha256[$other])[0])
+}
+Check 'an asset that is not pinned is refused' $false (Test-PreHybridDigest 'ct-agent-linux-x86_64' @($PreHybridSha256[$winAssets[0]])[0])
+Check 'a TODO placeholder never matches a download' $false (Test-PreHybridDigest $winAssets[0] 'TODO-FILL-V0.8.2-SHA256')
 $message = Get-PythonMissingMessage 'nothing was downloaded, nothing was installed'
 Check 'the message says what is missing' $true ($message.StartsWith('Python 3 is missing (looked for: python3, python, py -3)'))
 Check 'the message says why' $true ($message.Contains('hybrid release signature'))
