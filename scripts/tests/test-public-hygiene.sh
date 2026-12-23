@@ -24,6 +24,18 @@ git commit -qam "Add notes"
 out="$(run)" || fail "clean change went red: $out"
 echo "$out" | grep -q "extra rules: not available" || fail "missing notice that the extra rules were not available"
 
+# 1b. an update commit of Dependabot (author, committer and Signed-off-by as GitHub writes them) is
+# green; another account that only looks like it is not
+git checkout -q -b dependabot "$base"; echo "bumped" >> doc.md
+bot="49699333+dependabot[bot]@users.noreply.github.com"
+GIT_COMMITTER_EMAIL=noreply@github.com git -c user.email="$bot" commit -qam "build(deps): bump x
+
+Signed-off-by: dependabot[bot] <support@github.com>"
+out="$(run)" || fail "Dependabot commit went red: $out"
+git checkout -q -b fakebot "$base"; echo "bumped" >> doc.md
+git -c user.email="1+dependabot[bot]@users.noreply.github.com" commit -qam "bump"
+out="$(run)" && fail "a look-alike of the Dependabot account passed"
+
 # 2. added bad lines -> red, location named, value never printed
 git checkout -q -b bad "$base"
 { echo "ref ""XYZ-20261231-042"; echo "path ""/Users/""someone""/work"; echo "mail ""ops""@""corp-internal.example.io"
