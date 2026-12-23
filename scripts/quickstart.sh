@@ -245,7 +245,7 @@ redact() {
 # quickstart.sh older than main's setup.sh therefore refuses to run it; fetch a fresh quickstart.sh.
 # (Pinning a release tag instead is not possible: releases publish binaries and manifests, not the
 # installer scripts.) CT_QS_SETUP_URL plus CT_QS_SETUP_SHA256 point at a setup.sh of your own.
-SETUP_SH_SHA256="e37a930d53f4b0862483066abb178bf6c97571eedd5be13212530bf558f47c72"
+SETUP_SH_SHA256="8fe6e02981a5cdccec6d4615d25d0e6355b680bc952016dc0227cd39e53ac6eb"
 
 sha256_of_file() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1

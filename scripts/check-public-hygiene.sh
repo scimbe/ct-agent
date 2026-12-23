@@ -9,6 +9,12 @@
 #
 # Matches are reported by location and rule name only, never by value: CI logs of a
 # public repository are public. Rules live in scripts/public-hygiene.patterns.
+# A line a rule would flag can be waived on purpose, but only by an entry in the BASE revision:
+# scripts/public-hygiene.allow, "<path><TAB><sha256 of the line>" (the added line without its
+# leading "+"; printf '%s' LINE | sha256sum), read with `git show BASE:...`, so a change cannot
+# waive its own lines, and the entry itself gets a review when it is merged. The line must also
+# carry the marker "public-hygiene: allow" (the entry names the line, the marker says that it is
+# on purpose). Commit messages, branch, PR text and file names have no waiver.
 # Optional, kept outside the repository (for example as CI secrets):
 #   PUBLIC_HYGIENE_EXTRA_PATTERNS   more rules, same format as the patterns file
 #   PUBLIC_HYGIENE_EXTRA_SHA256     whitespace-separated sha256 of lowercased tokens
@@ -47,8 +53,26 @@ author_allow="$(awk -F'\t' '$1=="@author-allow"{print $2}' "$rules")"
 [ -n "$author_allow" ] || { echo "no @author-allow rule in $patterns_file" >&2; exit 2; }
 grep -v '^@' "$rules" > "$rules.r" || true
 
-# add_text LOCPREFIX < text   -> "LOCPREFIX:LINE<US>text" per line, marker lines dropped
-add_text() { awk -v p="$1" -v us="$us" 'index($0,"public-hygiene: allow")==0 {print p ":" NR us $0}' >> "$stream"; }
+# add_text LOCPREFIX < text   -> "LOCPREFIX:LINE<US>text" per line (a marker waives nothing here)
+add_text() { awk -v p="$1" -v us="$us" '{print p ":" NR us $0}' >> "$stream"; }
+
+# Drop the stream lines that carry the marker AND are listed, by path and line hash, in
+# scripts/public-hygiene.allow of revision $1. A marker without an entry waives nothing.
+# "hash_lines" below does the hashing (perl or python3).
+waive_allowed_lines() { # <revision>
+  local marked="$work/marked"
+  { grep -F "public-hygiene: allow" "$stream" || true; } > "$marked"
+  [ -s "$marked" ] || return 0
+  git show "$1:scripts/public-hygiene.allow" 2>/dev/null | grep -vE '^(#|$)' > "$work/allow" || true
+  [ -s "$work/allow" ] || return 0
+  sed "s/^[^${us}]*${us}//" "$marked" | hash_lines | cut -d' ' -f1 > "$work/marked.h"
+  sed "s/${us}.*//; s/:[0-9]*\$//" "$marked" > "$work/marked.p"
+  paste -d "$tab" "$work/marked.p" "$work/marked.h" "$marked" |
+    awk -F "$tab" 'NR==FNR { a[$1 FS $2] = 1; next } (($1 FS $2) in a) { print substr($0, length($1) + length($2) + 3) }' "$work/allow" - > "$work/waived"
+  [ -s "$work/waived" ] || return 0
+  grep -vxFf "$work/waived" "$stream" > "$stream.kept" || true
+  mv "$stream.kept" "$stream"
+}
 
 hits=0
 report() { # loc rule
@@ -134,7 +158,8 @@ diff)
       /^diff --git /{inh=0; next}
       !inh && /^\+\+\+ /{f=substr($0,7); next}
       /^@@/{inh=1; match($0,/\+[0-9]+/); n=substr($0,RSTART+1,RLENGTH-1)+0; next}
-      inh && /^\+/{ if (index($0,"public-hygiene: allow")==0) print f ":" n us substr($0,2); n++ }' >> "$stream"
+      inh && /^\+/{ print f ":" n us substr($0,2); n++ }' >> "$stream"
+  waive_allowed_lines "$base"
   # names of new and renamed files
   git diff --name-only -z --diff-filter=AR "$base...$head" -- . \
       ':!scripts/check-public-hygiene.sh' ':!scripts/public-hygiene.patterns' \
@@ -152,7 +177,7 @@ diff)
   [ -n "${PR_HEAD_REF:-}" ] && printf '%s\n' "$PR_HEAD_REF" | add_text "pr-branch"
   run_rules; run_hashes
   [ -f "$work/authorhit" ] && hits=$((hits + $(wc -l < "$work/authorhit")))
-  if [ "$hits" -gt 0 ]; then echo "public-hygiene: $hits finding(s); values are not printed. Fix the text, or mark a deliberate line with 'public-hygiene: allow'." >&2; exit 1; fi
+  if [ "$hits" -gt 0 ]; then echo "public-hygiene: $hits finding(s); values are not printed. Fix the text; a deliberate line needs the marker and an entry in scripts/public-hygiene.allow of the base revision." >&2; exit 1; fi
   echo "public-hygiene: clean (diff $base...$head)"
   ;;
 scan)
@@ -162,6 +187,7 @@ scan)
       grep -Iq . -- "$f" 2>/dev/null || continue
       add_text "$f" < "$f"
     done
+  waive_allowed_lines HEAD
   run_rules; run_hashes
   echo "public-hygiene scan: $hits finding(s) (report only)"
   ;;

@@ -15,6 +15,10 @@ on:
       tag:
         description: "Existing tag to (re)build assets for"
         required: true
+      replace_assets:
+        description: "Backfill only: REPLACE assets of an already published release that have the same name (default: add missing ones, never overwrite)"
+        type: boolean
+        default: false
 
 # On a tag push `inputs.tag` is empty and this falls back to the pushed tag.
 env:
@@ -349,15 +353,41 @@ jobs:
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
+          REPLACE_ASSETS: ${{ inputs.replace_assets }}
         run: |
           # No checkout here, so gh is told the repo explicitly (v0.7.28 release run).
           R=(-R "$GITHUB_REPOSITORY")
-          # First run for a tag: a draft. Re-run / workflow_dispatch backfill of an
-          # existing release: replace its assets in place (--clobber).
+          # First run for a tag: a draft. A re-run or workflow_dispatch backfill of an existing
+          # release adds the assets that are missing and never overwrites one: a published
+          # release is what installers have verified against, so its files do not change under
+          # them. Replacing same-named assets of a PUBLISHED release is a separate, explicit
+          # decision: a dispatch with replace_assets=true (reviewer-gated like every run).
           if ! gh release view "$RELEASE_TAG" "${R[@]}" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" "${R[@]}" --draft --verify-tag --generate-notes
           fi
-          gh release upload "$RELEASE_TAG" "${R[@]}" ./* --clobber
+          draft="$(gh release view "$RELEASE_TAG" "${R[@]}" --json isDraft -q .isDraft)"
+          if [ "$draft" = "true" ]; then
+            # A draft is ours to fill, and to refill after a failed run.
+            gh release upload "$RELEASE_TAG" "${R[@]}" ./* --clobber
+          elif [ "${REPLACE_ASSETS:-false}" = "true" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "::warning::replace_assets=true: replacing same-named assets of the PUBLISHED release $RELEASE_TAG"
+            gh release upload "$RELEASE_TAG" "${R[@]}" ./* --clobber
+          else
+            # Names that exist stay as they are; only a file with the SAME bytes is fine.
+            gh release view "$RELEASE_TAG" "${R[@]}" --json assets -q '.assets[].name' | sort > "$RUNNER_TEMP/existing"
+            for f in ./*; do
+              n="${f#./}"
+              if grep -qxF "$n" "$RUNNER_TEMP/existing"; then
+                gh release download "$RELEASE_TAG" "${R[@]}" --pattern "$n" --dir "$RUNNER_TEMP/have" --clobber
+                if ! cmp -s "$f" "$RUNNER_TEMP/have/$n"; then
+                  echo "::error::$RELEASE_TAG is published and its asset $n differs from this run's. It is not overwritten; dispatch with replace_assets=true to replace it on purpose."
+                  exit 1
+                fi
+              else
+                gh release upload "$RELEASE_TAG" "${R[@]}" "$f"
+              fi
+            done
+          fi
           # Only a draft is flipped public; an already published (possibly older)
           # release is left as it is, so a backfill never re-marks it "latest".
           if [ "$(gh release view "$RELEASE_TAG" "${R[@]}" --json isDraft -q .isDraft)" = "true" ]; then
