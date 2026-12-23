@@ -26,11 +26,16 @@
 //!   and the reconnect loop's next attempt registers with `'A'`. After the interval the proof is
 //!   tried again, which is how an edge upgrade or a renewed binding is picked up.
 //!
-//! The TLS-TCP fallback roles (`'A'`/`'K'`/`'B'`/`'L'`/`'F'`) carry no proof: the edge has no
-//! proof-bearing variant of them yet.
+//! * **The TLS-TCP fallback** has its own proof-bearing registration, role `'P'`: `'P' | role |
+//!   token`, the same nonce / binding / signature exchange over the TLS exporter value of that
+//!   connection, then the role's own message (`'K'`, `'L'`, `'B'`, `'A'`) as before. An edge that
+//!   predates it drops the connection after the first byte, the gate remembers that for
+//!   [`PROOF_RETRY_AFTER`] and the agent registers on a fresh connection as it always did. The
+//!   framed role `'F'` has no proof variant (it registers as before).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use std::time::{Duration, Instant};
 
 use ct_common::agent_binding::{SignedAgentBinding, CHANNEL_BINDING_LABEL, CHANNEL_BINDING_LEN};
@@ -286,6 +291,90 @@ pub async fn register_tunnel_proof(conn: &Connection, token: &RoutingToken, key:
     }
 }
 
+/// Register over a TLS-TCP fallback stream WITH the agent-key proof (role `'P'`):
+/// `'P' | role | token(32)`, the edge's nonce, `u16 BE len | binding | signature` made over
+/// `channel` (the TLS exporter value of THIS connection), then the role's own remaining message
+/// (`host_len(u16 BE) | host` for `'B'`/`'L'`), then the edge's `OK`/`NO`. After `OK` the stream is
+/// exactly where a plain `role` registration leaves it. `role` is one of `'A'`/`'K'`/`'B'`/`'L'`.
+///
+/// Errors are typed so the caller's gate learns from them: [`EdgeLacksKeyProof`] (the edge closed
+/// the connection after the first byte: it does not know `'P'`), [`KeyProofRefused`] (it said `NO`),
+/// [`ProofUnanswered`] (no nonce in time, or an error that is not a clean close).
+pub async fn register_tunnel_stream_proven<S>(
+    stream: &mut S,
+    token: &RoutingToken,
+    role: u8,
+    host: Option<&str>,
+    key: &LoadedKey,
+    channel: &[u8; CHANNEL_BINDING_LEN],
+) -> Result<(), BoxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    debug_assert!(matches!(role, b'A' | b'K' | b'B' | b'L'));
+    let mut msg = vec![b'P', role];
+    msg.extend_from_slice(&token.0);
+    stream.write_all(&msg).await?;
+    stream.flush().await?;
+    let mut nonce = [0u8; 32];
+    let mut got = 0usize;
+    let read = tokio::time::timeout(NONCE_TIMEOUT, async {
+        while got < nonce.len() {
+            match stream.read(&mut nonce[got..]).await {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })
+    .await;
+    match read {
+        Err(_) => return Err(Box::new(ProofUnanswered(format!("no nonce within {NONCE_TIMEOUT:?}")))),
+        Ok(Err(e)) => return Err(Box::new(ProofUnanswered(e.to_string()))),
+        Ok(Ok(())) if got == nonce.len() => {}
+        // Something short of a nonce, then the end: the edge's `NO`.
+        Ok(Ok(())) if got > 0 => return Err(Box::new(KeyProofRefused)),
+        // Nothing at all and the end: an edge that does not know 'P' drops the connection.
+        Ok(Ok(())) => return Err(Box::new(EdgeLacksKeyProof)),
+    }
+    let signature = key
+        .identity
+        .sign(&ct_common::agent_binding::registration_challenge_bytes_v2(&nonce, &token.0, channel))
+        .to_bytes();
+    let mut answer = Vec::with_capacity(2 + key.encoded.len() + 64 + host.map_or(0, |h| 2 + h.len()));
+    answer.extend_from_slice(&(key.encoded.len() as u16).to_be_bytes());
+    answer.extend_from_slice(&key.encoded);
+    answer.extend_from_slice(&signature);
+    if let Some(h) = host {
+        answer.extend_from_slice(&(h.len() as u16).to_be_bytes());
+        answer.extend_from_slice(h.as_bytes());
+    }
+    stream.write_all(&answer).await?;
+    stream.flush().await?;
+    let mut ack = [0u8; 2];
+    tokio::time::timeout(crate::transport::REGISTER_ACK_TIMEOUT, stream.read_exact(&mut ack))
+        .await
+        .map_err(|_| -> BoxError { "agent-key proof over TCP: the edge's answer timed out".into() })??;
+    match &ack {
+        b"OK" => Ok(()),
+        b"NO" => Err(Box::new(KeyProofRefused)),
+        _ => Err("agent-key proof over TCP: unexpected answer from the edge".into()),
+    }
+}
+
+/// The TLS exporter value of a TLS-TCP fallback connection: what [`register_tunnel_stream_proven`]
+/// signs over and what the edge exports on its side of the same session.
+pub fn tcp_channel_binding<IO>(tls: &tokio_rustls::client::TlsStream<IO>) -> Result<[u8; CHANNEL_BINDING_LEN], BoxError> {
+    let mut out = [0u8; CHANNEL_BINDING_LEN];
+    tls.get_ref()
+        .1
+        .export_keying_material(&mut out[..], CHANNEL_BINDING_LABEL, None)
+        .map_err(|_| -> BoxError { "agent-key proof: the TLS session cannot export keying material".into() })?;
+    Ok(out)
+}
+
 /// How a registration was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisteredAs {
@@ -316,6 +405,10 @@ struct GateState {
     renewal_logged: bool,
     /// Attempts in a row that got no nonce (see [`UNANSWERED_BEFORE_GIVING_UP`]).
     unanswered: u32,
+    /// No `'P'` (the proof over the TCP fallback) before this instant.
+    skip_tcp_proof_until: Option<Instant>,
+    /// Attempts in a row of `'P'` that got no nonce.
+    tcp_unanswered: u32,
 }
 
 impl ProofGate {
@@ -387,6 +480,7 @@ impl ProofGate {
     pub fn note_binding_installed(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.skip_proof_until = None;
+            s.skip_tcp_proof_until = None;
             s.unanswered = 0;
         }
         self.proof_refused.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -402,6 +496,59 @@ impl ProofGate {
             s.unanswered = 0;
             false
         }
+    }
+
+    /// The key to prove with over the TCP fallback right now (role `'P'`), or `None`: the
+    /// registration is made as before. Same key, same checks as [`usable_key`](Self::usable_key),
+    /// with a cooldown of its own after an edge that does not know `'P'`.
+    pub fn tcp_key(&self, token: &RoutingToken) -> Option<LoadedKey> {
+        if let Ok(s) = self.state.lock() {
+            if s.skip_tcp_proof_until.is_some_and(|t| Instant::now() < t) {
+                return None;
+            }
+        }
+        self.usable_key(token)
+    }
+
+    /// A role `'P'` registration worked.
+    pub fn note_tcp_proof_ok(&self, key: &LoadedKey) {
+        if let Ok(mut s) = self.state.lock() {
+            s.tcp_unanswered = 0;
+        }
+        eprintln!("ct-agent: registered over the TCP fallback with the agent-key proof (key {})", key.fingerprint());
+    }
+
+    /// A role `'P'` registration failed with `e`. The connection is gone either way; the caller
+    /// dials again and registers as before. Remembers what the edge told us.
+    pub fn note_tcp_proof_failed(&self, e: &BoxError) {
+        let why = if e.downcast_ref::<EdgeLacksKeyProof>().is_some() {
+            "the edge does not support it over the TCP fallback yet"
+        } else if e.downcast_ref::<KeyProofRefused>().is_some() {
+            self.note_proof_refused();
+            "the edge refused it (does it trust the issuer of this binding?)"
+        } else if e.downcast_ref::<ProofUnanswered>().is_some() {
+            let many = match self.state.lock() {
+                Ok(mut s) => {
+                    s.tcp_unanswered += 1;
+                    s.tcp_unanswered >= UNANSWERED_BEFORE_GIVING_UP
+                }
+                Err(_) => false,
+            };
+            if !many {
+                return;
+            }
+            "the edge never answered it"
+        } else {
+            return;
+        };
+        if let Ok(mut s) = self.state.lock() {
+            s.skip_tcp_proof_until = Some(Instant::now() + PROOF_RETRY_AFTER);
+            s.tcp_unanswered = 0;
+        }
+        eprintln!(
+            "ct-agent: agent-key proof over the TCP fallback not used: {why}; registering without it and trying it again in {} s",
+            PROOF_RETRY_AFTER.as_secs()
+        );
     }
 
     fn skip_proof_for(&self, d: Duration) {
