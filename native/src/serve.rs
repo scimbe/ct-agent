@@ -1658,7 +1658,7 @@ where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    serve_noise_stream_with_policy(send, recv, origin, origin_keys, metrics, gate, None, None, None).await
+    serve_noise_stream_with_policy(send, recv, origin, origin_keys, metrics, gate, None, None).await
 }
 
 /// A stream half that fails with `TimedOut` once `deadline` has passed, until [`PreAuth::lift`]
@@ -1734,7 +1734,6 @@ pub async fn serve_noise_stream_with_policy<S, R>(
     gate: &local_auth::LocalAuthGate,
     direct_policy: Option<&DirectTokenPolicy>,
     preauth_deadline: Option<tokio::time::Instant>,
-    peer_ip: Option<std::net::IpAddr>,
 ) -> Result<(), BoxError>
 where
     S: AsyncWrite + Unpin,
@@ -1924,7 +1923,7 @@ where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    serve_noise_udp_with_policy(send, recv, origin, origin_keys, None, None, None).await
+    serve_noise_udp_with_policy(send, recv, origin, origin_keys, None, None).await
 }
 
 /// [`serve_noise_udp`] with the direct-connect routing-token check (ct-agent#45
@@ -1938,7 +1937,6 @@ pub async fn serve_noise_udp_with_policy<S, R>(
     origin_keys: &[[u8; 32]],
     direct_policy: Option<&DirectTokenPolicy>,
     preauth_deadline: Option<tokio::time::Instant>,
-    peer_ip: Option<std::net::IpAddr>,
 ) -> Result<(), BoxError>
 where
     S: AsyncWrite + Unpin,
@@ -2136,7 +2134,6 @@ pub(crate) async fn serve_direct_within(
                         &gate,
                         Some(&policy),
                         Some(deadline),
-                        Some(conn.remote_address().ip()),
                     )
                     .await
                 }
@@ -2148,7 +2145,6 @@ pub(crate) async fn serve_direct_within(
                         &keys,
                         Some(&policy),
                         Some(deadline),
-                        Some(conn.remote_address().ip()),
                     )
                     .await
                 }
@@ -5783,7 +5779,6 @@ mod tests {
                 &gate,
                 policy.as_ref(),
                 None,
-                None,
             )
             .await
         });
@@ -6006,7 +6001,7 @@ mod tests {
         let (a_read, a_write) = tokio::io::split(agent_cipher);
         let origin_priv = origin_kp.private;
         let agent = tokio::spawn(async move {
-            serve_noise_udp_with_policy(a_write, a_read, origin_addr, &[origin_priv], Some(&policy), None, None)
+            serve_noise_udp_with_policy(a_write, a_read, origin_addr, &[origin_priv], Some(&policy), None)
                 .await
         });
 
@@ -8837,7 +8832,6 @@ mod tests {
                 &gate,
                 None,
                 Some(deadline),
-                Some("127.0.0.1".parse().unwrap()),
             )
             .await
         });
