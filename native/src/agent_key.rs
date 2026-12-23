@@ -465,6 +465,25 @@ pub fn init_key(path: &Path) -> Result<(AgentIdentity, bool), BoxError> {
     }
 }
 
+/// `ct-agent agent-key init --force`: a NEW key in place of the one that is there (after the owner
+/// reset the tunnel's key, the old one is burned and is of no use any more). The old file is kept
+/// next to it as `<name>.replaced-<unix time>` -- never silently destroyed. Returns the new
+/// identity and where the old one went, if there was one.
+pub fn replace_key(path: &Path) -> Result<(AgentIdentity, Option<std::path::PathBuf>), BoxError> {
+    let moved = if path.exists() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        name.push(format!(".replaced-{now}"));
+        let dest = path.with_file_name(name);
+        std::fs::rename(path, &dest).map_err(|e| format!("{}: {e}", path.display()))?;
+        Some(dest)
+    } else {
+        None
+    };
+    let (id, _) = init_key(path)?;
+    Ok((id, moved))
+}
+
 /// `ct-agent agent-key install <binding-file>`: check a binding against the key file and
 /// (optionally) the token, then store it where the agent reads it.
 pub fn install_binding(files: &AgentKeyFiles, source: &Path, token: Option<&RoutingToken>, now: u64) -> Result<SignedAgentBinding, BoxError> {

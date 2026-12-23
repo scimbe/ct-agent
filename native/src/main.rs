@@ -344,6 +344,12 @@ SSH through the tunnel (scimbe/ct-agent#204), like cloudflared's `access ssh`. T
         `agent-key install <binding-file>` checks a binding against the key (and CT_AGENT_TOKEN, when
         set) and stores it. An edge that does not know the proof, or does not trust the binding's
         issuer, is served the old registration for 5 minutes before the proof is tried again.
+        After the owner resets the tunnel's key in the portal the old key is burned for good and the
+        portal shows a one-time code: `agent-key init --force` makes a new key (the old file is kept
+        beside it), then `agent-key enrol --reset-code-file <file>` (or `--reset-code-stdin`) binds
+        it with the code -- never a code on the command line. A container sets
+        CT_AGENT_KEY_RESET_CODE_FILE to a mounted file instead; the running agent uses it when its
+        plain request is refused.
         Redundant agents of one token share one key file: the edge pins one key per tunnel.
 ";
 
@@ -694,9 +700,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         )?;
         match sub.as_str() {
             "init" => {
-                let (id, created) = ct_agent::agent_key::init_key(&files.key).map_err(|e| format!("ct-agent agent-key: {e}"))?;
-                eprintln!("ct-agent agent-key: {} {}", if created { "generated" } else { "already present at" }, files.key.display());
-                println!("{}", ct_agent::agent_key::public_key_hex(&id));
+                if std::env::args().skip(3).any(|a| a == "--force") {
+                    // After an owner's reset: the old key is burned for this tunnel; make a new one.
+                    let (id, moved) = ct_agent::agent_key::replace_key(&files.key).map_err(|e| format!("ct-agent agent-key: {e}"))?;
+                    if let Some(old) = moved {
+                        eprintln!("ct-agent agent-key: the previous key was kept as {}", old.display());
+                    }
+                    eprintln!("ct-agent agent-key: generated {}", files.key.display());
+                    println!("{}", ct_agent::agent_key::public_key_hex(&id));
+                } else {
+                    let (id, created) = ct_agent::agent_key::init_key(&files.key).map_err(|e| format!("ct-agent agent-key: {e}"))?;
+                    eprintln!("ct-agent agent-key: {} {}", if created { "generated" } else { "already present at" }, files.key.display());
+                    println!("{}", ct_agent::agent_key::public_key_hex(&id));
+                }
+            }
+            "enrol" => {
+                // The owner's one-time reset code comes from a file or from standard input -- never
+                // from the command line (it would sit in the process list and the shell history).
+                let args: Vec<String> = std::env::args().skip(3).collect();
+                let mut code: Option<String> = None;
+                let mut it = args.iter();
+                while let Some(a) = it.next() {
+                    match a.as_str() {
+                        "--reset-code-file" => {
+                            let path = it.next().ok_or("ct-agent agent-key enrol: --reset-code-file needs a path")?;
+                            code = Some(ct_agent::agent_key_enrol::read_reset_code_file(std::path::Path::new(path))?);
+                        }
+                        "--reset-code-stdin" => {
+                            let mut text = String::new();
+                            std::io::Read::read_to_string(&mut std::io::Read::take(std::io::stdin(), 1024), &mut text)?;
+                            code = Some(ct_agent::agent_key_enrol::code_from_text(&text).ok_or("ct-agent agent-key enrol: no reset code on standard input")?);
+                        }
+                        other => return Err(format!("ct-agent agent-key enrol: unknown option '{other}' (expected --reset-code-file <path> or --reset-code-stdin)").into()),
+                    }
+                }
+                if code.is_none() {
+                    if let Some(p) = std::env::var_os(ct_agent::agent_key_enrol::RESET_CODE_FILE_ENV).filter(|p| !p.is_empty()) {
+                        code = Some(ct_agent::agent_key_enrol::read_reset_code_file(std::path::Path::new(&p))?);
+                    }
+                }
+                let token = std::env::var("CT_AGENT_TOKEN")
+                    .ok()
+                    .and_then(|s| parse_routing_token_hex(&s))
+                    .ok_or("ct-agent agent-key enrol: set CT_AGENT_TOKEN to the tunnel's routing token")?;
+                let cp_url = ct_agent::agent_key_enrol::cp_url_from_env_with(&|k| std::env::var(k).ok())
+                    .ok_or("ct-agent agent-key enrol: set CT_AGENT_CP_URL to the control plane's address")?;
+                let done = ct_agent::agent_key_enrol::enrol_once(&files, &cp_url, &token, code.as_deref())
+                    .await
+                    .map_err(|e| format!("ct-agent agent-key enrol: {e}"))?;
+                eprintln!("ct-agent agent-key: {done}");
             }
             "show" => {
                 let id = ct_agent::identity::AgentIdentity::load_secret_from(&files.key)
@@ -725,7 +777,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 eprintln!("ct-agent agent-key: installed {} (expires at unix time {})", files.binding.display(), b.binding.expires_at);
             }
             other => {
-                eprintln!("ct-agent agent-key: unknown subcommand '{other}' (expected init|show|install <binding-file>)");
+                eprintln!("ct-agent agent-key: unknown subcommand '{other}' (expected init [--force]|show|install <binding-file>|enrol [--reset-code-file <path>|--reset-code-stdin])");
                 std::process::exit(1);
             }
         }

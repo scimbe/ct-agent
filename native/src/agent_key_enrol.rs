@@ -31,7 +31,7 @@
 use std::time::Duration;
 
 use ct_common::agent_binding::{
-    enrol_signing_bytes, token_hash, EnrolChallenge, EnrolPurpose, SignedAgentBinding, ENROL_CHALLENGE_LEN,
+    enrol_signing_bytes, enrol_signing_bytes_with_code, token_hash, EnrolChallenge, EnrolPurpose, SignedAgentBinding, ENROL_CHALLENGE_LEN,
 };
 use ct_common::RoutingToken;
 use serde::Deserialize;
@@ -57,6 +57,22 @@ const NOT_OFFERED_WAIT: Duration = Duration::from_secs(6 * 3600);
 /// Wait after "this key is not the bound one".
 const NOT_BOUND_WAIT: Duration = Duration::from_secs(3600);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Env var: path of a FILE holding the owner's one-time reset code (for containers: mount it as a
+/// secret). Never the code itself in the environment, never on a command line.
+pub const RESET_CODE_FILE_ENV: &str = "CT_AGENT_KEY_RESET_CODE_FILE";
+
+/// Read a reset code from a file: the first non-blank line, at most 128 characters.
+pub fn read_reset_code_file(path: &std::path::Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    code_from_text(&text).ok_or_else(|| format!("{}: no reset code in it", path.display()))
+}
+
+/// The code in `text` (a file or standard input): first non-blank line, trimmed, 4 to 128 characters.
+pub fn code_from_text(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    (4..=128).contains(&line.len()).then(|| line.to_string())
+}
 
 /// What one enrolment attempt came to.
 #[derive(Debug, PartialEq, Eq)]
@@ -138,17 +154,30 @@ pub async fn bind_with(
     identity: &AgentIdentity,
     token: &RoutingToken,
     challenge: &EnrolChallenge,
+    reset_code: Option<&str>,
 ) -> Result<(Vec<u8>, String), EnrolOutcome> {
     let failed = |why: String| EnrolOutcome::Failed(why);
     let pubkey = identity.public_key_bytes();
-    let signature = identity
-        .sign(&enrol_signing_bytes(challenge, &token_hash(&token.0), EnrolPurpose::Bind, &pubkey))
-        .to_bytes();
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "challenge": ct_common::hex::encode(challenge),
         "pubkey": ct_common::hex::encode(&pubkey),
-        "signature": ct_common::hex::encode(&signature),
     });
+    // With the owner's one-time reset code the new key's signature covers the code too.
+    let signature = match reset_code {
+        Some(code) => {
+            body["reset_code"] = code.into();
+            identity.sign(&enrol_signing_bytes_with_code(
+                challenge,
+                &token_hash(&token.0),
+                EnrolPurpose::BindWithCode,
+                &pubkey,
+                Some(code),
+            ))
+        }
+        None => identity.sign(&enrol_signing_bytes(challenge, &token_hash(&token.0), EnrolPurpose::Bind, &pubkey)),
+    }
+    .to_bytes();
+    body["signature"] = ct_common::hex::encode(&signature).into();
     let resp = client
         .post(format!("{cp_url}/agent-key/bind"))
         .header("x-ct-routing-token", ct_common::hex::encode(&token.0))
@@ -214,7 +243,7 @@ pub async fn run_after(start_delay: Duration, min_gap: Duration, files: AgentKey
     if plain_http_beyond_this_machine(&cp_url) {
         eprintln!("ct-agent: WARNING: the agent-key control plane address {cp_url} is plain http on a local network; the routing token is sent over it. Use https where you can");
     }
-    let mut enroller = Enroller::default();
+    let mut enroller = Enroller::with_reset_code_file(std::env::var_os(RESET_CODE_FILE_ENV).filter(|p| !p.is_empty()).map(Into::into));
     let mut last_step: Option<tokio::time::Instant> = None;
     tokio::time::sleep(start_delay).await;
     loop {
@@ -250,9 +279,16 @@ pub async fn run_after(start_delay: Duration, min_gap: Duration, files: AgentKey
 pub struct Enroller {
     log: Dedup,
     failures: u32,
+    /// File with the owner's one-time reset code ([`RESET_CODE_FILE_ENV`]); used only when the
+    /// control plane has refused the plain request.
+    reset_code_file: Option<std::path::PathBuf>,
 }
 
 impl Enroller {
+    pub fn with_reset_code_file(path: Option<std::path::PathBuf>) -> Self {
+        Self { reset_code_file: path, ..Self::default() }
+    }
+
     /// One attempt: ask the control plane for a binding and install it. Returns how long to wait
     /// before the next look. Never touches a registration.
     pub async fn step(
@@ -264,10 +300,11 @@ impl Enroller {
         gate: &ProofGate,
     ) -> Duration {
         let (log, failures) = (&mut self.log, &mut self.failures);
-        attempt(client, cp_url, files, token, gate, log, failures).await
+        attempt(client, cp_url, files, token, gate, log, failures, self.reset_code_file.as_deref()).await
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn attempt(
     client: &reqwest::Client,
     cp_url: &str,
@@ -276,6 +313,7 @@ async fn attempt(
     gate: &ProofGate,
     log: &mut Dedup,
     failures: &mut u32,
+    reset_code_file: Option<&std::path::Path>,
 ) -> Duration {
     // Ask first, create the key second: a control plane that does not offer bindings must not
     // leave a key file behind.
@@ -295,12 +333,25 @@ async fn attempt(
             return NOT_OFFERED_WAIT;
         }
     };
-    let mut bound = bind_with(client, cp_url, &identity, token, &challenge).await;
-    if matches!(&bound, Err(EnrolOutcome::Failed(w)) if w == "challenge expired") {
-        bound = match fetch_challenge(client, cp_url).await {
-            Ok(c) => bind_with(client, cp_url, &identity, token, &c).await,
-            Err(e) => Err(e),
-        };
+    let mut bound = bind_fresh(client, cp_url, &identity, token, Some(challenge), None).await;
+    // The plain request was refused: this key is not the bound one. If the owner left a reset code
+    // for this agent (a file), the key may be the one the reset is waiting for.
+    if matches!(bound, Err(EnrolOutcome::Refused)) {
+        if let Some(path) = reset_code_file {
+            match read_reset_code_file(path) {
+                Ok(code) => {
+                    bound = bind_fresh(client, cp_url, &identity, token, None, Some(&code)).await;
+                    if matches!(bound, Err(EnrolOutcome::Refused)) {
+                        log.say(format!(
+                            "ct-agent: agent-key: the control plane refused the reset code in {} (used up, expired, withdrawn, or for another tunnel); \
+                             issue a new one on the tunnel's page in the portal",
+                            path.display()
+                        ));
+                    }
+                }
+                Err(e) => log.say(format!("ct-agent: agent-key: {RESET_CODE_FILE_ENV}: {e}")),
+            }
+        }
     }
     match bound {
         Ok((bytes, outcome)) => {
@@ -320,6 +371,72 @@ async fn attempt(
             }
         }
         Err(e) => after_error(e, Some(&identity), log, failures),
+    }
+}
+
+/// One bind request on a challenge of its own (`given` when the caller already has a fresh one),
+/// asked once more when the challenge expired in between.
+async fn bind_fresh(
+    client: &reqwest::Client,
+    cp_url: &str,
+    identity: &AgentIdentity,
+    token: &RoutingToken,
+    given: Option<EnrolChallenge>,
+    reset_code: Option<&str>,
+) -> Result<(Vec<u8>, String), EnrolOutcome> {
+    let challenge = match given {
+        Some(c) => c,
+        None => fetch_challenge(client, cp_url).await?,
+    };
+    let bound = bind_with(client, cp_url, identity, token, &challenge, reset_code).await;
+    if matches!(&bound, Err(EnrolOutcome::Failed(w)) if w == "challenge expired") {
+        let c = fetch_challenge(client, cp_url).await?;
+        return bind_with(client, cp_url, identity, token, &c, reset_code).await;
+    }
+    bound
+}
+
+/// `ct-agent agent-key enrol`: one enrolment, now, with what is on this machine. The plain request
+/// first (a bound key renews, a first key is bound); when that is refused and `reset_code` is given,
+/// the code request. Installs the binding. Returns what happened, for the operator.
+pub async fn enrol_once(
+    files: &AgentKeyFiles,
+    cp_url: &str,
+    token: &RoutingToken,
+    reset_code: Option<&str>,
+) -> Result<String, String> {
+    let cp_url = check_cp_url(cp_url)?;
+    let client = reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build().map_err(|e| format!("HTTP client unavailable: {e}"))?;
+    let cp_url = cp_url.trim_end_matches('/');
+    let challenge = fetch_challenge(&client, cp_url).await.map_err(describe)?;
+    let (identity, _) = crate::agent_key::init_key(&files.key).map_err(|e| format!("key file unusable: {e}"))?;
+    let mut bound = bind_fresh(&client, cp_url, &identity, token, Some(challenge), None).await;
+    if let (Err(EnrolOutcome::Refused), Some(code)) = (&bound, reset_code) {
+        bound = bind_fresh(&client, cp_url, &identity, token, None, Some(code)).await;
+    }
+    let (bytes, outcome) = bound.map_err(|e| match e {
+        EnrolOutcome::Refused if reset_code.is_some() => {
+            "refused: the reset code is used up, expired, withdrawn or for another tunnel, or this key was reset away \
+             (after a reset make a new key with `ct-agent agent-key init --force`)"
+                .to_string()
+        }
+        EnrolOutcome::Refused => {
+            "refused: this tunnel is bound to another key (or was reset: then pass the owner's code with --reset-code-file)".to_string()
+        }
+        other => describe(other),
+    })?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let expires_at = store_binding(files, token, &identity, &bytes, now).map_err(|e| e.to_string())?;
+    Ok(format!("binding {outcome}, valid until unix time {expires_at}"))
+}
+
+fn describe(e: EnrolOutcome) -> String {
+    match e {
+        EnrolOutcome::NotOffered => "the control plane does not offer key bindings".to_string(),
+        EnrolOutcome::Refused => "refused".to_string(),
+        EnrolOutcome::RateLimited => "rate limited; try again in a minute".to_string(),
+        EnrolOutcome::Failed(why) => why,
+        EnrolOutcome::Installed { .. } => "installed".to_string(),
     }
 }
 

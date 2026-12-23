@@ -287,9 +287,10 @@ async fn a_newer_binding_for_a_new_key_rotates_the_tunnel_and_the_old_key_is_out
 // Failed proofs: the next registration is the old one
 // ---------------------------------------------------------------------------------------------
 
+/// An edge in `Log` mode that does not trust the issuer admits the registration anyway (a failed
+/// proof never costs one there) and counts it; the agent has no reason to fall back.
 #[tokio::test]
-async fn an_edge_that_does_not_trust_the_issuer_costs_one_attempt_then_the_old_registration() {
-    // The edge trusts another issuer: it understands 'V' and refuses the binding.
+async fn an_edge_in_log_mode_that_does_not_trust_the_issuer_admits_the_registration_and_counts_it() {
     let (server, cert) = ct_edge::transport::build_server_endpoint_with_cert().unwrap();
     let state = Arc::new(EdgeStateQuic::new());
     let stranger = ed25519_dalek::SigningKey::from_bytes(&[0x52; 32]);
@@ -300,13 +301,26 @@ async fn an_edge_that_does_not_trust_the_issuer_costs_one_attempt_then_the_old_r
     let gate = keys.gate();
 
     let first = edge.dial().await;
-    let err = gate.register(&first, &t).await.expect_err("the proof is refused");
+    assert_eq!(gate.register(&first, &t).await.expect("admitted at once, no gap"), RegisteredAs::Proven);
+    assert!(state.is_known(&t));
+    assert_eq!(state.agent_key_violations_for(&agent_key_token_hash(&t), AgentKeyReason::BadBinding), 1);
+}
+
+/// Enforcing, the same edge refuses: one attempt costs the proof, not the next registration's route.
+#[tokio::test]
+async fn an_enforcing_edge_that_does_not_trust_the_issuer_refuses_the_proof() {
+    let (server, cert) = ct_edge::transport::build_server_endpoint_with_cert().unwrap();
+    let state = Arc::new(EdgeStateQuic::new());
+    let stranger = ed25519_dalek::SigningKey::from_bytes(&[0x52; 32]);
+    state.set_agent_key_policy(AgentKeyMode::Enforce, HashSet::new(), None, vec![stranger.verifying_key().to_bytes()]);
+    let edge = TestEdge::on(server, cert, Arc::clone(&state));
+    let t = token(0x17);
+    let keys = KeyDir::new(&t, now() - 60, 3600);
+    let first = edge.dial().await;
+    let err = keys.gate().register(&first, &t).await.expect_err("the proof is refused");
     assert!(err.downcast_ref::<KeyProofRefused>().is_some(), "{err}");
     assert!(!is_registration_refusal(&err), "a refused proof is not a revocation signal");
-
-    let second = edge.dial().await;
-    assert_eq!(gate.register(&second, &t).await.expect("registers as before"), RegisteredAs::Plain);
-    assert!(state.is_known(&t));
+    assert!(!state.is_known(&t));
 }
 
 /// An edge that predates role `'V'`: it knows `'A'` and drops anything else, the way the
@@ -426,8 +440,19 @@ async fn wait_until(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
 
 #[tokio::test]
 async fn an_edge_the_agent_talks_to_cannot_replay_its_proof_to_the_real_edge() {
-    let real = TestEdge::start(AgentKeyMode::Log);
-    let t = token(0x1a);
+    replay_to_the_real_edge(AgentKeyMode::Enforce, 0x1a).await;
+}
+
+/// In `Log` the real edge admits the relayed registration like any unproven one -- and counts the
+/// proof as bad.
+#[tokio::test]
+async fn a_replayed_proof_is_counted_and_admitted_only_in_log_mode() {
+    replay_to_the_real_edge(AgentKeyMode::Log, 0x1b).await;
+}
+
+async fn replay_to_the_real_edge(mode: AgentKeyMode, tok: u8) {
+    let real = TestEdge::start(mode);
+    let t = token(tok);
     let keys = KeyDir::new(&t, now() - 60, 3600);
 
     // The hostile edge: it terminates the agent's connection, opens its own to the real edge,
@@ -468,8 +493,9 @@ async fn an_edge_the_agent_talks_to_cannot_replay_its_proof_to_the_real_edge() {
     let conn = dial_quic(hostile_addr, hostile_cert).await.unwrap();
     let _ = keys.gate().register(&conn, &t).await;
     let ack = relayed_ack.lock().unwrap().clone().expect("the hostile edge reached the real one");
-    assert_eq!(ack, b"NO", "the real edge refuses a proof made on another connection");
-    assert!(!real.state().is_known(&t), "the hostile edge did not become the agent");
+    let enforcing = mode == AgentKeyMode::Enforce;
+    assert_eq!(ack, if enforcing { b"NO".to_vec() } else { b"OK".to_vec() }, "{mode:?}: a proof made on another connection");
+    assert_eq!(real.state().is_known(&t), !enforcing, "{mode:?}");
     assert_eq!(real.state().agent_key_violations_for(&agent_key_token_hash(&t), AgentKeyReason::BadProof), 1);
     hostile_task.abort();
 }

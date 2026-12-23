@@ -92,3 +92,62 @@ fn install_stores_a_binding_for_this_key_and_token_and_nothing_else() {
     assert_eq!(std::fs::read(&installed).unwrap(), std::fs::read(&good).unwrap());
     assert_eq!(std::fs::metadata(&installed).unwrap().permissions().mode() & 0o777, 0o600);
 }
+
+#[test]
+fn init_force_makes_a_new_key_and_keeps_the_old_file_beside_it() {
+    let state = tempfile::tempdir().unwrap();
+    let first = run(state.path(), None, &["init"]);
+    let old_public = String::from_utf8(first.stdout).unwrap();
+    let key = state.path().join("agent-key.key");
+    let old_bytes = std::fs::read(&key).unwrap();
+    // Without --force the key stays; with it, a new one, and the old file is not destroyed.
+    let forced = run(state.path(), None, &["init", "--force"]);
+    assert!(forced.status.success(), "{}", String::from_utf8_lossy(&forced.stderr));
+    let new_public = String::from_utf8(forced.stdout).unwrap();
+    assert_ne!(new_public, old_public);
+    assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+    let kept: Vec<_> = std::fs::read_dir(state.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("agent-key.key.replaced-"))
+        .collect();
+    assert_eq!(kept.len(), 1, "the previous key is kept");
+    assert_eq!(std::fs::read(kept[0].path()).unwrap(), old_bytes);
+}
+
+#[test]
+fn enrol_takes_the_reset_code_from_a_file_or_stdin_and_never_from_the_command_line() {
+    let state = tempfile::tempdir().unwrap();
+    let token = "42".repeat(32);
+    // A code as an argument is refused, and does not appear in any output.
+    let secret = "QWER-TYUP-ASDF";
+    let out = Command::new(BIN)
+        .args(["agent-key", "enrol", "--reset-code", secret])
+        .env("CT_AGENT_STATE_DIR", state.path())
+        .env("CT_AGENT_TOKEN", &token)
+        .env("CT_AGENT_CP_URL", "http://127.0.0.1:1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(all.contains("unknown option") && all.contains("--reset-code-file"), "{all}");
+    // The file and stdin forms are understood (the control plane is not there: that is what fails).
+    let file = state.path().join("code");
+    std::fs::write(&file, secret).unwrap();
+    for args in [vec!["--reset-code-file", file.to_str().unwrap()], vec!["--reset-code-stdin"]] {
+        let mut c = Command::new(BIN);
+        c.args(["agent-key", "enrol"]).args(&args).env("CT_AGENT_STATE_DIR", state.path()).env("CT_AGENT_TOKEN", &token).env("CT_AGENT_CP_URL", "http://127.0.0.1:1");
+        let out = if args[0] == "--reset-code-stdin" {
+            use std::io::Write;
+            let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(format!("{secret}\n").as_bytes()).unwrap();
+            child.wait_with_output().unwrap()
+        } else {
+            c.stdin(Stdio::null()).output().unwrap()
+        };
+        let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && all.contains("unreachable"), "{args:?}: {all}");
+        assert!(!all.contains(secret), "the code is never printed: {all}");
+    }
+}

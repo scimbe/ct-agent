@@ -13,9 +13,11 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ct_agent::agent_key::{AgentKeyFiles, LoadedKey, ProofGate};
-use ct_agent::agent_key_enrol::{check_cp_url, cp_url_from_env_with, plain_http_beyond_this_machine, run_after, Enroller};
+use ct_agent::agent_key_enrol::{
+    check_cp_url, code_from_text, cp_url_from_env_with, enrol_once, plain_http_beyond_this_machine, read_reset_code_file, run_after, Enroller,
+};
 use ct_common::agent_binding::{
-    enrol_challenge_check, enrol_challenge_mint, token_hash, verify_enrol, AgentBinding, EnrolPurpose, SignedAgentBinding, ENROL_CHALLENGE_LEN,
+    enrol_challenge_check, enrol_challenge_mint, token_hash, verify_enrol, verify_enrol_with_code, AgentBinding, EnrolPurpose, SignedAgentBinding, ENROL_CHALLENGE_LEN,
 };
 use ct_common::RoutingToken;
 use serde_json::{json, Value};
@@ -42,7 +44,12 @@ enum Mode {
     Old,
     /// Answers every bind with 403 (the tunnel is bound to another key).
     Refuses,
+    /// The tunnel was reset: a bind is refused unless it carries the owner's code ([`CODE`]) under
+    /// the new key's `BindWithCode` signature.
+    NeedsCode,
 }
+
+const CODE: &str = "QWER-TYUP-ASDF-JKLM-NPQR";
 
 struct Cp {
     url: String,
@@ -92,7 +99,14 @@ async fn start_cp(mode: Mode, lifetime: u64) -> Cp {
                     let token: [u8; 32] = unhex(&tok);
                     let pubkey: [u8; 32] = unhex(body["pubkey"].as_str().unwrap());
                     let sig: [u8; 64] = unhex(body["signature"].as_str().unwrap());
-                    if !verify_enrol(&pubkey, &challenge, &token_hash(&token), EnrolPurpose::Bind, &pubkey, &sig) {
+                    if s.mode == Mode::NeedsCode {
+                        let ok = body["reset_code"]
+                            .as_str()
+                            .is_some_and(|c| c == CODE && verify_enrol_with_code(&pubkey, &challenge, &token_hash(&token), c, &sig));
+                        if !ok {
+                            return (StatusCode::FORBIDDEN, Json(json!({"error": "refused"}))).into_response();
+                        }
+                    } else if !verify_enrol(&pubkey, &challenge, &token_hash(&token), EnrolPurpose::Bind, &pubkey, &sig) {
                         return (StatusCode::FORBIDDEN, Json(json!({"error": "refused"}))).into_response();
                     }
                     let issued_at = now();
@@ -254,4 +268,66 @@ async fn a_refused_proof_wakes_the_worker_but_it_asks_only_once_per_gap() {
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert_eq!(binds(), 2, "not again within the gap");
     worker.abort();
+}
+
+fn code_file(dir: &tempfile::TempDir, text: &str) -> std::path::PathBuf {
+    let p = dir.path().join("reset-code");
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+#[tokio::test]
+async fn after_a_reset_the_plain_request_is_refused_and_the_owners_code_from_a_file_binds_the_key() {
+    let cp = start_cp(Mode::NeedsCode, 14 * 24 * 3600).await;
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(&dir);
+    let gate = ProofGate::new(Some(files.clone()));
+    let file = code_file(&dir, &format!("\n  {CODE}  \n"));
+    Enroller::with_reset_code_file(Some(file)).step(&client(), &cp.url, &files, &token(), &gate).await;
+    let binds = cp.binds.lock().unwrap().clone();
+    assert_eq!(binds.len(), 2, "the plain request first, the code request after the refusal");
+    assert!(binds[0].1.get("reset_code").is_none(), "the code is not sent when it is not needed");
+    assert_eq!(binds[1].1["reset_code"], CODE);
+    assert!(LoadedKey::load(&files, &token(), now()).is_ok(), "bound and installed");
+}
+
+#[tokio::test]
+async fn without_the_code_or_with_a_wrong_one_nothing_is_installed_and_the_agent_goes_on() {
+    let cp = start_cp(Mode::NeedsCode, 14 * 24 * 3600).await;
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(&dir);
+    let gate = ProofGate::new(Some(files.clone()));
+    Enroller::default().step(&client(), &cp.url, &files, &token(), &gate).await;
+    assert_eq!(cp.binds.lock().unwrap().len(), 1, "no code file: one plain request, no guessing");
+    let wrong = code_file(&dir, "AAAA-AAAA-AAAA-AAAA-AAAA");
+    Enroller::with_reset_code_file(Some(wrong)).step(&client(), &cp.url, &files, &token(), &gate).await;
+    assert!(LoadedKey::load(&files, &token(), now()).is_err(), "no binding: the agent registers as before");
+    let gone = dir.path().join("nothing-here");
+    Enroller::with_reset_code_file(Some(gone)).step(&client(), &cp.url, &files, &token(), &gate).await;
+    assert!(LoadedKey::load(&files, &token(), now()).is_err());
+}
+
+#[tokio::test]
+async fn the_enrol_command_binds_with_the_code_and_says_what_is_wrong_without_it() {
+    let cp = start_cp(Mode::NeedsCode, 14 * 24 * 3600).await;
+    let dir = tempfile::tempdir().unwrap();
+    let files = files(&dir);
+    let refused = enrol_once(&files, &cp.url, &token(), None).await.unwrap_err();
+    assert!(refused.contains("--reset-code-file"), "{refused}");
+    let wrong = enrol_once(&files, &cp.url, &token(), Some("AAAA-AAAA-AAAA-AAAA-AAAA")).await.unwrap_err();
+    assert!(wrong.contains("init --force"), "{wrong}");
+    let done = enrol_once(&files, &cp.url, &token(), Some(CODE)).await.unwrap();
+    assert!(done.contains("binding created"), "{done}");
+    assert!(LoadedKey::load(&files, &token(), now()).is_ok());
+}
+
+#[test]
+fn a_reset_code_is_read_from_a_file_or_text_not_from_anything_else() {
+    assert_eq!(code_from_text("\n\n  ABCD-EFGH \nsecond line\n").as_deref(), Some("ABCD-EFGH"));
+    assert_eq!(code_from_text("   \n"), None);
+    assert_eq!(code_from_text("abc"), None, "too short to be a code");
+    assert_eq!(code_from_text(&"A".repeat(200)), None, "not a code");
+    let dir = tempfile::tempdir().unwrap();
+    assert!(read_reset_code_file(&code_file(&dir, "")).is_err());
+    assert!(read_reset_code_file(&dir.path().join("missing")).is_err());
 }
