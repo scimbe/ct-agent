@@ -308,12 +308,11 @@ $PreHybridSha256 = @{
   'ct-agent-windows-i686.exe' = @('88387b8efbb0fd92a51b2165f192c4cdf1e765845c5d8be793a016925aa8a291')
   'ct-agent-windows-x86_64.exe' = @('fa0cd5101f23a2af2b673f1128ac4720e465210dbb6456ab7ee238de78e3bc71')
 }
-# v0.8.2: replace each TODO-FILL-V0.8.2-SHA256 with the 64 hex digits of that asset. A value that
-# still says TODO matches no download (and test-setup-ps1-version.ps1 fails while one is left).
+# v0.8.2, by the SHA-256 of its assets (release build of tag v0.8.2).
 $PreHybridSha256V082 = @{
-  'ct-agent-windows-aarch64.exe' = 'TODO-FILL-V0.8.2-SHA256'
-  'ct-agent-windows-i686.exe' = 'TODO-FILL-V0.8.2-SHA256'
-  'ct-agent-windows-x86_64.exe' = 'TODO-FILL-V0.8.2-SHA256'
+  'ct-agent-windows-aarch64.exe' = '47e4956cea2ce5cabea3cb71f54a76fbfc7b7b96ee07b49421f055bb34c05d41'
+  'ct-agent-windows-i686.exe' = '07758c7ba50c8911619cffff997b992a4e8b335a9d9e27bb7667461d8deb1ea3'
+  'ct-agent-windows-x86_64.exe' = '33a3b9ae0de9af47c0dc0db9d8674109634e219d2d434166abc279c5928ae208'
 }
 foreach ($k in $PreHybridSha256V082.Keys) { $PreHybridSha256[$k] = @($PreHybridSha256[$k]) + $PreHybridSha256V082[$k] }
 # Whether this download is one of the pinned files of that very asset.

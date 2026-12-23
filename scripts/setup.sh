@@ -750,14 +750,13 @@ c9a5a7466d1c1e21e210bf2a46ba0419ee6732c3ede55116e5e76719ba5f66b1  ct-agent-linux
 73668cf7295e89ccd8841865dc52f380dd8a6e419e742a85b79d93c269d874fe  ct-agent-linux-i686
 75b2d323b3c433a2b7eff9ae2c5017776eaeb9f40db9de88ed9a9ab9b0dbd88a  ct-agent-linux-x86_64
 "
-# v0.8.2: replace each TODO-FILL-V0.8.2-SHA256 with the 64 hex digits of that asset. A line that
-# still says TODO matches no download (and test-setup-sh-verify.sh fails while one is left).
+# v0.8.2, by the SHA-256 of its assets (release build of tag v0.8.2).
 PRE_HYBRID_SHA256_V0_8_2="
-TODO-FILL-V0.8.2-SHA256  ct-agent-darwin-aarch64
-TODO-FILL-V0.8.2-SHA256  ct-agent-darwin-x86_64
-TODO-FILL-V0.8.2-SHA256  ct-agent-linux-aarch64
-TODO-FILL-V0.8.2-SHA256  ct-agent-linux-i686
-TODO-FILL-V0.8.2-SHA256  ct-agent-linux-x86_64
+f40bca12374545a4c6241f6a73e65f06c05e78ca708989580608d7baa584c2da  ct-agent-darwin-aarch64
+7d1eefc2dd1bffec90d2e6cc657f541e222a8c5ee8c6b74af764cc21ddac21a0  ct-agent-darwin-x86_64
+951269b69c8e181c1cf3c5cf9793ce49ebbc5a8b813861fdf0a8a3cf33ac3a6c  ct-agent-linux-aarch64
+84bb960a14668b106bc8fef296d6d92c9f3095a60480db2b7a3af24994787d83  ct-agent-linux-i686
+dbf64748abbc9eb178ccb9aaefc66841a1fb5c166776a10babb876c8405ab976  ct-agent-linux-x86_64
 "
 pre_hybrid_digest() { # <asset> <sha256 of the download>
   printf '%s\n%s\n' "$PRE_HYBRID_SHA256" "$PRE_HYBRID_SHA256_V0_8_2" | grep -qxF "$2  $1"
