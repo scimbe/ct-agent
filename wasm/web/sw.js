@@ -17,7 +17,7 @@
   const COOKIE_SAVE_DELAY_MS = 300;
   const DEFAULT_MAX_BODY = 64 * 1024 * 1024;
   // Never forwarded from the application's answer to the page.
-  const RESPONSE_DROP = new Set(['set-cookie', 'set-cookie2', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-connection', 'trailer']);
+  const RESPONSE_DROP = new Set(['set-cookie', 'set-cookie2', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-connection', 'trailer', 'clear-site-data']);
   const NULL_BODY = new Set([101, 204, 205, 304]);
   const E = self.CtWrap.CtWrapError;
 
@@ -48,7 +48,7 @@
   // A worker takes over only as a signed build: a rejected install leaves the worker that
   // is running in place. Never skipWaiting before the check.
   self.addEventListener('install', (event) =>
-    event.waitUntil(signedBuild({ build: BUILD.build, wasmSha256: BUILD.wasmSha256 }, ['sw.js']).then(() => self.skipWaiting())),
+    event.waitUntil(signedBuild({ build: BUILD.build, version: BUILD.version, wasmSha256: BUILD.wasmSha256 }, ['sw.js']).then(() => self.skipWaiting())),
   );
   self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 
@@ -154,13 +154,35 @@
     }
   }
 
+  // The message came from a page of the shell (/.ct-wrap/...), not from the application.
+  async function fromShell(source) {
+    if (!source || !source.id) return false;
+    try {
+      const client = await self.clients.get(source.id);
+      if (!client || client.type !== 'window') return false;
+      const url = new URL(client.url);
+      return url.origin === self.location.origin && (url.pathname === BASE.slice(0, -1) || url.pathname.startsWith(BASE));
+    } catch (_) {
+      return false;
+    }
+  }
+
   self.addEventListener('message', (event) => {
     const reply = (data) => {
       if (event.ports && event.ports[0]) event.ports[0].postMessage(data);
     };
     const type = event.data && event.data.type;
     if (type === 'ct-wrap-kill') {
-      event.waitUntil(selfDestruct().then(() => reply({ ok: true })));
+      // Wipes the keys of this browser. Only the shell page asks for it: a script of the
+      // wrapped application shares this origin and must not be able to log the member out by
+      // posting a message. (A same-origin script can still open the shell page in a window of
+      // its own and ask from there; see ADR-0028 N14. This closes the plain postMessage.)
+      event.waitUntil(
+        fromShell(event.source).then((ok) => {
+          if (!ok) return reply({ ok: false, error: { code: 'refused', message: 'only the shell page may delete the keys' } });
+          return selfDestruct().then(() => reply({ ok: true }));
+        }),
+      );
     } else if (type === 'ct-wrap-status') {
       event.waitUntil(
         (async () => {
@@ -297,6 +319,64 @@
     return 0;
   }
 
+  // The browser decides SameSite by the site of the top-level page, not by the origin of the
+  // document that makes the request. A page of this application inside a frame of another
+  // site is "cross-site" for every request it makes, and the cookies a browser withholds
+  // there must stay behind here too, or a third-party page that frames the application finds
+  // it logged in (and a click in the frame is authenticated). The worker cannot see the
+  // top-level page; it sees what a frame was loaded with:
+  //   - a navigation to a frame whose referrer is another origin (or none): remembered for
+  //     the frame's client (`framedBy`),
+  //   - a nested client it has no record of (the worker was stopped in between): foreign
+  //     unless a top-level window of this origin is open. Open in another tab, the
+  //     application cannot be told from its own embedding -- the one case this misses.
+  const framedBy = new Map(); // clientId -> true when another site loaded the frame
+  const FRAMED_MAX = 256;
+  const FRAME_DESTINATIONS = new Set(['iframe', 'frame', 'embed', 'object']);
+
+  async function nestedAndForeign(clientId) {
+    if (!clientId) return false;
+    let client = null;
+    try {
+      client = await self.clients.get(clientId);
+    } catch (_) {
+      return false;
+    }
+    if (!client || client.frameType !== 'nested') return false;
+    if (framedBy.has(clientId)) return framedBy.get(clientId);
+    try {
+      const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      return !windows.some((w) => w.frameType === 'top-level');
+    } catch (_) {
+      return true;
+    }
+  }
+
+  async function siteOfEvent(event) {
+    const request = event.request;
+    let site = siteOf(request);
+    if (request.mode === 'navigate') {
+      if (FRAME_DESTINATIONS.has(request.destination)) {
+        // A frame's own navigation: its referrer is the page that embeds it, or, after a click
+        // inside the frame, the frame's own document -- whose standing is remembered.
+        let foreign = site !== 0;
+        if (!foreign && request.referrer) {
+          const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true }).catch(() => []);
+          foreign = windows.some((w) => w.url === request.referrer && w.frameType === 'nested' && framedBy.get(w.id) === true);
+        }
+        if (event.resultingClientId) {
+          if (framedBy.size >= FRAMED_MAX) framedBy.delete(framedBy.keys().next().value);
+          framedBy.set(event.resultingClientId, foreign);
+        }
+        // Not a top-level navigation: a cross-site frame gets no Lax cookies either.
+        if (foreign) site = 2;
+      }
+      return site;
+    }
+    if (site === 0 && (await nestedAndForeign(event.clientId))) return 2;
+    return site;
+  }
+
   async function acquire() {
     if (active >= MAX_CONCURRENT) await new Promise((resolve) => waiting.push(resolve));
     else active++;
@@ -385,7 +465,7 @@
 
   async function tunnel(event) {
     const request = event.request;
-    const site = siteOf(request);
+    const site = await siteOfEvent(event);
     let method = request.method.toUpperCase();
     let headers = requestHeaders(request, site);
     let body = null;
@@ -407,6 +487,12 @@
     try {
       for (let hop = 0; ; hop++) {
         const answer = await exchange(method, url, headers, body, site, true);
+        if (request.signal && request.signal.aborted) {
+          // The page gave up while the answer was on its way: give the stream and the
+          // concurrency slot back now, not when the upstream is done.
+          answer.abort();
+          throw new E('aborted', 'the request was aborted');
+        }
         let changed = false;
         const out = new Headers();
         let location = null;
@@ -475,6 +561,12 @@
           done();
           finish();
         };
+        if (request.signal) {
+          request.signal.addEventListener('abort', () => {
+            end();
+            reader.cancel().catch(() => {});
+          }, { once: true });
+        }
         const stream = new ReadableStream(
           {
             async pull(controller) {

@@ -85,6 +85,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, js, "text/javascript")
         if url.path == "/headers":
             return self.send(200, json.dumps({k.lower(): v for k, v in self.headers.items()}), "application/json")
+        if url.path == "/clear-site-data":
+            # An application's logout that asks the browser to drop its storage.
+            return self.send(200, "cleared", "text/plain", headers=[("Clear-Site-Data", '"storage", "cache"')])
         if url.path == "/logout":
             SESSIONS.pop(self.cookies().get("sid"), None)
             return self.redirect("/login", headers=[("Set-Cookie", "sid=; Path=/; Max-Age=0")])

@@ -757,3 +757,142 @@ test('a tunnel socket without the end-to-end handshake carries nothing to the ap
   assert.deepEqual(await stack.sessions(), [], 'no session came out of any of them');
   assert.deepEqual(toApplication(), baseline, 'not one connection and not one byte more went to the application');
 });
+
+// What a script of the wrapped application can ask of the worker. It shares the origin, so
+// it can post to the worker; the kill switch (deletes the keys) answers only to the shell.
+test('a script of the application cannot delete the keys; Clear-Site-Data from the application is not passed on', async (t) => {
+  const stack = await startStack();
+  const browser = await chromium.launch();
+  t.after(async () => {
+    await browser.close();
+    stack.stop();
+  });
+  const page = await (await browser.newContext()).newPage();
+  await page.goto(stack.origin + '/#' + (await stack.invite()));
+  await page.waitForURL(stack.origin + '/login');
+  const kill = () =>
+    page.evaluate(
+      () =>
+        new Promise((resolve, reject) => {
+          const channel = new MessageChannel();
+          channel.port1.onmessage = (event) => resolve(event.data);
+          setTimeout(() => reject(new Error('the worker did not answer')), 15000);
+          navigator.serviceWorker.controller.postMessage({ type: 'ct-wrap-kill' }, [channel.port2]);
+        }),
+    );
+  const answer = await kill();
+  assert.equal(answer.ok, false);
+  assert.equal(answer.error.code, 'refused');
+  const status = await page.evaluate(inPage.status);
+  assert.ok(status.enrolled && status.connected, 'keys and worker are still there');
+  assert.equal(await page.evaluate(inPage.registrations), 1);
+
+  // The application asks the browser to clear the site's storage: that is not its business.
+  const seen = await page.evaluate(async () => {
+    const response = await fetch('/clear-site-data');
+    return { text: await response.text(), header: response.headers.get('clear-site-data') };
+  });
+  assert.equal(seen.text, 'cleared');
+  assert.equal(seen.header, null);
+  assert.ok((await page.evaluate(inPage.databases)).includes('ct-wrap'), 'the key store is still there');
+  assert.ok((await page.evaluate(inPage.status)).enrolled);
+});
+
+// Freshness of the signed shell: the browser remembers the highest signed version it has
+// verified and refuses an older (still validly signed) one.
+test('a signed shell older than one this browser has verified is refused', async (t) => {
+  const stack = await startStack();
+  const browser = await chromium.launch();
+  t.after(async () => {
+    await browser.close();
+    stack.stop();
+  });
+  const page = await (await browser.newContext()).newPage();
+  await page.goto(stack.origin + '/#' + (await stack.invite()));
+  await page.waitForURL(stack.origin + '/login');
+  const floor = () =>
+    page.evaluate(
+      () =>
+        new Promise((resolve) => {
+          const r = indexedDB.open('ct-wrap');
+          r.onsuccess = () => {
+            const q = r.result.transaction('kv').objectStore('kv').get('shell-floor');
+            q.onsuccess = () => resolve(q.result);
+          };
+        }),
+    );
+  const running = await floor();
+  assert.ok(Number.isSafeInteger(running) && running >= 1, 'a verified start leaves its version as the floor');
+  // The operator signed a higher version some time before this browser saw the current one.
+  await page.evaluate(
+    (value) =>
+      new Promise((resolve) => {
+        const r = indexedDB.open('ct-wrap');
+        r.onsuccess = () => {
+          const tx = r.result.transaction('kv', 'readwrite');
+          tx.objectStore('kv').put(value, 'shell-floor');
+          tx.oncomplete = () => resolve();
+        };
+      }),
+    running + 5,
+  );
+  await page.goto(stack.origin + '/.ct-wrap/');
+  await page.waitForSelector('html[data-ct-wrap=error]');
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.ctWrapError), 'integrity');
+  assert.match(await page.textContent('#detail'), /older builds are refused/);
+  assert.equal(await floor(), running + 5, 'a refused build does not lower the floor');
+});
+
+// The worker used to classify every subresource request as same-site on the assumption that
+// only pages of its own origin reach it. Chromium (the one the pinned playwright ships) does
+// NOT give a frame of a third-party page its own worker and storage here: the framed
+// application is served through the member's worker, with the member's keys. So the worker
+// itself must leave behind what a browser withholds from a cross-site frame: SameSite=Strict
+// and Lax cookies, for the frame's navigation and for every request the framed page makes.
+test('a third-party page that frames the application gets no SameSite cookies, nor does anything in the frame', async (t) => {
+  const stack = await startStack();
+  const browser = await chromium.launch();
+  const framing = createHttpServer((request, response) => {
+    response.writeHead(200, { 'Content-Type': 'text/html' });
+    response.end('<!doctype html><title>framing</title><iframe id="f" src="' + stack.origin + '/login"></iframe>');
+  });
+  await new Promise((resolve) => framing.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await browser.close();
+    framing.close();
+    stack.stop();
+  });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.goto(stack.origin + '/#' + (await stack.invite()));
+  await page.waitForURL(stack.origin + '/login');
+  await page.fill('input[name=user]', 'alice');
+  await page.fill('input[name=password]', 'correct horse');
+  await page.click('#go');
+  await page.waitForURL(stack.origin + '/');
+  const headers = (target) =>
+    target.evaluate(async () => (await (await fetch('/headers')).json()));
+  const own = await headers(page);
+  assert.match(own.cookie, /sid=[0-9a-f]{32}/, 'in its own tab the application has its session cookie');
+  assert.equal(own['sec-fetch-site'], 'same-origin');
+
+  // `localhost` is another site than 127.0.0.1: the framing page.
+  const other = await context.newPage();
+  await other.goto('http://localhost:' + framing.address().port + '/');
+  const frame = other.frames().find((f) => f.url().startsWith(stack.origin));
+  assert.ok(frame, 'the application frame exists');
+  await frame.waitForLoadState('load');
+  // The frame's own request: cross-site, nothing of SameSite=Strict or Lax with it.
+  const framed = await headers(frame);
+  assert.equal(framed['sec-fetch-site'], 'cross-site');
+  assert.doesNotMatch(framed.cookie || '', /sid=|csrftoken=/, 'no SameSite cookie reaches a request from a cross-site frame');
+  // A click inside the frame (a navigation of the frame to its own page) stays cross-site.
+  await frame.evaluate(() => { location.href = '/headers'; });
+  await poll('the frame navigated', async () => other.frames().some((f) => f.url() === stack.origin + '/headers'));
+  const inner = other.frames().find((f) => f.url() === stack.origin + '/headers');
+  const seen = JSON.parse(await inner.evaluate(() => document.body.innerText));
+  assert.doesNotMatch(seen.cookie || '', /sid=|csrftoken=/, 'a navigation inside the frame carries no SameSite cookie either');
+  assert.equal(seen['sec-fetch-site'], 'cross-site');
+  // Back in the application's own tab nothing changed.
+  assert.match((await headers(page)).cookie, /sid=/);
+});
