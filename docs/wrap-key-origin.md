@@ -121,6 +121,12 @@ partitioning exist), the claim in its commit message is corrected here.
        blur or focus from outside, when the page is hidden or the frame shown, hidden or resized (an
        IntersectionObserver reports it), and after every refusal. Keys alone never arm the field: a field
        focused by a script, or earlier, takes no typing;
+     - losing the focus is never excused: a press that gives the frame the focus arms the field, but the loss of
+       the focus empties it at once (and again 60 ms later, in case the browser reports it late), however
+       recently a pointer button was released, and a 250 ms check looks at the state, not at a change: an armed or
+       filled field, or a code in the invitation field, never survives in a document without the focus. No
+       "button is down" state is kept that could hold this off (`signout.mjs`: the loss within 100 ms of a
+       release, a release outside the frame, a button that never comes up);
      - then a *separate* trusted pointer press on the button (`detail > 0`, with a pointer press just before).
        There is no form: Enter does nothing, a key press on the button (Tab, Space) does nothing, a script's
        `click()` does nothing, and the button sits away from the field.
