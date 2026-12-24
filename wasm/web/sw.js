@@ -661,6 +661,8 @@
         const lines = await scriptLines();
         const answer = await viaRelay(relay, { method, target: url.pathname + url.search, headers, site, body, scriptLines: lines.length ? lines : undefined });
         body = null; // transferred: a redirect that keeps the method is given the body again below
+        // (Chromium 160, Firefox 162 and WebKit 27 do not tell a worker before it has answered that the page gave up,
+        // neither by this signal nor otherwise: the slot of such a request is taken until its head is here.)
         if (request.signal && request.signal.aborted) {
           // The page gave up while the answer was on its way: give the stream and the
           // concurrency slot back now, not when the upstream is done.

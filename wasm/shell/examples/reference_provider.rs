@@ -508,6 +508,11 @@ async fn tunnel(provider: Arc<Provider>, ws: WebSocketStream<TcpStream>, peer: S
             Event::FromApp(id, Some(bytes), _) => {
                 if streams.contains_key(&id) {
                     out.extend(Frame::Data { id, payload: bytes }.encode());
+                } else {
+                    // The browser reset the stream while these bytes waited here: they are never sent, so it
+                    // never acknowledges them. Give them back, or every reset shrinks the session's window,
+                    // until no stream of the session can send any more.
+                    session_credit.add_permits(bytes.len());
                 }
             }
             Event::FromApp(id, None, failed) => {

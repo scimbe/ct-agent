@@ -10,12 +10,14 @@ about ct-wrap and must never have to: the tests reach it through the tunnel unch
 import hashlib
 import json
 import secrets
+import select
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 SESSIONS = {}
+SLOW = []  # requests of /slowhead that are waiting now
 
 
 def pattern(n):
@@ -101,6 +103,23 @@ class Handler(BaseHTTPRequestHandler):
                     ("X-Plain", "stays"),
                 ],
             )
+        if url.path == "/slowhead":
+            # An application that takes its time before it says anything: no head for `s` seconds. It stops
+            # when the connection is closed; /slowhead-waiting says how many are still at it.
+            SLOW.append(self)
+            try:
+                gone, _, _ = select.select([self.connection], [], [], float(q.get("s", ["10"])[0]))
+            finally:
+                SLOW.remove(self)
+            if gone:
+                self.close_connection = True
+                return None
+            return self.send(200, "slow", "text/plain")
+        if url.path == "/slowhead-waiting":
+            return self.send(200, str(len(SLOW)), "text/plain")
+        if url.path == "/plain":
+            # `n` bytes at once, for everybody.
+            return self.send(200, pattern(int(q.get("n", ["1000"])[0])), "application/octet-stream")
         if url.path == "/clear-site-data":
             # An application's logout that asks the browser to drop its storage.
             return self.send(200, "cleared", "text/plain", headers=[("Clear-Site-Data", '"storage", "cache"')])

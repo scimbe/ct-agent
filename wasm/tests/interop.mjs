@@ -171,6 +171,95 @@ test('a live session against the native responder: same handshake hash, HTTP thr
   }
 });
 
+test('a request that is given up before its head has arrived ends its stream and the connection to the application', async () => {
+  const stack = await startStack();
+  const restore = withOrigin(stack.keysOrigin);
+  try {
+    const member = await redeem(stack, CtWrap.wasm);
+    const session = await CtWrap.Channel.connect('ws://' + stack.keysHost + '/.ct-wrap/ws', member.grant, member);
+    const get = (target, signal) => session.request({ method: 'GET', target, host: 'app.test', headers: [], signal });
+    const waiting = async () => Number(await new Response((await get('/slowhead-waiting')).body).text());
+    const until = async (n) => {
+      const end = Date.now() + 5000;
+      let last;
+      while ((last = await waiting()) !== n && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+      return last;
+    };
+    const stop = new AbortController();
+    const requests = Array.from({ length: 5 }, () => get('/slowhead?s=30', stop.signal));
+    requests.forEach((r) => r.catch(() => {}));
+    assert.equal(await until(5), 5, 'the application works on all of them');
+    assert.equal(session.openStreams, 5);
+    stop.abort();
+    for (const r of requests) await assert.rejects(r, (e) => e.code === 'aborted');
+    assert.equal(session.openStreams, 0, 'no stream is left');
+    assert.equal(await until(0), 0, 'the application is not kept waiting for a reader that has gone');
+    await assert.rejects(get('/login', stop.signal), (e) => e.code === 'aborted', 'a signal that is aborted already sends nothing');
+    assert.ok(session.alive);
+    session.close();
+  } finally {
+    restore();
+    stack.stop();
+  }
+});
+
+test('streams that are reset while their answer is on its way do not use up the window of the session', async () => {
+  const stack = await startStack();
+  const restore = withOrigin(stack.keysOrigin);
+  try {
+    const member = await redeem(stack, CtWrap.wasm);
+    const session = await CtWrap.Channel.connect('ws://' + stack.keysHost + '/.ct-wrap/ws', member.grant, member);
+    const WINDOW = 256 * 1024;
+    const CHUNK = 16 * 1024;
+    const text = (s) => new TextEncoder().encode(s);
+    const ws = session._ws;
+    const receive = ws.onmessage;
+    let sent = 0;
+    let at = 0;
+    const count = (event) => {
+      sent += event.data.byteLength;
+      at = Date.now();
+    };
+    // Four big answers, and nothing that acknowledges them leaves this side (`held`): the provider sends as much as
+    // the window allows, and stops with every one of them waiting for more. Returns how much that was.
+    let held = null;
+    ws.send = (bytes) => (held ? held.push(bytes.slice()) : WebSocket.prototype.send.call(ws, bytes));
+    const fill = async () => {
+      const streams = Array.from({ length: 4 }, () => session.open('web'));
+      for (const stream of streams) await stream.write(text('GET /plain?n=2000000 HTTP/1.1\r\nHost: app.test\r\n\r\n'));
+      held = [];
+      sent = 0;
+      at = Date.now();
+      while (Date.now() - at < 1500) await new Promise((r) => setTimeout(r, 50));
+      return { streams, sent };
+    };
+    ws.onmessage = (event) => {
+      count(event);
+      receive(event);
+    };
+    // (the product keeps a quarter of it for the first bytes of further streams)
+    const first = await fill();
+    assert.ok(first.sent > WINDOW / 2, 'the provider sends ' + first.sent + ' bytes ahead, the window is ' + WINDOW);
+    // Now in one piece: the acknowledgement, work for the provider, the resets. What the acknowledgement lets it take
+    // from the application is there while it still works, and for nobody when it comes to the resets.
+    const busy = session.open('web');
+    await busy.write(text('POST /login HTTP/1.1\r\nHost: app.test\r\nContent-Length: 1000000\r\n\r\n'));
+    await busy.write(new Uint8Array(WINDOW / 2));
+    for (const stream of [...first.streams, busy]) stream.reset();
+    const burst = Buffer.concat(held);
+    held = null;
+    ws.send(burst);
+    await new Promise((r) => setTimeout(r, 1000));
+    const second = await fill();
+    // (a rest too small for the next chunk stays unused, in each of the product's two parts)
+    assert.ok(second.sent > first.sent - 2 * CHUNK, 'after the resets the provider sends ' + second.sent + ' bytes ahead, before ' + first.sent);
+    session.close();
+  } finally {
+    restore();
+    stack.stop();
+  }
+});
+
 test('the SDK refuses what does not belong to the channel', async () => {
   const stack = await startStack();
   const other = await startStack();
