@@ -310,7 +310,7 @@ fn euid() -> u32 {
 }
 
 /// What a state directory of ours must look like: a real directory (not a link), ours, `0700`.
-fn check_dir(path: &Path) -> Result<(), KeyError> {
+pub(crate) fn check_dir(path: &Path) -> Result<(), KeyError> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
     if meta.file_type().is_symlink() {
         return Err(KeyError::Symlink { path: path.to_path_buf() });
@@ -334,7 +334,7 @@ fn check_dir(path: &Path) -> Result<(), KeyError> {
 
 /// Open `path` read-only without following a link, and check the *open file*, not the name:
 /// there is no gap between the check and the read for a swap to slip into.
-fn open_key(path: &Path) -> Result<std::fs::File, KeyError> {
+pub(crate) fn open_key(path: &Path) -> Result<std::fs::File, KeyError> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -532,6 +532,31 @@ impl Store {
         let file = encode(role, &secret[..]);
         match write_private_new(&path, &file) {
             Ok(()) => Ok(Secret::new(secret)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(KeyError::Exists { path }),
+            Err(e) => Err(io_err(&path, e)),
+        }
+    }
+
+    /// Put a key that exists elsewhere (a restored backup) in its place. Like [`Self::create`] it
+    /// never replaces: where anything is at the path it fails with [`KeyError::Exists`].
+    pub fn import<const N: usize>(&self, scope: &str, role: Role, secret: &[u8; N]) -> Result<(), KeyError> {
+        if role.secret_len() != N {
+            return Err(KeyError::WrongSize { role, wanted: N });
+        }
+        let path = self.path(scope, role)?;
+        let dir = self.root.join(scope);
+        create_private_dir_all(&self.root).map_err(|e| io_err(&self.root, e))?;
+        check_dir(&self.root)?;
+        let _lock = take_lock(&self.root, self.lock_wait)?;
+        match std::fs::DirBuilder::new().mode_private().create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io_err(&dir, e)),
+        }
+        check_dir(&dir)?;
+        let file = encode(role, secret);
+        match write_private_new(&path, &file) {
+            Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(KeyError::Exists { path }),
             Err(e) => Err(io_err(&path, e)),
         }

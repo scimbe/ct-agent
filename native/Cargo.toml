@@ -14,16 +14,16 @@ repository = "https://github.com/scimbe/ct-agent"
 # native-only (never needed by the wasm build) so they keep their own explicit
 # pins here, bumped in lockstep with the shared one by convention.
 ct-common = { workspace = true, features = ["ct-wrap"] }
-ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "ad11efb3002cd33b60374dd7f3bf8011452fde5c" }
+ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "9a766d174f1abaf9f4cdee96ac7b9aef9c60badc" }
 # ACME (ADR-0003): Dns01Provider (SelfHosted ct-dns / deSEC) publishes the
 # _acme-challenge TXT record the DNS-01 validation reads.
-ct-dns = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "ad11efb3002cd33b60374dd7f3bf8011452fde5c" }
+ct-dns = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "9a766d174f1abaf9f4cdee96ac7b9aef9c60badc" }
 # Signed topologies (ct-topology/2): model, validation, the signed objects and sealing. With
 # `ct-wrap` because genesis, revision, lease and seal verify hybrid signatures, which ct-common
 # builds only with its own `ct-wrap` feature (already on above). Same pin as ct-common: the
 # lockfile guard in ci.yml keeps ONE ct-common, and ct-topology's own path dependency on it
 # resolves to that copy. Used by src/topology/ (AP-14: scaffold; the packages after it fill it).
-ct-topology = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "ad11efb3002cd33b60374dd7f3bf8011452fde5c", features = ["ct-wrap"] }
+ct-topology = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "9a766d174f1abaf9f4cdee96ac7b9aef9c60badc", features = ["ct-wrap"] }
 # ct-control-plane/ct-dns above; bumped by tag, never floating. v0.4.0-phase5 adds the
 # installer_kind Binary executor (K8s stays schema-only) on top of Phase 1's Compose executor.
 # v0.4.1-phase5 fixes a path-traversal gap found in review of this repo's #72: installer-engine's
@@ -178,9 +178,9 @@ tokio-stream = "0.1"
 # `ct-wrap` on both: tests/ct_wrap_relay.rs runs the two binaries against the control plane's
 # own routes for the profile and the edge's own admission of a join v2. Dev-only, like the
 # crates themselves here; `cargo build -p ct-agent` links neither feature.
-ct-edge = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "ad11efb3002cd33b60374dd7f3bf8011452fde5c", features = ["ct-wrap"] }
-ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "ad11efb3002cd33b60374dd7f3bf8011452fde5c", features = ["ct-wrap"] }
-ct-client = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "ad11efb3002cd33b60374dd7f3bf8011452fde5c" }
+ct-edge = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "9a766d174f1abaf9f4cdee96ac7b9aef9c60badc", features = ["ct-wrap"] }
+ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "9a766d174f1abaf9f4cdee96ac7b9aef9c60badc", features = ["ct-wrap"] }
+ct-client = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "9a766d174f1abaf9f4cdee96ac7b9aef9c60badc" }
 # harness_run's manifest-trust regression tests need real temp directories/files (a signed
 # manifest/task pair on disk, containment-check escapes) -- same "3" pin `installer-engine`/
 # `harness-core` already use for the same purpose.

@@ -43,6 +43,7 @@ pub mod consent;
 pub mod keeper;
 pub mod keys;
 pub mod leave;
+pub mod messages;
 pub mod node;
 pub mod observe;
 pub mod report;
@@ -161,6 +162,11 @@ fn command_help(spec: &Spec) -> String {
     let mut out = format!("ct-agent {} {} (preview)\n\n{}\n", spec.group.word(), spec.name, spec.summary);
     if !spec.available {
         out.push_str("\nNot available yet: this command is reserved and does nothing.\n");
+    }
+    if spec.available {
+        if let Some(extra) = keeper::cli::help_text(spec.group, spec.name) {
+            out.push_str(&extra);
+        }
     }
     out
 }

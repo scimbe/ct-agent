@@ -9,7 +9,7 @@ members = ["native", "wasm", "wasm/shell"]
 # drifting pins. Bump deliberately, in lockstep with native/Cargo.lock's own
 # ct-edge/ct-client dev-dependency pins (kept at the same tag by convention).
 [workspace.dependencies]
-ct-common = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "ad11efb3002cd33b60374dd7f3bf8011452fde5c" }
+ct-common = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "9a766d174f1abaf9f4cdee96ac7b9aef9c60badc" }
 
 # #304/#309/#310: the debug-build tests push tens of MiB through Noise (ChaCha20-Poly1305 from
 # RustCrypto, via snow) and run libp2p handshakes, one runtime thread per test. At opt-level 0

@@ -53,6 +53,7 @@ pub mod reconnect;
 pub mod secret_file;
 pub mod self_update;
 pub mod serve;
+pub mod supervise;
 pub mod signup;
 /// scimbe/ct-agent#204: `ct-agent ssh` (OpenSSH ProxyCommand over TLS) and `ssh-config`.
 pub mod ssh_access;

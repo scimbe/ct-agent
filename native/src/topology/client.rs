@@ -394,6 +394,12 @@ impl Client {
 
     /// Send `request` once. Never retries, never follows a redirect.
     pub async fn send(&self, request: Request) -> Result<Reply, ClientError> {
+        self.send_dated(request).await.map(|(r, _)| r)
+    }
+
+    /// As [`Client::send`], with the time the server says it is (its `Date` header, unix seconds).
+    /// That time is a hint to compare the local clock with, never something to rely on.
+    pub async fn send_dated(&self, request: Request) -> Result<(Reply, Option<u64>), ClientError> {
         check_path(&request.path).map_err(ClientError::Url)?;
         let timeout = request.timeout.clamp(Duration::from_millis(100), MAX_TIMEOUT);
         let max_body = request.max_body.min(MAX_BODY_CEILING);
@@ -422,14 +428,38 @@ impl Client {
             let body = read_capped(&mut response, MAX_ERROR_BODY).await.unwrap_or_default();
             return Err(ClientError::Status { status, said: said_by(&body), retry_after });
         }
+        let dated = response.headers().get(reqwest::header::DATE).and_then(|v| v.to_str().ok()).and_then(parse_http_date);
         let body = read_capped(&mut response, max_body).await?;
-        Ok(Reply { status, body })
+        Ok((Reply { status, body }, dated))
     }
 
     /// `GET path` and decode the answer as JSON.
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
         self.send(Request::get(path)).await?.json()
     }
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT` (the only form servers send in `Date`) as unix seconds.
+pub fn parse_http_date(s: &str) -> Option<u64> {
+    let p: Vec<&str> = s.split_whitespace().collect();
+    if p.len() != 6 || p[5] != "GMT" {
+        return None;
+    }
+    let day: i64 = p[1].parse().ok()?;
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|m| *m == p[2])? as i64 + 1;
+    let year: i64 = p[3].parse().ok()?;
+    let t: Vec<i64> = p[4].split(':').map(|x| x.parse().ok()).collect::<Option<Vec<_>>>()?;
+    if t.len() != 3 || !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + t[0] * 3600 + t[1] * 60 + t[2]).ok()
 }
 
 /// Read the body, refusing as soon as it is over `limit`: by `Content-Length` before reading,
