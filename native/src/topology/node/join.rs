@@ -82,14 +82,6 @@ fn usage() -> i32 {
     crate::topology::EXIT_USAGE
 }
 
-/// The fingerprint of the owner's keys named in an invitation, as the person is shown it: 32
-/// hex characters in groups of four. (The invitation itself is not signed: this is what the person
-/// compares with what the owner tells them.)
-pub fn owner_fingerprint(inv: &Invitation) -> String {
-    let d = Sha256::digest([&b"ct-agent invitation owner"[..], &inv.keeper_x25519[..], &inv.keeper_mlkem[..]].concat());
-    d[..16].chunks(2).map(|c| c.iter().map(|b| format!("{b:02x}")).collect::<String>()).collect::<Vec<_>>().join("-")
-}
-
 fn normalized(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_hexdigit()).map(|c| c.to_ascii_lowercase()).collect()
 }
@@ -97,9 +89,9 @@ fn normalized(s: &str) -> String {
 /// What joining means, who the owner is, and the person's yes. `expect` is the fingerprint given
 /// for a script; otherwise `ask` shows the question and returns the answer (None: no terminal).
 fn consent(inv: &Invitation, topology_hex: &str, expect: Option<&str>, ask: impl FnOnce(&str) -> Option<String>) -> Result<(), String> {
-    let fp = owner_fingerprint(inv);
+    let fp = inv.fingerprint();
     let said = format!(
-        "This invitation is for topology {topology_hex}\nwith the owner key fingerprint {fp}\nJoining means: the owner of this topology decides which services this machine offers and which connections it makes, from now on and without asking again here. By default the owner can name every loopback port of this machine (any service listening on 127.0.0.1 or localhost here), not only this program; any other host needs your --allow-target at `node run`. Only join if the owner told you this fingerprint."
+        "This invitation is for topology {topology_hex}\nwith the fingerprint {fp} (it covers the topology id, the owner's keys, the control plane address and the route)\nJoining means: the owner of this topology decides which services this machine offers and which connections it makes, from now on and without asking again here. By default the owner can name every loopback port of this machine (any service listening on 127.0.0.1 or localhost here), not only this program; any other host needs your --allow-target at `node run`. Only join if the owner told you this fingerprint."
     );
     if let Some(e) = expect {
         eprintln!("{said}");
@@ -304,7 +296,7 @@ mod tests {
     fn joining_needs_a_yes_or_the_expected_fingerprint_and_says_what_it_means() {
         let keeper = super::super::fixture::Machine::new(40);
         let inv = invitation(&keeper);
-        let fp = owner_fingerprint(&inv);
+        let fp = inv.fingerprint();
         let mut shown = String::new();
         assert!(consent(&inv, "ab", None, |s| { shown = s.to_string(); Some("yes\n".into()) }).is_ok());
         assert!(shown.contains(&fp) && shown.contains("ab") && shown.contains("decides which services this machine offers") && shown.contains("every loopback port of this machine"), "{shown}");
@@ -312,8 +304,35 @@ mod tests {
         assert!(consent(&inv, "ab", None, |_| None).unwrap_err().contains("--expect"));
         assert!(consent(&inv, "ab", Some(&fp.to_uppercase()), |_| panic!("no question when the fingerprint is given")).is_ok());
         assert!(consent(&inv, "ab", Some("0000-0000"), |_| None).is_err());
+        // The value the owner is told is the one the text of the invitation gives back.
+        let back = Invitation::from_text(&inv.to_text()).unwrap();
+        assert_eq!(back.fingerprint(), fp);
         let other = invitation(&super::super::fixture::Machine::new(41));
-        assert_ne!(fp, owner_fingerprint(&other));
+        assert_ne!(fp, other.fingerprint());
+    }
+
+    /// An invitation with any one field swapped does not pass the fingerprint the owner read out.
+    #[test]
+    fn a_swapped_field_fails_the_expected_fingerprint() {
+        let keeper = super::super::fixture::Machine::new(40);
+        let mut base = invitation(&keeper);
+        base.route = crate::topology::messages::Route { edge: "edge.example:4440".into(), relay: "edge.example:4441".into(), edge_cert: vec![0x30, 1] };
+        let fp = base.fingerprint();
+        assert!(consent(&base, "ab", Some(&fp), |_| None).is_ok());
+        type Swap = Box<dyn Fn(&mut Invitation)>;
+        let swaps: Vec<(&str, Swap)> = vec![
+            ("cp_url", Box::new(|i| i.cp_url = "https://other.example".into())),
+            ("edge", Box::new(|i| i.route.edge = "other.example:4440".into())),
+            ("relay", Box::new(|i| i.route.relay = "edge.example:9".into())),
+            ("edge certificate", Box::new(|i| i.route.edge_cert = vec![0x30, 2])),
+            ("topology", Box::new(|i| i.topology = [9; 32])),
+            ("keeper key", Box::new(|i| i.keeper_x25519 = [1; 32])),
+        ];
+        for (what, swap) in swaps {
+            let mut other = base.clone();
+            swap(&mut other);
+            assert!(consent(&other, "ab", Some(&fp), |_| None).is_err(), "a swapped {what} passed");
+        }
     }
 
     #[test]

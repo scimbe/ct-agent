@@ -514,6 +514,24 @@ fn a_withheld_revision_ends_the_session_with_the_lease() {
     });
 }
 
+/// Round-two finding of the end-to-end run: an answer that does not verify is said in words, once,
+/// and nothing of it is acted on.
+#[test]
+fn an_answer_that_does_not_verify_is_said_and_acted_on_by_nothing() {
+    rt().block_on(async {
+        let mut rig = Rig::new(prepare());
+        rig.serve(0);
+        for b in rig.cp.0.borrow_mut().slices.values_mut() {
+            let n = b.len() / 2;
+            b[n] ^= 1;
+        }
+        let mut eng = rig.engine(Arc::new(NoFault), NOW);
+        eng.tick(NOW + 1).await.unwrap();
+        assert!(rig.running().is_empty(), "a damaged slice starts nothing");
+        assert!(eng.log.iter().any(|l| l.contains("slice was refused") && l.contains("keeps what it verified before")), "{:?}", eng.log);
+    });
+}
+
 /// Review finding: a provider that never finishes its answer must not delay the stop at the end
 /// of the lease. The stop runs on its own timer, whatever the network calls do.
 #[test]

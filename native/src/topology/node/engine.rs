@@ -173,6 +173,7 @@ pub struct Engine<S: ChainSource, R: Runner> {
     /// Not before this time is a failed enrolment tried again (the control plane limits requests).
     next_enrol: u64,
     last_said: String,
+    last_refusal: String,
     /// Lines for the operator; kept short and free of secrets.
     pub log: Vec<String>,
 }
@@ -192,7 +193,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
                 log.push(format!("replay: {e}"));
             }
         }
-        Ok(Engine { follower, dir, store, scope: scope.to_string(), source, runner, timing, fault, backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300), u32::MAX), last_fetch_ok: true, enrolled: BTreeMap::new(), print: false, next_enrol: 0, last_said: String::new(), log })
+        Ok(Engine { follower, dir, store, scope: scope.to_string(), source, runner, timing, fault, backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300), u32::MAX), last_fetch_ok: true, enrolled: BTreeMap::new(), print: false, next_enrol: 0, last_said: String::new(), last_refusal: String::new(), log })
     }
 
     /// The hosts this machine agrees to dial besides itself (see `--allow-target`).
@@ -258,14 +259,14 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
                     if batch.checkpoint.is_some() || !batch.bundles.is_empty() {
                         if let Err(e) = self.follower.ingest_chain(&batch.bundles, batch.checkpoint.as_deref(), now) {
                             if !matches!(e, Refusal::Older { .. }) {
-                                self.note(format!("chain: {e}"));
+                                self.refused("chain", &e);
                             }
                         }
                     }
                     // The proof is for the head: only the last page is followed by it.
                     if let (false, Some(p)) = (batch.more, batch.lease) {
                         if let Err(e) = self.follower.ingest_lease(&p.lease, &p.delegation, p.renewal.as_deref(), now) {
-                            self.note(format!("proof: {e}"));
+                            self.refused("freshness proof", &e);
                         }
                     }
                     // Only a page that moved the chain is followed by another.
@@ -285,7 +286,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
             match self.source.slice(slot, self.follower.number().saturating_sub(1)).await {
                 Ok(Some(sealed)) => {
                     if let Err(e) = self.follower.ingest_slice(&sealed, now) {
-                        self.note(format!("slice: {e}"));
+                        self.refused("slice", &e);
                     }
                 }
                 Ok(None) => {}
@@ -296,6 +297,19 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
             }
         }
         answered
+    }
+
+    /// An answer that did not verify: said in words, once per distinct reason, and the state
+    /// stays as it was verified before.
+    fn refused(&mut self, what: &str, why: &Refusal) {
+        let line = format!("the control plane's {what} was refused ({why}); this machine keeps what it verified before");
+        if self.last_refusal != line {
+            if self.print {
+                eprintln!("ct-agent node: {line}");
+            }
+            self.last_refusal = line.clone();
+        }
+        self.note(line);
     }
 
     fn note_source_error(&mut self, e: &SourceError) {
