@@ -73,6 +73,9 @@ pub struct HeadInfo {
     pub genesis: Vec<u8>,
     /// Set while a deletion asked for with the login alone waits.
     pub delete_after: Option<u64>,
+    /// What the server's `Date` header says the time is: a hint to check the local clock with,
+    /// never a fact (the server is not trusted).
+    pub server_time: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +141,7 @@ struct HeadJson {
 
 impl Provider for Http {
     async fn head(&self, id: &[u8; 32]) -> PResult<HeadInfo> {
-        let r = self.client.send(Request::get(format!("/topology/v2/{}/head", encode(id)))).await.map_err(map)?;
+        let (r, server_time) = self.client.send_dated(Request::get(format!("/topology/v2/{}/head", encode(id)))).await.map_err(map)?;
         let j: HeadJson = r.json().map_err(map)?;
         Ok(HeadInfo {
             epoch: j.epoch,
@@ -146,6 +149,7 @@ impl Provider for Http {
             head: decode_32(&j.head).ok_or_else(|| PErr::Bad("head is not 32 bytes of hex".into()))?,
             genesis: decode(&j.genesis).ok_or_else(|| PErr::Bad("genesis is not hex".into()))?,
             delete_after: j.delete_after,
+            server_time,
         })
     }
 
@@ -213,8 +217,6 @@ impl Provider for Http {
     }
 
     async fn claims(&self, id: &[u8; 32], after: i64, key: &HybridSigningKey) -> PResult<Vec<(i64, Vec<u8>)>> {
-        let req = Request::get(format!("/topology/v2/{}/claims?after={after}", encode(id)));
-        let r = self.client.send(self.signed(key, "GET", req)).await.map_err(map)?;
         #[derive(Deserialize)]
         struct C {
             id: i64,
@@ -224,8 +226,27 @@ impl Provider for Http {
         struct Cs {
             claims: Vec<C>,
         }
-        let cs: Cs = r.json().map_err(map)?;
-        cs.claims.into_iter().map(|c| Ok((c.id, decode(&c.claim).ok_or_else(|| PErr::Bad("claim is not hex".into()))?))).collect()
+        // The control plane answers at most one page at a time; a page of sealed claims is more
+        // than the default answer limit, so each page gets the largest limit there is, and the
+        // pages are followed until one is not full (or a bound is reached: the rest comes next time).
+        const PAGE: usize = 64;
+        const MAX_CLAIMS_PER_CALL: usize = 512;
+        let mut out: Vec<(i64, Vec<u8>)> = Vec::new();
+        let mut cursor = after;
+        loop {
+            let mut req = Request::get(format!("/topology/v2/{}/claims?after={cursor}", encode(id)));
+            req.max_body = crate::topology::client::MAX_BODY_CEILING;
+            let r = self.client.send(self.signed(key, "GET", req)).await.map_err(map)?;
+            let cs: Cs = r.json().map_err(map)?;
+            let n = cs.claims.len();
+            for c in cs.claims {
+                cursor = cursor.max(c.id);
+                out.push((c.id, decode(&c.claim).ok_or_else(|| PErr::Bad("claim is not hex".into()))?));
+            }
+            if n < PAGE || out.len() >= MAX_CLAIMS_PER_CALL {
+                return Ok(out);
+            }
+        }
     }
 
     async fn ack_claims(&self, id: &[u8; 32], upto: i64, key: &HybridSigningKey) -> PResult<()> {

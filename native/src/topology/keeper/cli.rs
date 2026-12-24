@@ -23,18 +23,22 @@ struct Opts {
     keys: Option<PathBuf>,
     confirm: Option<String>,
     label: Option<String>,
+    to: Option<PathBuf>,
+    owner_keys: Option<PathBuf>,
     flags: Vec<String>,
     rest: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, confirm: None, label: None, flags: vec![], rest: vec![] };
+    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, confirm: None, label: None, to: None, owner_keys: std::env::var_os("CT_TOPOLOGY_OWNER_KEYS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from), flags: vec![], rest: vec![] };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--scope" => o.scope = it.next().ok_or("--scope needs a value")?.clone(),
             "--url" => o.url = Some(it.next().ok_or("--url needs a value")?.clone()),
             "--file" => o.file = Some(it.next().ok_or("--file needs a value")?.into()),
+            "--to" => o.to = Some(it.next().ok_or("--to needs a value")?.into()),
+            "--owner-keys-dir" => o.owner_keys = Some(it.next().ok_or("--owner-keys-dir needs a value")?.into()),
             "--label" => o.label = Some(it.next().ok_or("--label needs a value")?.clone()),
             "--confirm" => o.confirm = Some(it.next().ok_or("--confirm needs a value")?.clone()),
             "--keys-dir" => o.keys = Some(it.next().ok_or("--keys-dir needs a value")?.into()),
@@ -52,13 +56,57 @@ fn secret(var: &str, what: &str) -> Result<String, String> {
         }
     }
     eprintln!("{what} (one line, from standard input; or set {var}):");
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line).map_err(|e| e.to_string())?;
+    let line = read_line_no_echo().map_err(|e| e.to_string())?;
     let line = line.trim_end_matches(['\n', '\r']).to_string();
     if line.is_empty() {
         return Err(format!("no {what}"));
     }
     Ok(line)
+}
+
+/// One line from standard input; on a terminal what is typed is not shown.
+fn read_line_no_echo() -> std::io::Result<String> {
+    let mut line = String::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = std::io::stdin().as_raw_fd();
+        // SAFETY: termios calls on the process's own standard input; the struct is plain data.
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        let tty = std::io::stdin().is_terminal() && unsafe { libc::tcgetattr(fd, &mut saved) } == 0;
+        if tty {
+            let mut quiet = saved;
+            quiet.c_lflag &= !libc::ECHO;
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
+        }
+        let r = std::io::stdin().lock().read_line(&mut line);
+        if tty {
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+            eprintln!();
+        }
+        r?;
+        Ok(line)
+    }
+    #[cfg(not(unix))]
+    {
+        std::io::stdin().lock().read_line(&mut line)?;
+        Ok(line)
+    }
+}
+
+/// While keys are in memory the process leaves no core file and cannot be read by a debugger of
+/// the same user, where the system allows it.
+pub fn no_core_dumps() {
+    #[cfg(unix)]
+    {
+        let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: plain system calls with values we own.
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_CORE, &zero);
+            #[cfg(target_os = "linux")]
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+    }
 }
 
 /// The login the person has: the token `ct-agent login` (device grant) stored and refreshes, or
@@ -112,8 +160,13 @@ fn usage<T>(m: &str) -> Result<T, Fail> {
 }
 
 async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
+    no_core_dumps();
     let keys = store(o).map_err(Fail::Other)?;
     let dir = keys.root().join(&o.scope);
+    // The directory and the files of the keeper are held to the rules of the key files before the
+    // login or anything else is read.
+    crate::topology::keeper::state::check_state_dirs(&dir)?;
+    let owner_store = o.owner_keys.clone().map(Store::at);
     // Everything but `init` and a restore talks to the control plane named in the state.
     let url = match (command, &o.url) {
         ("init", Some(u)) => u.clone(),
@@ -122,7 +175,10 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
         _ => State::load(&dir)?.cp_url,
     };
     let http = Http::new(&url)?;
-    let ctx = Ctx::new(&keys, &o.scope, &http);
+    let mut ctx = Ctx::new(&keys, &o.scope, &http);
+    if let Some(os) = &owner_store {
+        ctx = ctx.with_owner_keys(os);
+    }
     let word = o.rest.first().map(String::as_str);
     match command {
         "init" => {
@@ -132,6 +188,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
             let id = init(&ctx, &url, &text, &login).await?;
             println!("topology {} created (nothing is signed yet).", ct_common::hex::encode(&id));
             println!("Next: `topology backup --file <path>` makes the backup and tries it; then `topology approve` signs the first plan.");
+            println!("{}", owner_key_where(&keys, &o.scope));
             if let Ok(s) = State::load(&dir) {
                 if let Some(p) = s.plans.first() {
                     println!("first plan: {}", p.digest);
@@ -257,6 +314,9 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
                     eprintln!("WARNING: an own passphrase is only as strong as it is hard to guess; whoever gets the file can try guesses for as long as they like. The recovery code made by the program is the better choice.");
                     backup::Secret::Own(secret("CT_TOPOLOGY_BACKUP_PASSPHRASE", "own backup passphrase (at least 20 characters)").map_err(Fail::Other)?)
                 } else {
+                    if !std::io::stdout().is_terminal() && !o.flags.iter().any(|f| f == "--show-code") {
+                        return Err(Fail::Other("the recovery code is shown once, on a terminal, and this is not one (the output may end up in a log). Run it in a terminal, or pass --show-code to print it here anyway. Nothing was written.".into()));
+                    }
                     let code = backup::generate_code();
                     println!("RECOVERY CODE (shown once, write it down now, keep it away from the backup file):\n\n    {code}\n");
                     backup::Secret::Generated(code)
@@ -278,19 +338,37 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
                 keep(&ctx).await?;
                 println!("a waiting deletion is called off.");
             }
-            Some("status") => println!("{}", status_line(&dir)?),
+            Some("status") => {
+                println!("{}", status_line(&dir)?);
+                println!("{}", match &owner_store {
+                    Some(_) => "owner key: read from the place given with --owner-keys-dir".to_string(),
+                    None => owner_key_where(&keys, &o.scope),
+                });
+            }
+            Some("owner-key") => match o.rest.get(1).map(String::as_str) {
+                Some("export") => {
+                    let to = o.to.clone().ok_or_else(|| Fail::Usage("--to <directory of the other place> is needed".into()))?;
+                    println!("{}", export_owner_key(&keys, &o.scope, &Store::at(to), o.flags.iter().any(|f| f == "--remove-local"))?);
+                }
+                _ => println!("{}", owner_key_where(&keys, &o.scope)),
+            },
             Some("publish") => println!("revision {} is the head.", publish(&ctx).await?),
             _ => {
                 let once = o.flags.iter().any(|f| f == "--once");
+                let anchor = (std::time::Instant::now(), crate::topology::keeper::state::now_secs());
                 loop {
                     let mut c = Ctx::new(&keys, &o.scope, &http);
                     c.now = crate::topology::keeper::state::now_secs();
+                    c.anchor = Some(anchor);
                     match run_once(&c).await {
                         Ok(r) => {
                             for a in &r.alerts {
                                 eprintln!("ALERT: {a}");
                             }
                             print_claims(&r.claims);
+                            for e in &r.errors {
+                                eprintln!("keeper: {e}");
+                            }
                         }
                         Err(e) => eprintln!("keeper: {e}"),
                     }
@@ -339,7 +417,7 @@ fn place(rest: &[String]) -> Result<(String, u16), Fail> {
     Ok((node, index))
 }
 
-const COMMON: &str = "  --scope <name>      which topology of this machine (default: default)\n  --keys-dir <dir>    where the keeper keeps its files (default: the agent's own place)\n";
+const COMMON: &str = "  --scope <name>      which topology of this machine (default: default)\n  --keys-dir <dir>    where the keeper keeps its files (default: the agent's own place)\n  --owner-keys-dir <dir>\n                      where the owner key is kept when it is kept apart (or CT_TOPOLOGY_OWNER_KEYS_DIR)\n";
 
 /// Options and an example for each command this module answers for; the one-line summary comes
 /// from the table. Nothing in it says what any other party can or cannot see.
@@ -365,11 +443,11 @@ pub fn help_text(group: Group, name: &str) -> Option<String> {
         "rollback" => ("  <revision>          the earlier revision whose content becomes a new revision\n", "ct-agent topology rollback 3"),
         "retire" => ("  erase               after the retirement was approved: remove the topology at the control plane\n", "ct-agent topology retire\nct-agent topology retire erase"),
         "backup" => (
-            "  --file <file>       where to write the backup (required)\n  --own-passphrase    use a passphrase of your own instead of a generated recovery code\n  check --file <f>    try a backup without restoring it\n  --restore --file <f> restore it on an empty machine\n",
+            "  --file <file>       where to write the backup (required)\n  --show-code         print the recovery code even where there is no terminal\n  --own-passphrase    use a passphrase of your own instead of a generated recovery code\n  check --file <f>    try a backup without restoring it\n  --restore --file <f> restore it on an empty machine\n",
             "ct-agent topology backup --file /media/usb/keeper.ctbk",
         ),
         "keeper" => (
-            "  --once              one pass, then stop (default: repeat every minute)\n  status              one line about the state\n  recover             finish a restore: raise the epoch with the owner key\n  keep                call off a scheduled deletion\n",
+            "  --once              one pass, then stop (default: repeat every minute)\n  status              one line about the state\n  recover             finish a restore: raise the epoch with the owner key\n  keep                call off a scheduled deletion\n  owner-key           say where the owner key is\n  owner-key export --to <dir> [--remove-local]\n                      write the owner key to another place, read it back, and remove it here\n",
             "ct-agent topology keeper --once",
         ),
         _ => return None,

@@ -691,6 +691,8 @@ impl Provider for Lying<'_> {
     async fn head(&self, id: &[u8; 32]) -> Result<super::provider::HeadInfo, PErr> {
         let mut h = self.inner.head(id).await?;
         match self.mode {
+            0 | 4 => {}
+            3 => h.epoch = 1 << 62,
             1 => {
                 h.number = h.number.saturating_sub(1);
                 h.head = [3; 32];
@@ -721,6 +723,9 @@ impl Provider for Lying<'_> {
         self.inner.post_invites(i, t, v, k).await
     }
     async fn claims(&self, i: &[u8; 32], a: i64, k: &HybridSigningKey) -> Result<Vec<(i64, Vec<u8>)>, PErr> {
+        if self.mode == 4 {
+            return Err(PErr::Transient("claims are down".into()));
+        }
         self.inner.claims(i, a, k).await
     }
     async fn ack_claims(&self, i: &[u8; 32], u: i64, k: &HybridSigningKey) -> Result<(), PErr> {
@@ -939,30 +944,265 @@ async fn unattended_admission_refuses_when_it_would_do_more_than_add_the_machine
 }
 
 #[tokio::test]
-async fn a_clock_that_is_wrong_leaves_the_keeper_in_a_state_the_next_run_finishes() {
+async fn a_clock_that_is_wrong_signs_nothing_and_the_right_clock_then_signs() {
+    // Set back or forward against the time the server reports: nothing is signed, nothing is
+    // stored half way, and the same command with the right clock finishes the work.
     for skew in [-3 * 3600i64, 3 * 3600] {
         let fx = Fx::init().await;
         fx.backup().await;
         let d = fx.state().plans[0].digest.clone();
         let mut ctx = fx.ctx();
         ctx.now = (now_secs() as i64 + skew) as u64;
-        let first = approve(&ctx, &d).await;
-        let s = State::load(&fx.ctx().dir()).unwrap();
-        assert!(s.number <= 1, "skew {skew}");
-        assert!(s.signed.len() <= 1, "skew {skew}: one number, at most one content");
-        // With the right clock the same command finishes the work, or (a revision dated in the
-        // future) it waits, stored unchanged, until the clock has caught up: it is never signed again.
-        let again = approve(&fx.ctx(), &d).await;
-        if skew < 0 {
-            first.unwrap();
-            again.unwrap();
-            assert_eq!(fx.http.head(&fx.id).await.unwrap().number, 1);
-        } else {
-            let e = first.unwrap_err().to_string() + &again.unwrap_err().to_string();
-            assert!(e.contains("future"), "{e}");
-            let s2 = State::load(&fx.ctx().dir()).unwrap();
-            assert_eq!(s2.pending.as_ref().map(|p| &p.head), s.pending.as_ref().map(|p| &p.head), "the same stored bytes");
-            assert_eq!(fx.http.head(&fx.id).await.unwrap().number, 0);
-        }
+        let e = approve(&ctx, &d).await.unwrap_err().to_string();
+        assert!(e.contains("clock") && e.contains("Nothing was signed"), "skew {skew}: {e}");
+        let s = fx.state();
+        assert!(s.number == 0 && s.pending.is_none() && s.signed.is_empty(), "skew {skew}");
+        assert_eq!(fx.http.head(&fx.id).await.unwrap().number, 0);
+        assert_eq!(approve(&fx.ctx(), &d).await.unwrap(), 1);
     }
+}
+
+#[tokio::test]
+async fn the_clock_is_also_held_against_what_was_signed_and_against_the_monotonic_clock() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    admit_direct(&fx, &node(10), "a").await;
+    let (d, _) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    // The process saw the wall clock jump an hour against its own monotonic clock.
+    let mut ctx = fx.ctx();
+    ctx.anchor = Some((std::time::Instant::now(), ctx.now - 3600));
+    let e = approve(&ctx, &d).await.unwrap_err().to_string();
+    assert!(e.contains("monotonic"), "{e}");
+    assert_eq!(fx.state().number, 2);
+    // A clock behind the last thing signed (and the server not consulted: a silent server).
+    let mut s = fx.state();
+    s.last_issued = now_secs() + 3600;
+    s.save(&fx.ctx().dir()).unwrap();
+    let e = approve(&fx.ctx(), &d).await.unwrap_err().to_string();
+    assert!(e.contains("behind the last time"), "{e}");
+    assert_eq!(fx.state().number, 2);
+    // The unattended lease renewal is held to the same rule.
+    let mut s = fx.state();
+    s.lease_issued = 1;
+    s.last_issued = 0;
+    s.save(&fx.ctx().dir()).unwrap();
+    let mut ctx = fx.ctx();
+    ctx.anchor = Some((std::time::Instant::now(), ctx.now - 3600));
+    let rep = run_once(&ctx).await.unwrap();
+    assert!(rep.errors.iter().any(|e| e.contains("monotonic")), "{:?}", rep.errors);
+    assert_eq!(fx.state().lease_issued, 1, "no proof was signed");
+}
+
+#[tokio::test]
+async fn recovery_never_takes_the_epoch_from_the_unsigned_head() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    admit_direct(&fx, &node(10), "a").await;
+    fx.backup().await;
+    let root2 = tempfile::tempdir().unwrap();
+    let store2 = Store::at(root2.path().join("keys"));
+    let file = std::fs::read(fx.bak()).unwrap();
+    backup::restore(&store2, SCOPE, &file, PASS, now_secs()).unwrap();
+    let before = State::load(&Ctx::new(&store2, SCOPE, &fx.http).dir()).unwrap().epoch;
+    // The server says it holds an epoch of 2^62. Nothing signed by the owner says so.
+    let liar = Lying { inner: &fx.http, mode: 3 };
+    let ctx = Ctx::new(&store2, SCOPE, &liar);
+    // The signing that follows the checkpoint reads the same head and stops (it is not the
+    // keeper's own); what matters is the checkpoint that was sent.
+    let _ = finish_recovery(&ctx, false).await;
+    let after = State::load(&ctx.dir()).unwrap();
+    assert_eq!(after.epoch, before + 1, "the backup's epoch plus one, not what the server said");
+    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, before + 1);
+}
+
+#[tokio::test]
+async fn a_server_that_holds_a_higher_epoch_refuses_the_checkpoint_and_the_owner_is_told() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    fx.backup().await;
+    // Another keeper took over: the server really holds epoch 2 (a recovery done elsewhere).
+    let root2 = tempfile::tempdir().unwrap();
+    let store2 = Store::at(root2.path().join("keys"));
+    let file = std::fs::read(fx.bak()).unwrap();
+    backup::restore(&store2, SCOPE, &file, PASS, now_secs()).unwrap();
+    finish_recovery(&Ctx::new(&store2, SCOPE, &fx.http), false).await.unwrap();
+    // The first machine is restored from the same old backup and tries to take over as well.
+    let root3 = tempfile::tempdir().unwrap();
+    let store3 = Store::at(root3.path().join("keys"));
+    backup::restore(&store3, SCOPE, &file, PASS, now_secs()).unwrap();
+    let e = finish_recovery(&Ctx::new(&store3, SCOPE, &fx.http), true).await.unwrap_err().to_string();
+    assert!(e.contains("refused the checkpoint") && e.contains("higher epoch"), "{e}");
+    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, 2, "the server's state did not move");
+}
+
+#[tokio::test]
+async fn many_claims_wait_in_pages_and_a_failing_step_does_not_stop_the_renewals() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    // 28 claims of 21 KB sealed (42 KB as hex) are above the default answer limit of one mebibyte (the door lets about 30 through).
+    for i in 0..28u8 {
+        let text = issue_code(&fx.ctx(), "a", i as u16, false, false).await.unwrap();
+        let inv = Invitation::from_text(&text).unwrap();
+        let n = node(i.wrapping_mul(3).wrapping_add(40));
+        let (sealed, _) = n.claim(&inv, Via::Provider, &format!("machine {i}"));
+        let st = n.send(&fx.cp, &inv, &sealed).await;
+        assert!((200..300).contains(&st), "claim {i}: status {st}, {} bytes sealed", sealed.len());
+    }
+    let rep = process_claims(&fx.ctx()).await.unwrap();
+    assert_eq!(rep.waiting, 28, "{rep:?}");
+    assert_eq!(fx.state().awaiting.len(), 28);
+
+    // One failing step is reported and the others are still done.
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    admit_direct(&fx, &node(10), "a").await;
+    let mut s = fx.state();
+    s.lease_issued = now_secs() - s.lease_secs + 60;
+    s.admission_secs *= 100;
+    s.save(&fx.ctx().dir()).unwrap();
+    let before = fx.state();
+    let liar = Lying { inner: &fx.http, mode: 4 };
+    let rep = run_once(&Ctx::new(&fx.store, SCOPE, &liar)).await.unwrap();
+    assert!(rep.errors.iter().any(|e| e.contains("claims")), "{:?}", rep.errors);
+    assert!(fx.state().lease_issued > before.lease_issued, "the lease was renewed");
+    assert!(rep.renewed_admissions && fx.state().number == before.number + 1, "the admissions were renewed: {rep:?}");
+}
+
+#[tokio::test]
+async fn the_keeper_files_are_held_to_the_rules_of_the_key_files() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    let dir = fx.ctx().dir();
+    let file = dir.join("keeper.json");
+    // Open to the group: refused, and nothing is read from it.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(State::load(&dir).unwrap_err().to_string().contains("permissions"), "{}", State::load(&dir).unwrap_err());
+    assert!(approve(&fx.ctx(), "x").await.is_err());
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    State::load(&dir).unwrap();
+    // A link in place of the file.
+    let real = dir.join("real.json");
+    std::fs::rename(&file, &real).unwrap();
+    symlink(&real, &file).unwrap();
+    assert!(State::load(&dir).unwrap_err().to_string().contains("link"), "{}", State::load(&dir).unwrap_err());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::rename(&real, &file).unwrap();
+    // A link in place of the lock.
+    std::fs::remove_file(dir.join("keeper.lock")).ok();
+    symlink(&file, dir.join("keeper.lock")).unwrap();
+    assert!(super::state::take_lock(&dir, std::time::Duration::from_millis(100)).is_err());
+    std::fs::remove_file(dir.join("keeper.lock")).unwrap();
+    // A lock that is open to others.
+    std::fs::write(dir.join("keeper.lock"), b"").unwrap();
+    std::fs::set_permissions(dir.join("keeper.lock"), std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(super::state::take_lock(&dir, std::time::Duration::from_millis(100)).is_err());
+    std::fs::remove_file(dir.join("keeper.lock")).unwrap();
+    // The directory open to others.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(State::load(&dir).is_err());
+    assert!(super::state::take_lock(&dir, std::time::Duration::from_millis(100)).is_err());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    State::load(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn the_owner_key_can_be_kept_apart_and_daily_work_needs_no_it() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    assert!(owner_key_where(&fx.store, SCOPE).contains("ON THIS MACHINE"));
+    let medium = tempfile::tempdir().unwrap();
+    let apart = Store::at(medium.path().join("owner"));
+    let said = export_owner_key(&fx.store, SCOPE, &apart, true).unwrap();
+    assert!(said.contains("read back") && said.contains("removed from this machine"), "{said}");
+    assert!(owner_key_where(&fx.store, SCOPE).contains("kept apart"));
+    // A second export never overwrites what is there.
+    assert!(export_owner_key(&fx.store, SCOPE, &apart, false).is_err());
+    // Daily work: claims, admission, a plan, renewals, a backup (without the owner key in it).
+    admit_direct(&fx, &node(10), "a").await;
+    admit_direct(&fx, &node(20), "b").await;
+    let rep = run_once(&fx.ctx()).await.unwrap();
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    let (d, _) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    assert_eq!(approve(&fx.ctx(), &d).await.unwrap(), 4);
+    fx.backup().await;
+    let sum = backup::check(&std::fs::read(fx.bak()).unwrap(), PASS, now_secs()).unwrap();
+    assert!(!sum.has_owner, "the backup made here does not hold the owner key any more");
+    // The steps that need it say where it is kept, and work from there.
+    let e = keep(&fx.ctx()).await.unwrap_err().to_string();
+    assert!(e.contains("kept apart") && e.contains("--owner-keys-dir"), "{e}");
+    keep(&fx.ctx().with_owner_keys(&apart)).await.unwrap();
+}
+
+#[tokio::test]
+async fn confirm_refuses_an_expired_code_and_a_handled_rebind_claim_leaves_the_list() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    let (inv, c) = claim_one(&fx, &node(10), "a", false, Via::Provider).await;
+    let _ = inv;
+    process_claims(&fx.ctx()).await.unwrap();
+    let id = fx.state().awaiting[0].claim_id;
+    let mut s = fx.state();
+    s.codes[0].expires = now_secs() - 1;
+    s.save(&fx.ctx().dir()).unwrap();
+    let e = confirm(&fx.ctx(), id, &c.fingerprint()).await.unwrap_err().to_string();
+    assert!(e.contains("expired"), "{e}");
+    assert_eq!(fx.state().number, 1);
+    let mut s = fx.state();
+    s.codes[0].expires = now_secs() + 3600;
+    s.save(&fx.ctx().dir()).unwrap();
+    assert!(matches!(confirm(&fx.ctx(), id, &c.fingerprint()).await.unwrap(), ConfirmOutcome::Admitted(_)));
+
+    // A rebind: after confirm the claim is handled; its code is spent and it is not waiting.
+    let text = issue_code(&fx.ctx(), "a", 0, false, true).await.unwrap();
+    let inv = Invitation::from_text(&text).unwrap();
+    let n2 = node(30);
+    let (sealed, c2) = n2.claim(&inv, Via::Direct, "replacement");
+    n2.send(&fx.cp, &inv, &sealed).await;
+    process_claims(&fx.ctx()).await.unwrap();
+    let id2 = fx.state().awaiting[0].claim_id;
+    assert!(matches!(confirm(&fx.ctx(), id2, &c2.fingerprint()).await.unwrap(), ConfirmOutcome::PlanStored { .. }));
+    let s = fx.state();
+    assert!(s.awaiting.is_empty(), "{:?}", s.awaiting);
+    assert!(s.codes.iter().filter(|k| k.rebind).all(|k| k.used));
+    assert!(confirm(&fx.ctx(), id2, &c2.fingerprint()).await.is_err(), "not twice");
+}
+
+#[tokio::test]
+async fn the_first_screen_shows_the_whole_topology_and_a_changed_lease_is_named() {
+    let fx = Fx::init().await;
+    let d = fx.state().plans[0].digest.clone();
+    fx.backup().await;
+    let (_, screen) = approval_screen(&fx.ctx(), &d).unwrap();
+    assert!(screen.contains("THE TOPOLOGY THIS REVISION STARTS WITH"), "{screen}");
+    assert!(screen.contains("place a") && screen.contains("place b") && screen.contains("offers web=127.0.0.1:8080"), "{screen}");
+    assert!(screen.contains("connection c") && screen.contains("a reach b using web"), "{screen}");
+    assert!(screen.contains("Limits: Freshness lease 1 day, grants valid 30 days"), "{screen}");
+    assert!(!screen.contains("Nothing changes"), "{screen}");
+    approve(&fx.ctx(), &d).await.unwrap();
+    // A rollback that brings another lease with it says so.
+    let mut s = fx.state();
+    s.history[0].lease_secs = 3 * 86_400;
+    s.save(&fx.ctx().dir()).unwrap();
+    let (_d, text) = plan_rollback(&fx.ctx(), 1).await.unwrap();
+    assert!(text.contains("the freshness lease changes from 1 day to 3 days"), "{text}");
+    assert!(!text.contains("Nothing changes"), "{text}");
+}
+
+#[test]
+fn a_process_that_loads_keys_leaves_no_core_file() {
+    super::cli::no_core_dumps();
+    let mut r = libc::rlimit { rlim_cur: 1, rlim_max: 1 };
+    // SAFETY: reads a plain struct.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut r) }, 0);
+    assert_eq!(r.rlim_cur, 0);
+}
+
+#[test]
+fn a_server_date_is_read_and_nothing_else_is() {
+    use crate::topology::client::parse_http_date;
+    assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+    assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+    assert_eq!(parse_http_date("yesterday"), None);
+    assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 PST"), None);
 }

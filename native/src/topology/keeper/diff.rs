@@ -55,6 +55,10 @@ pub struct Difference {
     /// The latest expiry among the grants of the lines that are lost: a machine that never
     /// fetches the revision still stops when its own grants run out.
     pub lost_grants_end: Option<u64>,
+    /// The topology as it is written, for the first revision (nothing before it to compare with).
+    pub first_topology: Vec<String>,
+    /// The freshness lease and the grant lifetime, when this revision sets or changes them.
+    pub limits: Option<String>,
 }
 
 /// What identifies an admission line, without its expiry date.
@@ -154,8 +158,47 @@ pub fn difference_of(s: &State, plan: &PlanData, old: &[AdmissionRecord], new: &
         gained_keys: gained,
         lost_keys: lost.clone(),
         duplicate_labels: duplicate_labels(&plan.slots),
+        first_topology: if old_t.is_none() { describe(new_topology) } else { vec![] },
+        limits: limits_line(s, plan, old_t.is_none()),
         lost_grants_end: old.iter().filter(|r| lost.contains(&key_of(r))).map(|r| r.expires).max(),
     })
+}
+
+fn hours(secs: u64) -> String {
+    if secs.is_multiple_of(86_400) {
+        format!("{} day{}", secs / 86_400, if secs / 86_400 == 1 { "" } else { "s" })
+    } else {
+        format!("{} hours", secs / 3600)
+    }
+}
+
+/// The lease and grant lifetimes, when this revision is the first or changes either.
+fn limits_line(s: &State, plan: &PlanData, first: bool) -> Option<String> {
+    if first {
+        return Some(format!("Freshness lease {}, grants valid {}.", hours(plan.lease_secs), hours(plan.admission_secs)));
+    }
+    let mut parts = vec![];
+    if plan.lease_secs != s.lease_secs {
+        parts.push(format!("the freshness lease changes from {} to {} (a machine stops acting on a revision that long after its last proof)", hours(s.lease_secs), hours(plan.lease_secs)));
+    }
+    if plan.admission_secs != s.admission_secs {
+        parts.push(format!("the grant lifetime changes from {} to {}", hours(s.admission_secs), hours(plan.admission_secs)));
+    }
+    (!parts.is_empty()).then(|| parts.join("; ") + ".")
+}
+
+/// The topology in words, for the first revision: every place and every connection.
+pub fn describe(t: &Topology) -> Vec<String> {
+    let mut v = vec![];
+    for (name, n) in &t.nodes {
+        let svc: Vec<String> = n.services.iter().map(|(s, tg)| format!("{}={}:{}", s.as_str(), tg.host, tg.port)).collect();
+        v.push(format!("place {} ({:?}{}{})", safe(name.as_str()), n.kind, if n.guest { ", guest" } else { "" }, if svc.is_empty() { String::new() } else { format!("; offers {}", safe(&svc.join(", "))) }));
+    }
+    for (name, c) in &t.connections {
+        let from: Vec<&str> = c.initiators().into_iter().map(|n| n.as_str()).collect();
+        v.push(format!("connection {} ({:?}): {} reach {} using {}", safe(name.as_str()), c.shape, safe(&from.join(", ")), safe(c.acceptor().as_str()), safe(&c.uses.iter().map(|u| u.as_str()).collect::<Vec<_>>().join(", "))));
+    }
+    v
 }
 
 /// The difference of a plan against the keeper's verified head.
@@ -174,7 +217,7 @@ impl Difference {
     }
     /// Nothing changes but dates.
     pub fn is_unchanged(&self) -> bool {
-        self.gains.is_empty() && self.losses.is_empty() && self.newly_revoked.is_empty() && self.changes.is_empty()
+        self.gains.is_empty() && self.losses.is_empty() && self.newly_revoked.is_empty() && self.changes.is_empty() && self.first_topology.is_empty() && self.limits.is_none()
     }
 }
 
@@ -240,6 +283,13 @@ pub fn render(d: &Difference, number: u64, digest: &[u8; 32], timing: Timing) ->
         let offers: BTreeMap<[u8; 32], &str> = lines.iter().filter(|l| !l.opens).map(|l| (l.channel, l.holder_fp.as_str())).collect();
         lines.iter().filter(|l| l.opens || !opened.contains(&l.channel)).map(|l| sentence(gain, l, if l.opens { offers.get(&l.channel).copied() } else { None })).collect()
     };
+    if !d.first_topology.is_empty() {
+        out.push_str("THE TOPOLOGY THIS REVISION STARTS WITH:\n");
+        d.first_topology.iter().for_each(|x| out.push_str(&format!("  {x}\n")));
+    }
+    if let Some(l) = &d.limits {
+        out.push_str(&format!("Limits: {l}\n"));
+    }
     let g = sentences(true, &d.gains);
     if g.is_empty() {
         out.push_str("Gains access: nobody.\n");

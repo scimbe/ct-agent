@@ -101,11 +101,21 @@ pub struct Ctx<'a, P: Provider> {
     pub now: u64,
     /// Tests: the name of the step after which the process "dies".
     pub crash_at: Option<&'static str>,
+    /// The wall clock at the start of a long-running process and the monotonic clock then: the
+    /// wall clock may not move faster or slower than the monotonic one between two signings.
+    pub anchor: Option<(std::time::Instant, u64)>,
+    /// Where the owner key is read from when it is kept apart from the daily keys.
+    pub owner_keys: Option<&'a Store>,
 }
 
 impl<'a, P: Provider> Ctx<'a, P> {
     pub fn new(keys: &'a Store, scope: &str, p: &'a P) -> Self {
-        Ctx { keys, scope: scope.to_string(), p, now: now_secs(), crash_at: None }
+        Ctx { keys, scope: scope.to_string(), p, now: now_secs(), crash_at: None, anchor: None, owner_keys: None }
+    }
+    /// The owner key is in `store` (a separate medium) and not with the daily keys.
+    pub fn with_owner_keys(mut self, store: &'a Store) -> Self {
+        self.owner_keys = Some(store);
+        self
     }
     pub fn dir(&self) -> PathBuf {
         self.keys.root().join(&self.scope)
@@ -128,12 +138,44 @@ impl<'a, P: Provider> Ctx<'a, P> {
     }
     /// The owner key. Loaded by init, rebind, recovery, retire/erase and keep only.
     fn owner(&self) -> KResult<HybridSigningKey> {
-        self.hybrid(Role::Owner)
+        let store = self.owner_keys.unwrap_or(self.keys);
+        let k = store.load::<64>(&self.scope, Role::Owner).map_err(|e| match e {
+            KeyError::Missing { .. } if self.owner_keys.is_none() => KErr::Msg("the owner key is not on this machine (it is kept apart): give the place it is kept with --owner-keys-dir <dir>".into()),
+            e => KErr::Key(e),
+        })?;
+        Ok(HybridSigningKey::from_secret_bytes(k.expose()))
     }
     fn grant(&self) -> KResult<SigningKey> {
         let k = self.keys.load::<32>(&self.scope, Role::Grant)?;
         Ok(SigningKey::from_bytes(k.expose()))
     }
+}
+
+/// How far apart clocks may be before a keeper stops signing on its own: five minutes.
+const CLOCK_SKEW_SECS: u64 = 300;
+
+/// Before anything that carries a date is signed unattended: the clock must not be behind what
+/// was signed last, must not have jumped against the monotonic clock of this process, and must
+/// not differ from the time the server says (a hint: the server is not trusted, but a clock set
+/// forward that a provider could keep a future-dated proof from is what this is about).
+/// Nothing is signed on a difference; the owner is told and decides.
+fn check_clock<P: Provider>(ctx: &Ctx<'_, P>, s: &State, server: Option<u64>) -> KResult<()> {
+    let last = s.last_issued.max(s.lease_issued);
+    if ctx.now + CLOCK_SKEW_SECS < last {
+        return msg(format!("the clock is behind the last time this keeper signed something ({} s earlier): the clock may have been set back. Nothing was signed; set the clock right and run again", last - ctx.now));
+    }
+    if let Some((at, wall)) = ctx.anchor {
+        let expected = wall + at.elapsed().as_secs();
+        if ctx.now.abs_diff(expected) > CLOCK_SKEW_SECS {
+            return msg(format!("the clock moved by {} s against the monotonic clock while this keeper was running. Nothing was signed; look at the clock and restart the keeper", ctx.now.abs_diff(expected)));
+        }
+    }
+    if let Some(t) = server {
+        if ctx.now.abs_diff(t) > CLOCK_SKEW_SECS {
+            return msg(format!("this machine's clock differs by {} s from the time the server reports. Nothing was signed; a clock that is set forward would date proofs in the future. Set the clock right and run again", ctx.now.abs_diff(t)));
+        }
+    }
+    Ok(())
 }
 
 fn rnd32() -> [u8; 32] {
@@ -366,6 +408,7 @@ async fn sign_plan<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State, sp: &StoredPlan
     if s.number > 0 && (held.number != s.number || encode(&held.head) != s.head) {
         return msg(format!("the provider shows revision {} where this keeper signed {} last: not signing on top of a state that is not its own", held.number, s.number));
     }
+    check_clock(ctx, s, held.server_time)?;
     let shown = difference(s, &sp.plan, ctx.now)?;
     if hash_of_difference(&shown) != sp.shown {
         return msg("the difference is not the one that was shown: plan again");
@@ -482,8 +525,10 @@ async fn renew_lease_locked<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State, force:
     if !due {
         return Ok(());
     }
-    let lk = ctx.hybrid(Role::Lease)?;
     let id = topology_id(s)?;
+    let held = ctx.p.head(&id.0).await?;
+    check_clock(ctx, s, held.server_time)?;
+    let lk = ctx.hybrid(Role::Lease)?;
     let head = decode_32(&s.head).ok_or_else(|| KErr::Msg("head".into()))?;
     let body = Lease { meta: Meta::current(), topology: id, epoch: s.epoch, number: s.number, head, issued_at: ctx.now, valid_until: ctx.now + s.lease_secs };
     let signed = SignedLease::sign(&lk, body, rnd32());
@@ -623,6 +668,9 @@ pub async fn process_claims<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<ClaimRepor
     }
     let excess = s.refused.len().saturating_sub(32);
     s.refused.drain(..excess);
+    // Claims whose code ran out while they waited are not kept.
+    let live: Vec<String> = s.codes.iter().filter(|k| !k.used && k.expires > ctx.now).map(|k| k.tag.clone()).collect();
+    s.awaiting.retain(|a| live.contains(&a.code_tag));
     s.claim_cursor = top;
     s.save(&dir)?;
     // Only now is the cursor safe to acknowledge: a repeat of a claim finds its code used.
@@ -692,6 +740,12 @@ pub async fn confirm_as<P: Provider>(ctx: &Ctx<'_, P>, claim_id: i64, typed: &st
     guard_recovered(&s)?;
     need_backup(&s)?;
     let mut aw = s.awaiting.iter().find(|a| a.claim_id == claim_id).cloned().ok_or_else(|| KErr::Msg("no waiting claim with this id".into()))?;
+    match s.codes.iter().find(|k| k.tag == aw.code_tag) {
+        Some(k) if k.used => return msg("the code of this claim is used already: nothing was admitted"),
+        Some(k) if k.expires <= ctx.now => return msg("the code of this claim has expired: nothing was admitted; issue a new code"),
+        None => return msg("the code of this claim is not known any more: nothing was admitted"),
+        _ => {}
+    }
     if normalized(typed) != normalized(&aw.fingerprint) {
         return msg("the fingerprint is not the one of this claim: nothing was admitted");
     }
@@ -716,6 +770,12 @@ pub async fn confirm_as<P: Provider>(ctx: &Ctx<'_, P>, claim_id: i64, typed: &st
         plan.revoked.dedup();
         plan.repairs.push(Repair { node: aw.node.clone(), index: aw.index, old_holder: old.holder, new_holder: aw.holder.clone() });
         let (digest, text) = store_plan(&mut s, plan, ctx.now)?;
+        // The claim is handled: it leaves the list and its code is spent, whether or not the plan is
+        // approved afterwards.
+        s.awaiting.retain(|a| a.code_tag != aw.code_tag);
+        for k in s.codes.iter_mut().filter(|k| k.tag == aw.code_tag) {
+            k.used = true;
+        }
         s.save(&ctx.dir())?;
         return Ok(ConfirmOutcome::PlanStored { digest, text });
     }
@@ -787,24 +847,36 @@ async fn admit_claim<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State, aw: &Awaiting
 pub struct RunReport {
     pub claims: ClaimReport,
     pub alerts: Vec<String>,
+    /// Steps that failed; the others were still done.
+    pub errors: Vec<String>,
     pub renewed_admissions: bool,
 }
 
-/// One pass of the keeper. It never loads the owner key.
+/// One pass of the keeper. It never loads the owner key. The steps are separate: one that fails is
+/// reported in `errors` and does not stop the others (a claim that cannot be read must not keep a
+/// lease or the grants from being renewed). A state that cannot be read at all is an error.
 pub async fn run_once<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<RunReport> {
     let mut rep = RunReport::default();
     {
         let _l = ctx.lock()?;
         let mut s = State::load(&ctx.dir())?;
         if s.pending.is_some() {
-            publish_locked(ctx, &mut s).await?;
+            if let Err(e) = publish_locked(ctx, &mut s).await {
+                rep.errors.push(format!("publishing the stored revision: {e}"));
+            }
         }
         if s.recovered {
             rep.alerts.push("restored from a backup: the epoch must be raised with the owner key before anything is signed".into());
             return Ok(rep);
         }
         let id = topology_id(&s)?.0;
-        let held = ctx.p.head(&id).await?;
+        let held = match ctx.p.head(&id).await {
+            Ok(h) => h,
+            Err(e) => {
+                rep.errors.push(format!("asking the control plane for the head: {e}"));
+                return Ok(rep);
+            }
+        };
         if held.epoch > s.epoch {
             rep.alerts.push(format!("the provider holds epoch {} and this keeper has epoch {}: another keeper took over; this one stops", held.epoch, s.epoch));
             return Ok(rep);
@@ -816,25 +888,38 @@ pub async fn run_once<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<RunReport> {
         if let Some(t) = held.delete_after {
             rep.alerts.push(format!("a deletion of this topology is scheduled for {t} (asked for with the login alone); run `topology keep` to call it off"));
         }
-        renew_lease_locked(ctx, &mut s, false).await?;
+        if let Err(e) = renew_lease_locked(ctx, &mut s, false).await {
+            rep.errors.push(format!("renewing the freshness proof: {e}"));
+        }
     }
-    rep.claims = process_claims(ctx).await?;
+    match process_claims(ctx).await {
+        Ok(c) => rep.claims = c,
+        Err(e) => rep.errors.push(format!("reading the claims: {e}")),
+    }
     // Admissions that run out soon are renewed when nothing else changes.
     let _l = ctx.lock()?;
     let mut s = State::load(&ctx.dir())?;
     if s.number > 0 && s.pending.is_none() && !s.slots.is_empty() {
-        let soonest = soonest_expiry(&s, ctx.now)?;
-        if soonest.is_some_and(|e| e <= ctx.now + s.admission_secs / 3) {
-            let plan = base_plan(&s, PlanKind::Renewal);
-            let d = difference(&s, &plan, ctx.now)?;
-            if d.is_unchanged() {
-                let number = s.number + 1;
-                let sp = StoredPlan { digest: encode(&plan_digest(number, &s.head, &plan)), shown: hash_of_difference(&d), number, prev: s.head.clone(), plan };
-                sign_plan(ctx, &mut s, &sp).await?;
-                rep.renewed_admissions = true;
-            } else {
-                rep.alerts.push("admissions run out soon and the plan is not unchanged".into());
+        let step = async {
+            let soonest = soonest_expiry(&s, ctx.now)?;
+            if soonest.is_some_and(|e| e <= ctx.now + s.admission_secs / 3) {
+                let plan = base_plan(&s, PlanKind::Renewal);
+                let d = difference(&s, &plan, ctx.now)?;
+                if d.is_unchanged() {
+                    let number = s.number + 1;
+                    let sp = StoredPlan { digest: encode(&plan_digest(number, &s.head, &plan)), shown: hash_of_difference(&d), number, prev: s.head.clone(), plan };
+                    sign_plan(ctx, &mut s, &sp).await?;
+                    return Ok::<_, KErr>(Some(true));
+                }
+                return Ok(Some(false));
             }
+            Ok(None)
+        };
+        match step.await {
+            Ok(Some(true)) => rep.renewed_admissions = true,
+            Ok(Some(false)) => rep.alerts.push("admissions run out soon and the plan is not unchanged".into()),
+            Ok(None) => {}
+            Err(e) => rep.errors.push(format!("renewing the admissions: {e}")),
         }
     }
     Ok(rep)
@@ -865,8 +950,12 @@ pub async fn finish_recovery<P: Provider>(ctx: &Ctx<'_, P>, accept_loss: bool) -
             return msg(format!("the provider holds revision {} and the backup ends at {}: {} revision(s) made after the backup would be given up. Run again with --accept-loss only if that is what you want", held.number, s.number, held.number - s.number));
         }
         let st = chain_state(&s, ctx.now)?;
-        let epoch = held.epoch.max(s.epoch).max(s.highest_checkpoint.unwrap_or(0)) + 1;
-        let mut signer = CheckpointSigner::new(Some(held.epoch.max(s.highest_checkpoint.unwrap_or(0)).max(s.epoch.saturating_sub(1))));
+        // The new epoch comes from what this keeper knows: its own epoch (the backup's) and the
+        // highest checkpoint it signed. What the server's unsigned `head` says is not taken: an
+        // epoch rises only by a checkpoint the owner signed, and a number the server names could
+        // be made up. If the server holds a higher epoch it refuses this checkpoint below.
+        let epoch = s.epoch.max(s.highest_checkpoint.unwrap_or(0)) + 1;
+        let mut signer = CheckpointSigner::new(Some(s.highest_checkpoint.unwrap_or(0).max(s.epoch.saturating_sub(1))));
         let body = CheckpointBody {
             meta: Meta::current(),
             topology: id,
@@ -895,7 +984,12 @@ pub async fn finish_recovery<P: Provider>(ctx: &Ctx<'_, P>, accept_loss: bool) -
         ctx.crash("checkpoint_saved")?;
     }
     let cpb = decode(s.checkpoint.as_ref().ok_or_else(|| KErr::Msg("no checkpoint".into()))?).ok_or_else(|| KErr::Msg("checkpoint".into()))?;
-    ctx.p.put_checkpoint(&id.0, &cpb, &owner).await?;
+    if let Err(e) = ctx.p.put_checkpoint(&id.0, &cpb, &owner).await {
+        return match e {
+            PErr::Refused { .. } => msg(format!("the control plane refused the checkpoint for epoch {} ({e}). It may hold a higher epoch than the backup knows: another keeper may have taken over, or the backup is old. Nothing more was signed and the checkpoint is kept as it is; look at what the control plane holds before trying again", s.epoch)),
+            e => Err(e.into()),
+        };
+    }
     s.checkpoint_unsent = false;
     s.save(&dir)?;
     drop(_l);
@@ -933,6 +1027,34 @@ pub async fn erase<P: Provider>(ctx: &Ctx<'_, P>, login: &str) -> KResult<()> {
 pub fn status_line(dir: &Path) -> KResult<String> {
     let s = State::load(dir)?;
     Ok(format!("epoch {} revision {} machines {} waiting claims {} pending {} backup {}", s.epoch, s.number, s.slots.len(), s.awaiting.len(), s.pending.is_some(), if s.backup_verified { if s.backup_generation == Some(s.generation) { "current" } else { "older than the state" } } else { "none" }))
+}
+
+/// Where the owner key is, in words: on this machine next to the daily keys, or kept apart.
+pub fn owner_key_where(keys: &Store, scope: &str) -> String {
+    match keys.exists(scope, Role::Owner) {
+        Ok(true) => "owner key: ON THIS MACHINE next to the daily keys (and in every backup made here); `topology keeper owner-key export --to <dir> --remove-local` keeps it apart".into(),
+        Ok(false) => "owner key: not on this machine (kept apart); the steps that need it take --owner-keys-dir <dir>".into(),
+        Err(e) => format!("owner key: cannot be looked at ({e})"),
+    }
+}
+
+/// Keep the owner key apart: write it to `to` (another place, e.g. a removable medium), read it
+/// back from there and compare, and only then, if asked, remove it from this machine. The daily
+/// work needs no owner key; the few steps that do take `--owner-keys-dir`.
+pub fn export_owner_key(keys: &Store, scope: &str, to: &Store, remove_local: bool) -> KResult<String> {
+    let k = keys.load::<64>(scope, Role::Owner)?;
+    to.import(scope, Role::Owner, k.expose())?;
+    let back = to.load::<64>(scope, Role::Owner)?;
+    if back.expose() != k.expose() {
+        return msg("the key read back from the other place is not the key that was written: it was not removed here; do not rely on that copy");
+    }
+    let local = keys.path(scope, Role::Owner)?;
+    if remove_local {
+        std::fs::remove_file(&local).map_err(|e| KErr::Msg(format!("{}: {e}", local.display())))?;
+        Ok("the owner key was written to the other place, read back and found equal, and removed from this machine. Back up that place; a backup made here no longer holds the key.".into())
+    } else {
+        Ok("the owner key was written to the other place and read back: it is equal. It is still on this machine too; run again with --remove-local to remove it here.".into())
+    }
 }
 
 pub fn fingerprint_of(holder: &[u8; 32], noise: &[u8; 32], mlkem: &[u8], author: &[u8]) -> String {

@@ -140,7 +140,11 @@ async fn the_commands_in_order_out_of_order_without_a_terminal_and_without_a_net
 
     // The backup: a recovery code is made, shown once, and the file is tried.
     let bak = dir.path().join("keeper.ctbk");
+    // The recovery code is shown on a terminal; here there is none, so the command refuses and writes nothing.
     let r = run(&["topology", "backup"], &["--file", bak.to_str().unwrap()], None);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("terminal") && r.err.contains("--show-code") && !bak.exists() && !r.out.contains("RECOVERY CODE"), "{}", r.err);
+    let r = run(&["topology", "backup"], &["--file", bak.to_str().unwrap(), "--show-code"], None);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(r.out.contains("RECOVERY CODE") && r.out.contains("same disk"), "{}", r.out);
     let code = r.out.lines().find(|l| l.starts_with("    ") && l.trim().len() == 35).unwrap().trim().to_string();
@@ -382,7 +386,7 @@ async fn an_equal_label_waits_with_its_reason_a_refusal_is_said_and_codes_need_n
     let id = r.out.split_whitespace().nth(1).unwrap().to_string();
     let digest = line_after(&r.out, "first plan:").to_string();
     let bak = dir.path().join("k.ctbk");
-    assert_eq!(run(&["topology", "backup", "--file", bak.to_str().unwrap()]).code, 0);
+    assert_eq!(run(&["topology", "backup", "--file", bak.to_str().unwrap(), "--show-code"]).code, 0);
     assert_eq!(run(&["topology", "approve", &digest, "--confirm", &digest]).code, 0);
     assert_eq!(head_number(&cp.url, &id).await, Some(1));
 
@@ -431,4 +435,35 @@ async fn an_equal_label_waits_with_its_reason_a_refusal_is_said_and_codes_need_n
         assert_eq!(r.code, 0);
         assert!(r.out.contains("OPTIONS:") && r.out.contains("EXAMPLE:") && r.out.contains("--scope"), "{cmd}: {}", r.out);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_keeper_files_are_checked_before_the_login_or_anything_else_is_read() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let cp = start_cp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let keys = dir.path().join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let f1 = dir.path().join("t1.json");
+    std::fs::write(&f1, TOPO).unwrap();
+    // The scope directory is a link: init says so; it does not get as far as the login (none is given).
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&elsewhere, keys.join("s")).unwrap();
+    let args = ["topology", "init", "--url", &cp.url, "--file", f1.to_str().unwrap(), "--scope", "s", "--keys-dir", keys.to_str().unwrap()];
+    let r = agent(&home, &args, &[], None);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("link") && !r.err.contains("login"), "{}", r.err);
+    assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none(), "nothing was written through the link");
+    // The directory is open to others.
+    std::fs::remove_file(keys.join("s")).unwrap();
+    std::fs::create_dir(keys.join("s")).unwrap();
+    std::fs::set_permissions(keys.join("s"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = agent(&home, &args, &[], None);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("permissions") && !r.err.contains("login"), "{}", r.err);
 }

@@ -310,7 +310,7 @@ fn euid() -> u32 {
 }
 
 /// What a state directory of ours must look like: a real directory (not a link), ours, `0700`.
-fn check_dir(path: &Path) -> Result<(), KeyError> {
+pub(crate) fn check_dir(path: &Path) -> Result<(), KeyError> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
     if meta.file_type().is_symlink() {
         return Err(KeyError::Symlink { path: path.to_path_buf() });
@@ -334,7 +334,7 @@ fn check_dir(path: &Path) -> Result<(), KeyError> {
 
 /// Open `path` read-only without following a link, and check the *open file*, not the name:
 /// there is no gap between the check and the read for a swap to slip into.
-fn open_key(path: &Path) -> Result<std::fs::File, KeyError> {
+pub(crate) fn open_key(path: &Path) -> Result<std::fs::File, KeyError> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]

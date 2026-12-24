@@ -225,6 +225,9 @@ pub enum StateError {
     Busy(PathBuf),
     Damaged(PathBuf, String),
     Io(PathBuf, std::io::Error),
+    /// A file or directory of the keeper that is not what it must be (a link, not ours, open to
+    /// group or others): refused before anything is read from or written to it.
+    Unsafe(String),
 }
 
 impl std::fmt::Display for StateError {
@@ -234,11 +237,29 @@ impl std::fmt::Display for StateError {
             StateError::Busy(p) => write!(f, "{}: another keeper command holds the lock", p.display()),
             StateError::Damaged(p, why) => write!(f, "{}: the keeper state is damaged ({why}); it was left as it is; restore from the backup", p.display()),
             StateError::Io(p, e) => write!(f, "{}: {e}", p.display()),
+            StateError::Unsafe(m) => write!(f, "{m}"),
         }
     }
 }
 
 impl std::error::Error for StateError {}
+
+impl From<crate::topology::keys::KeyError> for StateError {
+    fn from(e: crate::topology::keys::KeyError) -> Self {
+        StateError::Unsafe(e.to_string())
+    }
+}
+
+/// The directory of a scope and the one above it must be real directories of ours, closed to
+/// group and others: the same rule the key files are held to. Nothing that does not exist yet.
+pub fn check_state_dirs(dir: &Path) -> Result<(), StateError> {
+    for d in [dir.parent(), Some(dir)].into_iter().flatten() {
+        if std::fs::symlink_metadata(d).is_ok() {
+            crate::topology::keys::check_dir(d)?;
+        }
+    }
+    Ok(())
+}
 
 /// The lock of one keeper scope. Held for the whole of a command that may sign.
 pub struct Lock {
@@ -250,9 +271,28 @@ pub fn scope_dir(root: &Path, scope: &str) -> PathBuf {
 }
 
 pub fn take_lock(dir: &Path, wait: std::time::Duration) -> Result<Lock, StateError> {
+    check_state_dirs(dir)?;
     create_private_dir_all(dir).map_err(|e| StateError::Io(dir.to_path_buf(), e))?;
+    check_state_dirs(dir)?;
     let path = dir.join("keeper.lock");
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| StateError::Io(path.clone(), e))?;
+    // Created closed to others and without following a link; then opened again through the same
+    // checks the key files get (a link, a file of someone else, a loose mode are refused).
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&path) {
+            Ok(_) => {}
+            // A link at the path: the checked open below says so.
+            Err(_) if std::fs::symlink_metadata(&path).is_ok() => {}
+            Err(e) => return Err(StateError::Io(path.clone(), e)),
+        }
+    }
+    let file = crate::topology::keys::open_key(&path)?;
     let start = std::time::Instant::now();
     loop {
         #[cfg(unix)]
@@ -288,7 +328,14 @@ impl State {
 
     pub fn load(dir: &Path) -> Result<State, StateError> {
         let p = Self::path(dir);
-        let bytes = std::fs::read(&p).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { StateError::Missing(p.clone()) } else { StateError::Io(p.clone(), e) })?;
+        check_state_dirs(dir)?;
+        let mut file = match crate::topology::keys::open_key(&p) {
+            Ok(f) => f,
+            Err(crate::topology::keys::KeyError::Missing { .. }) => return Err(StateError::Missing(p.clone())),
+            Err(e) => return Err(e.into()),
+        };
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| StateError::Io(p.clone(), e))?;
         let s: State = serde_json::from_slice(&bytes).map_err(|e| StateError::Damaged(p.clone(), e.to_string()))?;
         if s.format != FORMAT {
             return Err(StateError::Damaged(p, format!("format {} is not the one this build reads ({FORMAT})", s.format)));
@@ -298,6 +345,7 @@ impl State {
 
     /// Replace the file atomically and durably. Every change of the state goes through here.
     pub fn save(&mut self, dir: &Path) -> Result<(), StateError> {
+        check_state_dirs(dir)?;
         self.generation += 1;
         let p = Self::path(dir);
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| StateError::Damaged(Self::path(dir), e.to_string()))?;
