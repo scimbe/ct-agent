@@ -346,7 +346,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
         },
         "keeper" => match word {
             Some("recover") => {
-                let n = finish_recovery(&ctx, o.flags.iter().any(|f| f == "--accept-loss")).await?;
+                let n = finish_recovery_opts(&ctx, o.flags.iter().any(|f| f == "--accept-loss"), o.flags.iter().any(|f| f == "--ignore-head-epoch")).await?;
                 println!("epoch raised; revision {n} signed and published.");
             }
             Some("keep") => {
@@ -466,7 +466,7 @@ pub fn help_text(group: Group, name: &str) -> Option<String> {
             "ct-agent topology backup --file /media/usb/keeper.ctbk",
         ),
         "keeper" => (
-            "  --once              one pass, then stop (default: repeat, every minute or a quarter of the freshness lease if that is shorter)\n                      The freshness proof is renewed when half of the lease is left (a 120 second lease: about every 60 seconds).\n                      The grants of all machines are renewed together when a third of the grant lifetime is left for the soonest one (120 seconds: about every 40 seconds).\n  status              one line about the state\n  recover             finish a restore: raise the epoch with the owner key\n  keep                call off a scheduled deletion\n  owner-key           say where the owner key is\n  owner-key export --to <dir> [--remove-local]\n                      write the owner key to another place, read it back, and remove it here\n",
+            "  --once              one pass, then stop (default: repeat, every minute or a quarter of the freshness lease if that is shorter)\n                      The freshness proof is renewed when half of the lease is left (a 120 second lease: about every 60 seconds).\n                      The grants of all machines are renewed together when a third of the grant lifetime is left for the soonest one (120 seconds: about every 40 seconds).\n  status              one line about the state\n  recover             finish a restore: raise the epoch with the owner key\n                      --accept-loss: give up revisions made after the backup\n                      --ignore-head-epoch: do not stop for an epoch named without proof (the control plane still decides; a refused checkpoint is not kept)\n  keep                call off a scheduled deletion\n  owner-key           say where the owner key is\n  owner-key export --to <dir> [--remove-local]\n                      write the owner key to another place, read it back, and remove it here\n",
             "ct-agent topology keeper --once",
         ),
         _ => return None,

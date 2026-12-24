@@ -191,9 +191,10 @@ fn check_clock<P: Provider>(ctx: &Ctx<'_, P>, s: &State, server: Option<u64>) ->
     Ok(())
 }
 
-/// The first epoch a recovery may use at `now`: one per minute since 2026-01-01 (0 before that).
+/// The lowest epoch a recovery picks at `now`: the minutes since 2026-01-01 (0 before that)
+/// shifted left by 16 bits. A recovery adds 16 random bits to it.
 pub fn epoch_floor(now: u64) -> u64 {
-    now.saturating_sub(1_767_225_600) / 60
+    (now.saturating_sub(1_767_225_600) / 60) << 16
 }
 
 fn rnd32() -> [u8; 32] {
@@ -1006,6 +1007,14 @@ fn soonest_expiry(s: &State, now: u64) -> KResult<Option<u64>> {
 /// the daily keys valid for the new epoch, and publish. The old machine's keys of the lower
 /// epoch are refused from here on by every reader that took the checkpoint.
 pub async fn finish_recovery<P: Provider>(ctx: &Ctx<'_, P>, accept_loss: bool) -> KResult<u64> {
+    finish_recovery_opts(ctx, accept_loss, false).await
+}
+
+/// As [`finish_recovery`]. With `ignore_head_epoch` the epoch the provider names in `head` (which is
+/// not signed and which the provider can overstate) does not stop the recovery: the keeper signs
+/// above what it can prove and the control plane decides. If it really holds a higher epoch it
+/// refuses, and nothing of the refused checkpoint is kept.
+pub async fn finish_recovery_opts<P: Provider>(ctx: &Ctx<'_, P>, accept_loss: bool, ignore_head_epoch: bool) -> KResult<u64> {
     let _l = ctx.lock()?;
     let dir = ctx.dir();
     let mut s = State::load(&dir)?;
@@ -1030,21 +1039,26 @@ pub async fn finish_recovery<P: Provider>(ctx: &Ctx<'_, P>, accept_loss: bool) -
         let mut known = s.epoch.max(s.highest_checkpoint.unwrap_or(0));
         let stored = ctx.p.stored_checkpoint(&id.0, known, &owner).await?;
         let proven = stored.and_then(|b| CheckpointBundle::decode(&b).ok()).and_then(|b| ct_topology::revision::apply_checkpoint_with(&st, &b, ctx.now, u64::MAX).ok().map(|_| b.checkpoint.body.epoch));
-        if held.epoch > known {
+        if held.epoch > known && !ignore_head_epoch {
             match proven {
                 Some(e) if e >= held.epoch => {}
-                Some(e) => return msg(format!("the provider says it holds epoch {} but the newest checkpoint it can show with your signature is epoch {e}: the number is not proven. Nothing was signed", held.epoch)),
-                None => return msg(format!("the provider says it holds epoch {} but shows no checkpoint signed with your owner key for it: the number is not proven. Nothing was signed", held.epoch)),
+                Some(e) => return msg(format!("the provider says it holds epoch {} but the newest checkpoint it can show with your signature is epoch {e}: the number is not proven. Nothing was signed. What you can do: use another provider, or run again with --ignore-head-epoch (the control plane then decides; a refusal keeps nothing)", held.epoch)),
+                None => return msg(format!("the provider says it holds epoch {} but shows no checkpoint signed with your owner key for it: the number is not proven. Nothing was signed. A provider can name an epoch that does not exist; this stops the recovery for as long as it does. What you can do: use another provider (another control plane address), or run again with --ignore-head-epoch, which signs above what can be proven and lets the control plane decide: if it does hold a higher epoch it refuses, and nothing of the refused checkpoint is kept", held.epoch)),
             }
         }
         if let Some(e) = proven {
             known = known.max(e);
         }
         // A provider can withhold the checkpoint it holds, and then asking proves nothing. The epoch
-        // is therefore also never below a floor that rises with time (one step per minute since a
-        // fixed date): a recovery in another minute than the last one cannot reuse its epoch, whatever
-        // the provider shows. Epochs only rise and a checkpoint may jump (ADR-0029 D11).
-        let epoch = (known + 1).max(epoch_floor(ctx.now));
+        // is therefore also never below a floor that rises with time (minutes since a fixed date,
+        // shifted left by 16 bits) plus 16 random bits. What holds: two recoveries from stale copies
+        // pick the same epoch only if they fall in about the same minute (clocks may differ by up
+        // to 5 minutes) AND draw the same 16 random bits, a chance of about 1 in 65536 per pair; it
+        // is not impossible. An honest control plane refuses a repeated epoch in any case. Epochs
+        // only rise and a checkpoint may jump (ADR-0029 D11); the number range (u64) is far from used.
+        let mut r = [0u8; 2];
+        OsRng.fill_bytes(&mut r);
+        let epoch = (known + 1).max(epoch_floor(ctx.now) | u16::from_le_bytes(r) as u64);
         let before = s.clone();
         let mut signer = CheckpointSigner::new(Some(epoch - 1));
         let body = CheckpointBody {
@@ -1082,11 +1096,19 @@ pub async fn finish_recovery<P: Provider>(ctx: &Ctx<'_, P>, accept_loss: bool) -
                 // A refused checkpoint is not kept: the recovery goes back to where it started, only
                 // remembering the epoch it signed (never signed twice), so it can be run again.
                 let signed = s.epoch;
-                if let Some(mut b) = s.recovery_before.take() {
+                let restored = if let Some(mut b) = s.recovery_before.take() {
                     b.highest_checkpoint = Some(b.highest_checkpoint.unwrap_or(0).max(signed));
                     b.save(&dir)?;
+                    true
+                } else {
+                    false
+                };
+                let may = "The provider may keep the refused checkpoint: it is signed with your owner key and lists the machines and revoked keys of the backup, which may be older than what the provider holds. The next checkpoint has a higher epoch and replaces it for every reader that receives it; a reader the provider keeps it from stays on what it has.";
+                if restored {
+                    msg(format!("the control plane refused the checkpoint for epoch {signed} ({e}). It may hold a higher epoch than the backup knows: another keeper may have taken over, or the backup is old. The refused checkpoint was not kept here; the recovery is where it was and can be run again (it will use a higher epoch). {may} Look at what the control plane holds first"))
+                } else {
+                    msg(format!("the control plane refused the checkpoint for epoch {signed} ({e}). This state file was written before refused checkpoints could be put back, so the checkpoint IS kept here as it is and was not discarded: do not run recover again on it. Restore the backup onto a fresh scope (--scope) and run recover there; it will use a higher epoch. {may}"))
                 }
-                msg(format!("the control plane refused the checkpoint for epoch {signed} ({e}). It may hold a higher epoch than the backup knows: another keeper may have taken over, or the backup is old. The refused checkpoint was not kept; the recovery is where it was and can be run again (it will use a higher epoch). Look at what the control plane holds first"))
             }
             e => Err(e.into()),
         };
