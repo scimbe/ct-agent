@@ -182,3 +182,60 @@ mod imp {
 
 #[cfg(unix)]
 pub use imp::*;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn the_secrets_parser_is_strict() {
+        assert!(parse_secrets(b"CT_CHANNEL_GRANT=ab\nCT_CHANNEL_NOISE_KEY=cd\n").is_ok());
+        assert!(parse_secrets(b"PATH=/bin\n").is_err(), "a name outside the list");
+        assert!(parse_secrets(b"CT_CHANNEL_GRANT=a\nCT_CHANNEL_GRANT=b\n").is_err(), "twice");
+        assert!(parse_secrets(b"CT_CHANNEL_GRANT\n").is_err(), "no =");
+        assert!(parse_secrets(&vec![b'a'; MAX_SECRETS + 1]).is_err(), "too long");
+        assert!(parse_secrets(&[0xff, 0xfe]).is_err(), "not text");
+    }
+
+    #[test]
+    fn the_pipe_refuses_what_it_does_not_carry() {
+        let v = Zeroizing::new("x".to_string());
+        assert!(secrets_pipe(&[("LD_PRELOAD", &v)]).is_err());
+        let nl = Zeroizing::new("a\nb".to_string());
+        assert!(secrets_pipe(&[("CT_CHANNEL_GRANT", &nl)]).is_err());
+        let big = Zeroizing::new("a".repeat(MAX_SECRETS));
+        assert!(secrets_pipe(&[("CT_CHANNEL_GRANT", &big)]).is_err());
+    }
+
+    /// The test binary, started again as a channel process stand-in. Only does anything when
+    /// the variable is set; as an ordinary test it passes at once.
+    #[test]
+    fn helper_a_process_that_watches_its_lifeline() {
+        if std::env::var_os("CT_TEST_LIFELINE_HELPER").is_none() {
+            return;
+        }
+        let fd: i32 = std::env::var(ENV_LIFELINE).unwrap().parse().unwrap();
+        assert!(watch(fd));
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    /// Acceptance: the children end with the parent, also when the parent is killed (here: the
+    /// parent's end of the lifeline is closed, which is all a kill does to it).
+    #[tokio::test]
+    async fn a_child_ends_with_exit_71_when_the_node_end_of_the_lifeline_closes() {
+        let life = crate::topology::node::lifeline::Lifeline::new().unwrap();
+        let empty = Zeroizing::new(String::new());
+        let secrets = secrets_pipe(&[("CT_CHANNEL_GRANT", &empty)]).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.args(["--exact", "topology::node::lifeline::tests::helper_a_process_that_watches_its_lifeline", "--nocapture", "--test-threads=1"]).env("CT_TEST_LIFELINE_HELPER", "1").kill_on_drop(true);
+        attach(&mut cmd, life.reader(), &secrets);
+        let mut child = cmd.spawn().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        assert!(child.try_wait().unwrap().is_none(), "the child lives while the node does");
+        drop(life);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await.expect("the child ended with the node").unwrap();
+        assert_eq!(status.code(), Some(EXIT_PARENT_GONE));
+    }
+}

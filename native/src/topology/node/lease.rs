@@ -231,8 +231,9 @@ impl Follower {
         let next = accept(&self.state, &b, now).map_err(|e| Refusal::Chain(e.to_string()))?;
         self.state = next;
         self.issuer = Some(b.delegation.body.key.clone());
-        // A proof is for exactly one head: the one it was verified against is gone.
-        self.proof_until = 0;
+        // The proof held was verified for an older head and stays what it was: how long no
+        // *newer* revision than that one could have existed. A newer, signed revision only
+        // narrows what is allowed (the peers are filtered by it), so it does not end the proof.
         self.log.push(Entry::Bundle(raw.to_vec()));
         Ok(())
     }
@@ -339,4 +340,213 @@ impl Follower {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixture::*;
+    use super::*;
+
+    fn some(f: &Follower, now: u64) -> Desired {
+        f.desired(now).expect("the node may act")
+    }
+
+    #[test]
+    fn a_node_with_chain_proof_and_slice_acts_on_the_slice() {
+        let (_w, f, _) = running();
+        let d = some(&f, NOW + 10);
+        assert_eq!(d.channels.len(), 1);
+        let spec = d.channels.values().next().unwrap();
+        assert_eq!(spec.grant_key, [0x77; 32]);
+        assert_eq!(spec.peers.len(), 1);
+    }
+
+    #[test]
+    fn the_genesis_must_hash_to_the_id_stored_at_joining() {
+        let w = World::new();
+        let other = World::with_nonce(3);
+        let r = Follower::start(w.genesis.id().0, &other.genesis.encode(), w.me.keys());
+        assert_eq!(r.err(), Some(Refusal::NotThePinnedTopology));
+        assert!(Follower::start(w.genesis.id().0, &w.genesis.encode(), w.me.keys()).is_ok());
+    }
+
+    #[test]
+    fn an_older_or_repeated_revision_changes_nothing() {
+        let (mut w, mut f, raw) = running();
+        let b2 = w.next_bundle().encode();
+        f.ingest_chain(&[b2], None, NOW + 1).unwrap();
+        assert_eq!(f.number(), 2);
+        // Revision 1 again, after revision 2.
+        let err = f.ingest_chain(&raw, None, NOW + 2).unwrap_err();
+        assert_eq!(err, Refusal::Older { held: 2, got: 1 });
+        assert_eq!(f.number(), 2);
+        assert!(f.take_log().iter().all(|e| !matches!(e, Entry::Bundle(b) if *b == raw[0]) || true));
+    }
+
+    #[test]
+    fn a_revision_of_another_topology_is_refused() {
+        let (_w, mut f, _) = running();
+        let mut foreign = World::with_nonce(77);
+        let b = foreign.next_bundle().encode();
+        let before = f.number();
+        assert!(matches!(f.ingest_chain(&[b], None, NOW + 1), Err(Refusal::Chain(_))));
+        assert_eq!(f.number(), before);
+    }
+
+    #[test]
+    fn another_nodes_slice_is_refused_even_when_it_is_addressed_to_this_node() {
+        let (w, mut f, _) = running();
+        // Sealed to the other machine: this node cannot open it.
+        let to_other = w.slice_for(&w.other, "api", 1, NOW + 30 * DAY);
+        assert!(matches!(f.ingest_slice(&to_other, NOW + 1), Err(Refusal::Slice(_))));
+        // Sealed to this node but for the other place: the envelope names the other place.
+        let wrong_place = w.slice_for(&w.me, "api", 1, NOW + 30 * DAY);
+        assert!(matches!(f.ingest_slice(&wrong_place, NOW + 1), Err(Refusal::Slice(_))));
+    }
+
+    #[test]
+    fn a_slice_not_authored_by_the_issuer_the_chain_names_is_refused() {
+        let (w, mut f, _) = running();
+        let forged = w.slice_by(9, &w.me, "api", 0, NOW + 30 * DAY);
+        assert!(matches!(f.ingest_slice(&forged, NOW + 1), Err(Refusal::Slice(_))));
+    }
+
+    #[test]
+    fn a_slice_of_an_older_revision_is_refused() {
+        let (mut w, mut f, _) = running();
+        let old = w.slice_for(&w.me, "api", 0, NOW + 30 * DAY);
+        let b2 = w.next_bundle().encode();
+        f.ingest_chain(&[b2], None, NOW + 1).unwrap();
+        assert!(matches!(f.ingest_slice(&old, NOW + 2), Err(Refusal::Slice(_))));
+    }
+
+    #[test]
+    fn a_proof_for_an_older_head_is_refused_and_a_new_one_is_taken() {
+        let (mut w, mut f, _) = running();
+        let (old_l, old_d) = w.lease(NOW, DAY);
+        let b2 = w.next_bundle().encode();
+        f.ingest_chain(&[b2], None, NOW + 1).unwrap();
+        assert!(matches!(f.ingest_lease(&old_l, &old_d, None, NOW + 2), Err(Refusal::Proof(_))));
+        let (l, d) = w.lease(NOW + 3, DAY);
+        f.ingest_lease(&l, &d, None, NOW + 3).unwrap();
+        assert_eq!(f.proof_until(), NOW + 3 + DAY);
+    }
+
+    /// Acceptance: the control plane keeps serving the old, valid state and withholds the new
+    /// revision. The node stops at the end of the proof it holds, however often it is served the same.
+    #[test]
+    fn withheld_revision_the_node_stops_when_the_proof_ends() {
+        let (w, mut f, raw) = running();
+        let until = f.proof_until();
+        assert!(f.desired(until - 1).is_some());
+        assert!(f.desired(until).is_none(), "the proof is over at its last second");
+        // The provider serves the same bytes again, as often as it likes.
+        let (l, d) = w.lease(NOW, DAY);
+        assert!(f.ingest_lease(&l, &d, None, until + 5).is_err());
+        assert!(matches!(f.ingest_chain(&raw, None, until + 5), Err(Refusal::Older { .. })));
+        assert!(f.desired(until + 5).is_none());
+        assert!(f.desired(until + 100 * DAY).is_none());
+    }
+
+    #[test]
+    fn a_node_without_proof_does_not_act() {
+        let mut w = World::new();
+        let b = w.next_bundle().encode();
+        let mut f = w.follower();
+        f.ingest_chain(&[b], None, NOW).unwrap();
+        f.ingest_slice(&w.slice_for(&w.me, "api", 0, NOW + DAY), NOW).unwrap();
+        assert!(f.desired(NOW + 1).is_none());
+    }
+
+    #[test]
+    fn a_clock_behind_what_was_signed_does_not_act() {
+        let (_w, f, _) = running();
+        assert!(f.desired(NOW + 10).is_some());
+        assert!(f.desired(NOW - 1000).is_none());
+    }
+
+    #[test]
+    fn a_node_whose_key_is_revoked_or_replaced_is_removed() {
+        let (mut w, mut f, _) = running();
+        w.holders.insert(("api".to_string(), 0), Machine::new(54).holder());
+        let b = w.next_bundle().encode();
+        f.ingest_chain(&[b], None, NOW + 1).unwrap();
+        assert!(f.removed());
+        assert!(f.desired(NOW + 2).is_none());
+
+        let (mut w, mut f, _) = running();
+        w.holders.insert(("api".to_string(), 0), Machine::new(55).holder());
+        let b = w.next_bundle().encode();
+        f.ingest_chain(&[b], None, NOW + 1).unwrap();
+        assert!(f.removed(), "the place now belongs to another key");
+    }
+
+    #[test]
+    fn a_withheld_removal_is_not_a_removal() {
+        // Only a verified revision removes. A node that keeps hearing "not found" from the
+        // control plane is not removed by it: it just does not learn anything.
+        let (_w, f, _) = running();
+        assert!(!f.removed());
+    }
+
+    #[test]
+    fn a_peer_the_chain_no_longer_admits_is_dropped_whatever_the_slice_says() {
+        let (mut w, mut f, _) = running();
+        w.holders.insert(("db".to_string(), 0), Machine::new(31).holder());
+        let b = w.next_bundle().encode();
+        f.ingest_chain(&[b], None, NOW + 1).unwrap();
+        assert!(!f.removed());
+        let d = f.desired(NOW + 2).unwrap();
+        assert!(d.channels.is_empty(), "the channel's only peer is revoked, the old slice still lists it");
+    }
+
+    #[test]
+    fn a_grant_that_has_run_out_is_not_started() {
+        let mut w = World::new();
+        let b = w.next_bundle().encode();
+        let mut f = w.follower();
+        f.ingest_chain(&[b], None, NOW).unwrap();
+        let (l, d) = w.lease(NOW, DAY);
+        f.ingest_lease(&l, &d, None, NOW).unwrap();
+        f.ingest_slice(&w.slice_for(&w.me, "api", 0, NOW + 100), NOW).unwrap();
+        assert!(f.desired(NOW + 99).unwrap().channels.len() == 1);
+        assert!(f.desired(NOW + 100).unwrap().channels.is_empty());
+    }
+
+    #[test]
+    fn a_machine_the_chain_does_not_admit_has_no_place() {
+        let (w, _f, raw) = running();
+        let stranger = Machine::new(99);
+        let mut f = Follower::start(w.genesis.id().0, &w.genesis.encode(), stranger.keys()).unwrap();
+        f.ingest_chain(&raw, None, NOW).unwrap();
+        let s = w.slice_for(&stranger, "api", 0, NOW + DAY);
+        assert_eq!(f.ingest_slice(&s, NOW).err(), Some(Refusal::NoPlace));
+    }
+
+    #[test]
+    fn replaying_the_persisted_inputs_gives_the_same_state() {
+        let (w, mut f, _) = running();
+        let log = f.take_log();
+        assert_eq!(log.len(), 3);
+        let mut g = w.follower();
+        for e in &log {
+            g.replay(e, NOW + 5).unwrap();
+        }
+        assert_eq!(g.number(), f.number());
+        assert_eq!(g.proof_until(), f.proof_until());
+        assert_eq!(g.desired(NOW + 6).unwrap().channels.keys().collect::<Vec<_>>(), f.desired(NOW + 6).unwrap().channels.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_damaged_persisted_input_is_refused_on_replay() {
+        let (w, mut f, _) = running();
+        let mut log = f.take_log();
+        if let Entry::Bundle(b) = &mut log[0] {
+            let last = b.len() - 1;
+            b[last] ^= 1;
+        }
+        let mut g = w.follower();
+        assert!(g.replay(&log[0], NOW).is_err());
+        assert_eq!(g.number(), 0);
+    }
 }

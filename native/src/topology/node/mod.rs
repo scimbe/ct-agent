@@ -19,6 +19,10 @@ pub mod child_entry;
 pub mod cleanup;
 pub mod config;
 pub mod engine;
+#[cfg(test)]
+mod fixture;
+#[cfg(all(test, unix))]
+mod model_tests;
 pub mod lease;
 pub mod reconcile;
 pub mod source;
@@ -109,6 +113,12 @@ mod run_main {
                 return 1;
             }
         };
+        let dir = Dir::new(store.root().join(&scope).join("node"));
+        if super::cleanup::is_partial(&dir, &store, &scope) {
+            let r = super::cleanup::finish_partial(&dir, &store, &scope);
+            eprintln!("ct-agent node run: an earlier removal of this machine was interrupted; it is finished now ({} files removed).", r.removed.len());
+            return 0;
+        }
         let bundle = match store.load_node(&scope) {
             Ok(b) => b,
             Err(e) => {
@@ -117,7 +127,6 @@ mod run_main {
             }
         };
         let keys = OwnKeys::from_bundle(&bundle);
-        let dir = Dir::new(store.root().join(&scope).join("node"));
         if let Err(e) = dir.ensure() {
             eprintln!("ct-agent node run: {e}");
             return 1;

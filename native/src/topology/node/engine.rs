@@ -167,6 +167,7 @@ pub struct Engine<S: ChainSource, R: Runner> {
 
 impl<S: ChainSource, R: Runner> Engine<S, R> {
     /// Build the follower from the pinned data and replay the log through it.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(dir: Dir, store: Store, scope: &str, keys: OwnKeys, source: S, runner: R, timing: Timing, fault: Arc<dyn Fault>, now: u64) -> Result<Self, EngineError> {
         let pinned = dir.load_pinned()?;
         let id = decode32(&pinned.topology).ok_or_else(|| EngineError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "node.json: topology is not 64 hex")))?;
@@ -314,8 +315,9 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
             self.fault.point("stop")?;
             self.runner.stop(&id).await;
         }
-        self.fault.point("cleanup")?;
-        Ok(Exit::Removed(cleanup::cleanup(&self.dir, &self.store, &self.scope)))
+        let fault = self.fault.clone();
+        let report = cleanup::cleanup_with(&self.dir, &self.store, &self.scope, &mut |at| fault.point(at))?;
+        Ok(Exit::Removed(report))
     }
 
     /// Run until `stop` resolves or a verified revision removes this node.
@@ -371,7 +373,7 @@ pub fn decode32(s: &str) -> Option<[u8; 32]> {
 
 /// Hex to bytes.
 pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 || !s.is_ascii() {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()

@@ -49,22 +49,52 @@ fn shred_remove(path: &Path, report: &mut Report) {
 }
 
 /// Remove this node's keys and state for one topology. Stop the processes first.
+///
+/// The order is the order of a safe restart: what a running node needs goes first (the key
+/// files of the channel processes, the peers, the locks, the log), the node's own key after
+/// them, and `node.json` last. A kill at any point leaves a state from which this function,
+/// called again, finishes the job ([`finish_partial`]).
 pub fn cleanup(dir: &Dir, store: &Store, scope: &str) -> Report {
+    cleanup_with(dir, store, scope, &mut |_| Ok::<(), std::convert::Infallible>(())).unwrap_or_default()
+}
+
+/// As [`cleanup`], with a hook called before each removal (the node's fault points).
+pub fn cleanup_with<E>(dir: &Dir, store: &Store, scope: &str, before: &mut dyn FnMut(&'static str) -> Result<(), E>) -> Result<Report, E> {
     let mut report = Report::default();
-    if let Ok(path) = store.path(scope, Role::Node) {
-        shred_remove(&path, &mut report);
-    }
-    for name in ["mesh.key", "chain.log", "node.json"] {
-        shred_remove(&dir.root().join(name), &mut report);
-    }
+    before("cleanup:mesh-key")?;
+    shred_remove(&dir.mesh_key_path(), &mut report);
     for sub in ["ch", "locks"] {
         if let Ok(rd) = fs::read_dir(dir.root().join(sub)) {
-            for e in rd.flatten() {
-                shred_remove(&e.path(), &mut report);
+            let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for p in paths {
+                before("cleanup:file")?;
+                shred_remove(&p, &mut report);
             }
         }
     }
-    report
+    before("cleanup:log")?;
+    shred_remove(&dir.log_path(), &mut report);
+    before("cleanup:node-key")?;
+    if let Ok(path) = store.path(scope, Role::Node) {
+        shred_remove(&path, &mut report);
+    }
+    before("cleanup:pinned")?;
+    shred_remove(&dir.pinned_path(), &mut report);
+    Ok(report)
+}
+
+/// A node that was killed in the middle of [`cleanup`] has no key, or no `node.json`, but may
+/// still have the rest. True if `dir` is in such a state (it has files, and no key).
+pub fn is_partial(dir: &Dir, store: &Store, scope: &str) -> bool {
+    let key = store.exists(scope, Role::Node).unwrap_or(false);
+    let any = dir.pinned_path().exists() || dir.log_path().exists() || dir.mesh_key_path().exists();
+    !key && any
+}
+
+/// Finish what a killed [`cleanup`] began.
+pub fn finish_partial(dir: &Dir, store: &Store, scope: &str) -> Report {
+    cleanup(dir, store, scope)
 }
 
 #[cfg(test)]

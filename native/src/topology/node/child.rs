@@ -269,3 +269,117 @@ impl Runner for ProcRunner {
         super::orphans::reap(&self.dir).await
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn job(script: &str, secrets: Vec<(&'static str, &str)>, pace: Pace) -> ChildJob {
+        ChildJob {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script.into()],
+            env: vec![("CT_CHANNEL_ROLE".into(), "initiate".into())],
+            secrets: Arc::new(secrets.into_iter().map(|(n, v)| (n, Zeroizing::new(v.to_string()))).collect()),
+            lock_path: PathBuf::from("/nonexistent"),
+            pace,
+        }
+    }
+
+    fn fast() -> Pace {
+        Pace { base: Duration::from_millis(20), max: Duration::from_millis(160), healthy: Duration::from_secs(30) }
+    }
+
+    /// Run until the child task ends by itself or `ms` pass; then stop it.
+    async fn observe(job: ChildJob, ms: u64) -> (Option<ChildEnd>, Vec<Instant>) {
+        let life = Arc::new(Lifeline::new().unwrap());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut task = tokio::spawn(run_child(job, life, stop_rx, Some(tx)));
+        let ended = tokio::select! {
+            r = &mut task => Some(r.unwrap()),
+            _ = tokio::time::sleep(Duration::from_millis(ms)) => None,
+        };
+        let end = match ended {
+            Some(e) => Some(e),
+            None => {
+                stop_tx.send(true).unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(8), &mut task).await;
+                None
+            }
+        };
+        let mut at = Vec::new();
+        while let Ok(i) = rx.try_recv() {
+            at.push(i);
+        }
+        (end, at)
+    }
+
+    #[tokio::test]
+    async fn secrets_arrive_through_the_pipe_and_never_through_argv_or_the_starting_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("seen");
+        let secret = "5ec7e7-value-that-must-not-leak";
+        std::env::set_var("CT_TEST_PARENT_CANARY", "canary-in-the-parents-environment");
+        // The child writes its environment and what it reads from fd 4 to files.
+        let script = format!("env > {o}.env; cat <&4 > {o}.fd; echo \"$0 $*\" > {o}.argv", o = out.display());
+        let (end, spawns) = observe(job(&script, vec![("CT_CHANNEL_GRANT", secret)], fast()), 3000).await;
+        assert!(end.is_none() || end == Some(ChildEnd::Stopped));
+        assert!(!spawns.is_empty());
+        let env = std::fs::read_to_string(format!("{}.env", out.display())).unwrap();
+        let fd = std::fs::read_to_string(format!("{}.fd", out.display())).unwrap();
+        let argv = std::fs::read_to_string(format!("{}.argv", out.display())).unwrap();
+        assert!(fd.contains(&format!("CT_CHANNEL_GRANT={secret}")), "the secret is on the descriptor: {fd:?}");
+        assert!(!env.contains(secret), "not in the environment the child starts with");
+        assert!(!argv.contains(secret), "not on the command line");
+        assert!(env.contains("CT_NODE_SECRETS_FD=4") && env.contains("CT_NODE_LIFELINE_FD=3"));
+        assert!(env.contains("CT_CHANNEL_ROLE=initiate"));
+        assert!(!env.contains("canary-in-the-parents-environment"), "the parent's environment is not handed on");
+    }
+
+    #[tokio::test]
+    async fn a_crash_loop_backs_off_to_its_cap() {
+        let (_end, at) = observe(job("exit 1", vec![], fast()), 1500).await;
+        // Delays 20, 40, 80, 160, 160, ... : in 1.5 s about 10 starts, never hundreds.
+        assert!(at.len() >= 5 && at.len() <= 16, "{} starts in 1.5 s", at.len());
+        let gaps: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.last().unwrap() >= &Duration::from_millis(120), "the delay reached its cap: {gaps:?}");
+        assert!(gaps[0] < gaps[3], "and it grew: {gaps:?}");
+    }
+
+    #[tokio::test]
+    async fn exit_77_is_final_for_this_grant() {
+        let (end, at) = observe(job("exit 77", vec![], fast()), 3000).await;
+        assert_eq!(end, Some(ChildEnd::GrantEnded));
+        assert_eq!(at.len(), 1, "not started again with the same grant");
+    }
+
+    #[tokio::test]
+    async fn exit_75_comes_back_after_the_base_delay_without_growing() {
+        let (_end, at) = observe(job("exit 75", vec![], fast()), 900).await;
+        let gaps: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.len() >= 6, "{gaps:?}");
+        assert!(gaps.iter().all(|g| *g < Duration::from_millis(100)), "a session limit is not a crash: {gaps:?}");
+    }
+
+    #[tokio::test]
+    async fn a_long_healthy_run_resets_the_backoff() {
+        let p = Pace { base: Duration::from_millis(20), max: Duration::from_millis(640), healthy: Duration::from_millis(150) };
+        // Healthy (sleeps past the threshold), then dies: the delay after it is the base again.
+        let n = Arc::new(AtomicUsize::new(0));
+        let _ = n.fetch_add(1, Ordering::SeqCst);
+        let (_e, at) = observe(job("sleep 0.3; exit 1", vec![], p), 1500).await;
+        let gaps: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.len() >= 2);
+        assert!(gaps.iter().all(|g| *g < Duration::from_millis(500)), "{gaps:?}");
+    }
+
+    #[tokio::test]
+    async fn stopping_ends_the_process() {
+        let started = Instant::now();
+        let (end, at) = observe(job("sleep 60", vec![], fast()), 400).await;
+        assert!(end.is_none());
+        assert_eq!(at.len(), 1);
+        assert!(started.elapsed() < Duration::from_secs(8), "the process was ended, not waited for");
+    }
+}
