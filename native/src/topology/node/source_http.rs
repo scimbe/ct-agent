@@ -103,7 +103,7 @@ pub const READ_MAX_BODY: usize = 4 << 20;
 
 fn map_err(e: ClientError) -> SourceError {
     match (&e, e.class()) {
-        (ClientError::Status { status: 403 | 404, .. }, _) => SourceError::Refused(e.to_string()),
+        (ClientError::Status { status: status @ (403 | 404), .. }, _) => SourceError::Refused(format!("{status}: the control plane does not answer this machine as a member (it was removed, it is not approved yet, or the topology is gone; the control plane never says which)")),
         (_, Class::Transient) => SourceError::Unreachable(e.to_string()),
         (_, _) => SourceError::Unreachable(e.to_string()),
     }

@@ -280,7 +280,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
                 }
                 Err(e) => {
                     answered = false;
-                    self.note_source_error(&e);
+                    self.note_source_error("chain", &e);
                     break;
                 }
             }
@@ -296,7 +296,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
                 Ok(None) => {}
                 Err(e) => {
                     answered = false;
-                    self.note_source_error(&e);
+                    self.note_source_error("slice", &e);
                 }
             }
         }
@@ -316,9 +316,9 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
         self.note(line);
     }
 
-    fn note_source_error(&mut self, e: &SourceError) {
+    fn note_source_error(&mut self, what: &str, e: &SourceError) {
         // Waiting is all an outage does. Said once in five minutes, in words.
-        self.say(format!("the control plane's answer could not be used ({e}); this machine keeps what it verified before and asks again"));
+        self.say(format!("the control plane's {what} answer could not be used ({e}); this machine keeps what it verified before and asks again"));
     }
 
     async fn persist(&mut self) -> Result<(), EngineError> {
