@@ -61,21 +61,33 @@ pub fn build_claim(inv: &Invitation, bundle: &NodeBundle, label: &str, via: Via,
     Ok((claim, sealed))
 }
 
+/// The name of this machine, as the system gives it (empty if it does not).
+fn host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a writable buffer of the length passed; gethostname writes at most that many bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
 fn usage() -> i32 {
-    eprintln!("usage: ct-agent topology join [--scope <name>] [--label <text>] [--edge host:port] [--edge-cert-file <path>]   (preview)\n\nReads the invitation from standard input. --edge names the edge this machine connects through (default: CT_AGENT_EDGE); it is only where the connection is made, never whom it is made with.");
+    eprintln!("usage: ct-agent topology join [--scope <name>] [--label <name>] [--edge host:port] [--edge-cert-file <path>]   (preview)\n\nReads the invitation from standard input. The machine is named after its host name unless --label is given; the owner may rename it when confirming. --edge names the edge this machine connects through (default: CT_AGENT_EDGE); it is only where the connection is made, never whom it is made with.");
     crate::topology::EXIT_USAGE
 }
 
 /// Run the command.
 pub async fn run(args: &[String]) -> i32 {
-    let (mut scope, mut label) = (None, "this machine".to_string());
+    let (mut scope, mut label) = (None, None::<String>);
     let (mut edge, mut cert_file) = (None::<String>, None::<String>);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--scope" => scope = it.next().cloned(),
             "--label" => match it.next() {
-                Some(l) => label = l.clone(),
+                Some(l) => label = Some(l.clone()),
                 None => return usage(),
             },
             "--edge" => edge = it.next().cloned(),
@@ -83,6 +95,7 @@ pub async fn run(args: &[String]) -> i32 {
             _ => return usage(),
         }
     }
+    let label = label.unwrap_or_else(|| crate::topology::messages::label_from_host(&host_name()));
     let edge = edge.or_else(|| std::env::var("CT_AGENT_EDGE").ok().filter(|v| !v.is_empty()));
     let channel_settings = match edge {
         Some(e) => {
@@ -207,6 +220,7 @@ pub async fn run(args: &[String]) -> i32 {
     };
     match client.send(req).await {
         Ok(_) => {
+            eprintln!("The owner's `topology codes list` and `topology codes confirm` fetch the claim themselves.");
             eprintln!("Claim sent. After the keeper approves it, run: ct-agent node run --scope {scope}{}   (preview)", if channel_settings.is_empty() { " --edge host:port" } else { "" });
             0
         }
