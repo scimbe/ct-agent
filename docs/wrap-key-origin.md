@@ -131,7 +131,9 @@ partitioning exist), the claim in its commit message is corrected here.
      **What remains:** no browser tells a frame that it is covered or fully transparent (WebKit has no
      visibility proof at all, and IntersectionObserver v2 did not stop a lure in headless Chromium). An application
      that frames K itself can lay its own elements over, or make transparent, that frame and get the user to press
-     where K's field is, to type `sign out app.example` and to press where K's button is. That takes the user
+     where K's field is, to type `sign out app.example` and to press where K's button is. It can also move the frame
+     between those steps, so that the button comes to lie under the pointer: a move within the view is not reported
+     to K and resets nothing (only showing, hiding and resizing do). That takes the user
      doing three things with their own hands, one of which is typing the phrase; what it gains is the deletion
      of the member on this browser (a new invitation is needed). No key leaves K, and no access is gained. The
      field also refuses typing for keyboard-only users who reach it with Tab (no press); they use the window of
@@ -200,6 +202,10 @@ late or is large), `browser.mjs` (`CT_WRAP_BROWSER=firefox|webkit` runs it in an
   big transfer): at most 20 at once, 6 for one page; the one that is over is ended with a `busy` error that says so
   (the first 20 s of a stream are free). Tested with two frames of 30 streams and an ordinary request of the user's
   tab, which is answered at once and again after the long streams were cut back (`isolation.mjs`).
+  This is fairness between well-behaved pages, not a defence against the application: there is no limit on the number
+  of frames, and a page that opens many of them and re-opens every stream that is cut can hold all slots for bursts of
+  some seconds, so that a request of another tab waits or is ended. Only pages of the one origin K belongs to can
+  frame it, so what such a page slows down is its own application, which it could break anyway.
 - **Invitation links** point at `/.ct-wrap/invite#<code>`, a page of the shell that the application never serves.
   The shell takes the code out of the address, hands it to K and goes on to `/`; in a browser that is set up it says
   so and drops the code. A link of the earlier form (`/#<code>`) works as before, and in a browser that is already
@@ -224,7 +230,10 @@ late or is large), `browser.mjs` (`CT_WRAP_BROWSER=firefox|webkit` runs it in an
   and a page whose answers carry the header never finishes loading (reproduced with a script of a dozen lines
   and no application at all). The detour: the control document and every answer of the application's host carry
   no `Clear-Site-Data`; the worker and the key origin leave by themselves, and only the key origin's own pages
-  keep the header, where there is no registration of the application's worker to meet it.
+  keep the header, where there is no registration of the application's worker to meet it. Consequence: a kill
+  deletes the keys, but the application's own cookies and storage in the browser stay; clearing those is up to the
+  application. A browser whose tab was closed at the kill finds K empty at the next visit; Firefox then shows the
+  short "protected channel only" page instead of "switched off".
 - **Downgrade to the single-origin shell.** A browser that has the old shell finds the new shell the next time it
   loads `/.ct-wrap/` from the provider: the old shell's keys in A are removed by the migration the new shell
   already carries (one reset, a new invitation is asked for). A provider that serves the old shell again
