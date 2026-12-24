@@ -95,12 +95,21 @@ fn fixed_bytes(d: &mut Dec, n: usize, what: &'static str) -> Result<Vec<u8>, Dec
     Ok(b.to_vec())
 }
 
+/// Letters a label may hold besides ASCII: the precomposed Latin letters with diacritics of
+/// Latin-1 and Latin Extended-A (Ä, ß, é, ł, ...), which are in NFC form as single code points.
+/// Combining marks, other scripts (Cyrillic and Greek look-alikes), invisible characters and
+/// direction marks are not in this set, so a label is one script and reads as it is signed.
+pub fn is_label_letter(c: char) -> bool {
+    matches!(c, '\u{c0}'..='\u{17e}') && c.is_alphabetic() && !matches!(c, '\u{d7}' | '\u{f7}' | '\u{131}' | '\u{138}' | '\u{149}')
+}
+
 fn label(d: &mut Dec, max: usize) -> Result<String, DecodeError> {
     let s = d.str(max)?;
-    // Shown to a person who approves by reading it: only plain ASCII, so that no control
-    // character, direction mark, zero-width character or look-alike letter can make the text
-    // read differently from the bytes that are signed.
-    if !s.chars().all(|c| c.is_ascii_alphanumeric() || " -_.'()#@+:,".contains(c)) {
+    // Shown to a person who approves by reading it: ASCII and precomposed Latin letters only, so
+    // that no control character, direction mark, zero-width character, combining mark or letter
+    // of another script (Cyrillic and Greek look-alikes) can make the text read differently from
+    // the bytes that are signed. One script and one form (NFC) follow from the set itself.
+    if !s.chars().all(|c| c.is_ascii_alphanumeric() || " -_.'()#@+:,".contains(c) || is_label_letter(c)) {
         return Err(d.err("text outside the plain characters a person can read safely"));
     }
     Ok(s.to_string())

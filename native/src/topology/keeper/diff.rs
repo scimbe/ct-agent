@@ -25,13 +25,16 @@ use super::state::{PlanData, Slot, State};
 /// One line of access: a machine, in a role, on a connection.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Line {
-    pub machine: String,
+    /// `"label" (node#index)` of the machine the line is for.
+    pub who: String,
     pub holder_fp: String,
-    pub place: String,
     pub connection: String,
-    pub role: &'static str,
-    pub with: Vec<String>,
+    /// The machine opens sessions (true) or accepts them (false).
+    pub opens: bool,
+    /// The machine on the other end, in the same form as `who`.
+    pub other: String,
     pub services: Vec<String>,
+    pub channel: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +50,11 @@ pub struct Difference {
     /// The raw sets the revision commits to: what the signed lines are checked against.
     pub gained_keys: BTreeSet<LineKey>,
     pub lost_keys: BTreeSet<LineKey>,
+    /// Labels (case folded) that more than one machine of the plan carries, with the short keys.
+    pub duplicate_labels: Vec<(String, Vec<String>)>,
+    /// The latest expiry among the grants of the lines that are lost: a machine that never
+    /// fetches the revision still stops when its own grants run out.
+    pub lost_grants_end: Option<u64>,
 }
 
 /// What identifies an admission line, without its expiry date.
@@ -76,7 +84,7 @@ fn namer(s: &State, topology_json: &str, slots: &[Slot]) -> Result<Namer, BuildE
     let mut n = Namer { channels: BTreeMap::new(), slots: BTreeMap::new() };
     let machine: BTreeMap<_, _> = slots.iter().filter_map(|sl| tslot(sl).ok().map(|t| (t, sl))).collect();
     let name_of = |ts: &ct_topology::compile::Slot| match machine.get(ts) {
-        Some(sl) => format!("{}#{} \"{}\"", ts.node, ts.index, sl.label),
+        Some(sl) => format!("\"{}\" ({}#{})", sl.label, ts.node, ts.index),
         None => format!("{}#{} (no machine yet)", ts.node, ts.index),
     };
     for ch in &cp.channels {
@@ -99,10 +107,10 @@ fn namer(s: &State, topology_json: &str, slots: &[Slot]) -> Result<Namer, BuildE
 
 fn line(n: &Namer, k: &LineKey) -> Line {
     let (conn, acceptor, initiator, services) = n.channels.get(&k.0).cloned().unwrap_or_else(|| ("(unnamed connection)".into(), "?".into(), None, vec![]));
-    let place = n.slots.get(&k.1).cloned().unwrap_or_else(|| "?".into());
+    let who = n.slots.get(&k.1).cloned().unwrap_or_else(|| "?".into());
     let opens = k.2 == 1;
-    let with = if opens { vec![acceptor.clone()] } else { initiator.into_iter().collect::<Vec<_>>() };
-    Line { machine: place.clone(), holder_fp: short(&k.3), place, connection: conn, role: if opens { "opens a session to" } else { "accepts sessions on" }, with, services }
+    let other = if opens { acceptor } else { initiator.unwrap_or_else(|| "(several machines)".into()) };
+    Line { who, holder_fp: short(&k.3), connection: conn, opens, other, services, channel: k.0 }
 }
 
 /// The admission lines of the head, from the verified chain. Empty before the first revision.
@@ -144,7 +152,9 @@ pub fn difference_of(s: &State, plan: &PlanData, old: &[AdmissionRecord], new: &
         newly_revoked: newly,
         changes,
         gained_keys: gained,
-        lost_keys: lost,
+        lost_keys: lost.clone(),
+        duplicate_labels: duplicate_labels(&plan.slots),
+        lost_grants_end: old.iter().filter(|r| lost.contains(&key_of(r))).map(|r| r.expires).max(),
     })
 }
 
@@ -181,40 +191,68 @@ pub fn plan_digest(number: u64, prev: &str, plan: &PlanData) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Whatever is not a plain printable ASCII character is shown as `?`: nothing in the screen can
-/// move the text around, hide a part of it or pass for another letter.
+/// Whatever is not a character a label may hold is shown as `?`: nothing in the screen can move
+/// the text around, hide a part of it or pass for another letter.
 pub fn safe(text: &str) -> String {
-    text.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect()
+    text.chars().map(|c| if c.is_ascii_graphic() || c == ' ' || crate::topology::messages::is_label_letter(c) { c } else { '?' }).collect()
+}
+
+fn services_text(v: &[String]) -> String {
+    let names: Vec<String> = v.iter().map(|x| match x.split_once('=') {
+        Some((n, t)) => format!("{n} ({t})"),
+        None => x.clone(),
+    }).collect();
+    format!("service{} {}", if names.len() == 1 { "" } else { "s" }, names.join(", "))
+}
+
+/// One sentence per connection and machine, in plain words; the technical ids come behind. The
+/// machine that offers a service is named in the sentence of the machine that reaches it, with
+/// its key, so a connection is never said twice. `peer_key` is that machine's short key when its
+/// own line changes in the same plan.
+fn sentence(gain: bool, l: &Line, peer_key: Option<&str>) -> String {
+    let svc = if l.services.is_empty() { "the connection".to_string() } else { services_text(&l.services) };
+    let id = |keys: String| format!("[{keys}; connection {}]", safe(&l.connection));
+    if l.opens {
+        let verb = if gain { "may reach" } else { "may no longer reach" };
+        let keys = match peer_key {
+            Some(p) => format!("keys {} and {}", safe(&l.holder_fp), safe(p)),
+            None => format!("key {}", safe(&l.holder_fp)),
+        };
+        format!("{} {verb} {svc} on {}   {}", safe(&l.who), safe(&l.other), id(keys))
+    } else {
+        let verb = if gain { "will offer" } else { "will no longer offer" };
+        format!("{} {verb} {svc}   {}", safe(&l.who), id(format!("key {}", safe(&l.holder_fp))))
+    }
 }
 
 /// What the person reads. Everything in it comes from [`Difference`]; it is the verified chain
 /// and the plan, never what the provider says.
-pub fn render(d: &Difference, number: u64, digest: &[u8; 32]) -> String {
+pub fn render(d: &Difference, number: u64, digest: &[u8; 32], timing: Timing) -> String {
     let mut out = String::new();
     out.push_str(&format!("Plan {}\nIt becomes revision {number} and replaces what every machine holds now.\n\n", encode(digest)));
-    let fmt = |sign: char, l: &Line| {
-        let role = if l.role.starts_with("opens") { "can open sessions to" } else { "accepts sessions from others on" };
-        let mut s = format!("  {sign} {} [key {}] {role} connection \"{}\"", safe(&l.machine), safe(&l.holder_fp), safe(&l.connection));
-        if !l.with.is_empty() {
-            s.push_str(&format!(" with {}", safe(&l.with.join(", "))));
-        }
-        if !l.services.is_empty() {
-            s.push_str(&format!("; services: {}", safe(&l.services.join(", "))));
-        }
-        s.push('\n');
-        s
+    let mut warn = String::new();
+    for (label, keys) in &d.duplicate_labels {
+        warn.push_str(&format!("WARNING: {} machines carry the label \"{}\" (keys {}): read the keys, not the label.\n", keys.len(), safe(label), safe(&keys.join(", "))));
+    }
+    out.push_str(&warn);
+    let sentences = |gain: bool, lines: &[Line]| -> Vec<String> {
+        let opened: BTreeSet<[u8; 32]> = lines.iter().filter(|l| l.opens).map(|l| l.channel).collect();
+        let offers: BTreeMap<[u8; 32], &str> = lines.iter().filter(|l| !l.opens).map(|l| (l.channel, l.holder_fp.as_str())).collect();
+        lines.iter().filter(|l| l.opens || !opened.contains(&l.channel)).map(|l| sentence(gain, l, if l.opens { offers.get(&l.channel).copied() } else { None })).collect()
     };
-    if d.gains.is_empty() {
+    let g = sentences(true, &d.gains);
+    if g.is_empty() {
         out.push_str("Gains access: nobody.\n");
     } else {
-        out.push_str(&format!("GAINS ACCESS ({}):\n", d.gains.len()));
-        d.gains.iter().for_each(|l| out.push_str(&fmt('+', l)));
+        out.push_str(&format!("GAINS ACCESS ({}):\n", g.len()));
+        g.iter().for_each(|x| out.push_str(&format!("  + {x}\n")));
     }
-    if d.losses.is_empty() && d.newly_revoked.is_empty() {
+    let l = sentences(false, &d.losses);
+    if l.is_empty() && d.newly_revoked.is_empty() {
         out.push_str("Loses access: nobody.\n");
     } else {
-        out.push_str(&format!("LOSES ACCESS ({} lines, {} keys revoked for good):\n", d.losses.len(), d.newly_revoked.len()));
-        d.losses.iter().for_each(|l| out.push_str(&fmt('-', l)));
+        out.push_str(&format!("LOSES ACCESS ({} permission{}, {} keys revoked for good):\n", l.len(), if l.len() == 1 { "" } else { "s" }, d.newly_revoked.len()));
+        l.iter().for_each(|x| out.push_str(&format!("  - {x}\n")));
         for r in &d.newly_revoked {
             out.push_str(&format!("  - key {} is revoked\n", safe(&r[..12.min(r.len())])));
         }
@@ -228,11 +266,17 @@ pub fn render(d: &Difference, number: u64, digest: &[u8; 32]) -> String {
     if d.is_unchanged() {
         out.push_str("Nothing changes except expiry dates.\n");
     }
+    if d.removes() {
+        out.push_str("\nWHEN A REMOVAL TAKES EFFECT (as the machines enforce it):\n");
+        out.push_str("  * Provider reachable: within about 35 seconds after a machine fetches the revision (it asks every 30 seconds; after failures it waits up to 5 minutes).\n");
+        let bound = [timing.lease_end, d.lost_grants_end].into_iter().flatten().min();
+        match bound {
+            Some(t) => out.push_str(&format!("  * Provider holds the revision back: no later than {} (the earlier of the end of the current freshness lease and the expiry of the grants being removed).\n", local_time(t))),
+            None => out.push_str("  * Provider holds the revision back: no later than the end of the current freshness lease.\n"),
+        }
+    }
     if !d.newly_revoked.is_empty() {
         out.push_str("\nCANNOT BE UNDONE:\n  * A revoked key is never admitted again, in this or any later plan. A machine that lost its\n    key must be admitted anew with a new code.\n");
-    }
-    if d.removes() {
-        out.push_str("  * Machines that lose access lose it when they next fetch this revision, not at this moment.\n");
     }
     out.push_str("  * A signed revision cannot be taken back; it can only be followed by another one.\n");
     out
@@ -249,4 +293,43 @@ pub fn signed_matches_shown(shown: &Difference, old: &[AdmissionRecord], signed:
 
 pub fn holders_of(plan: &PlanData) -> Vec<[u8; 32]> {
     plan.slots.iter().filter_map(|s| decode_32(&s.holder)).collect()
+}
+
+/// Labels two or more machines carry, compared after case folding.
+pub fn duplicate_labels(slots: &[Slot]) -> Vec<(String, Vec<String>)> {
+    let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for sl in slots {
+        by.entry(fold(&sl.label)).or_default().push(sl.holder.get(..12).unwrap_or(&sl.holder).to_string());
+    }
+    by.into_iter().filter(|(_, v)| v.len() > 1).collect()
+}
+
+/// The form labels are compared in.
+pub fn fold(label: &str) -> String {
+    label.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().replace('\u{df}', "ss")
+}
+
+/// When removed machines stop if the provider holds the revision back, as the node enforces it:
+/// it stops acting at the end of the signed lease of the head it holds, and drops a grant when the
+/// grant runs out, whichever is first. Unix time; shown in the local zone.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timing {
+    pub lease_end: Option<u64>,
+}
+
+/// `2026-12-24 14:05 (UTC+01:00)`, in the local time zone of this machine.
+pub fn local_time(t: u64) -> String {
+    #[cfg(unix)]
+    {
+        let secs = t as libc::time_t;
+        // SAFETY: `localtime_r` writes into the struct we own; `secs` is a plain integer.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+        if ok {
+            let off = tm.tm_gmtoff;
+            return format!("{:04}-{:02}-{:02} {:02}:{:02} (UTC{}{:02}:{:02})", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, if off < 0 { '-' } else { '+' }, off.abs() / 3600, off.abs() % 3600 / 60);
+        }
+    }
+    let d = t / 86_400;
+    format!("unix day {d} {:02}:{:02} (UTC)", t % 86_400 / 3600, t % 3600 / 60)
 }

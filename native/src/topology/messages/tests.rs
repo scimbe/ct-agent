@@ -231,6 +231,40 @@ fn control_characters_in_text_are_refused() {
 }
 
 #[test]
+fn german_and_other_latin_names_pass_and_nothing_that_reads_as_something_else() {
+    let with = |l: &str| {
+        let mut s = slice();
+        s.label = l.into();
+        Slice::decode(&s.encode()).map(|d| d.label)
+    };
+    for ok in ["B\u{fc}ro-Rechner", "Gro\u{df}e Fl\u{e4}che", "M\u{fc}ller's \u{c4}rger", "\u{141}\u{f3}d\u{17a}", "caf\u{e9} #2", "\u{152}uvre"] {
+        assert_eq!(with(ok).as_deref().ok(), Some(ok), "{ok:?} is a name a German or French user types");
+    }
+    for (bad, why) in [
+        ("B\u{43e}ro", "Cyrillic o in a Latin word"),
+        ("B\u{fc}ro-\u{420}echner", "mixed script: Cyrillic Er after Latin letters"),
+        ("\u{3bf}ffice", "Greek omicron"),
+        ("u\u{308}", "u with a combining diaeresis: not in NFC form"),
+        ("a\u{300}", "a with a combining grave"),
+        ("\u{131}nfo", "dotless i reads as i"),
+        ("\u{17f}ale", "long s reads as f or s"),
+        ("tak\u{e9}\u{200b}n", "zero width space"),
+        ("a\u{200d}b", "zero width joiner"),
+        ("a\u{200e}b", "left-to-right mark"),
+        ("a\u{202e}b", "right-to-left override"),
+        ("a\u{2066}b", "directional isolate"),
+        ("\u{feff}a", "byte order mark"),
+        ("a\u{a0}b", "no-break space"),
+        ("\u{ff21}", "full width A"),
+        ("\u{1d41a}", "mathematical bold a"),
+        ("\u{d7}", "multiplication sign"),
+        ("a\tb", "tab"),
+    ] {
+        assert!(with(bad).is_err(), "{why}: {bad:?} must be refused");
+    }
+}
+
+#[test]
 fn the_claim_mac_covers_every_field_but_itself() {
     let c = claim();
     let base = c.mac_input();

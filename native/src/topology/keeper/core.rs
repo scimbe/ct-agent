@@ -236,11 +236,15 @@ fn base_plan(s: &State, kind: PlanKind) -> PlanData {
 }
 
 /// Store a plan and show what it would do. The text is computed from the keeper's verified chain.
+fn timing_of(s: &State) -> super::diff::Timing {
+    super::diff::Timing { lease_end: (s.lease_issued > 0).then_some(s.lease_issued + s.lease_secs) }
+}
+
 pub fn store_plan(s: &mut State, plan: PlanData, now: u64) -> KResult<(String, String)> {
     let d = difference(s, &plan, now)?;
     let number = s.number + 1;
     let digest = encode(&plan_digest(number, &s.head, &plan));
-    let text = render(&d, number, &decode_32(&digest).unwrap_or([0; 32]));
+    let text = render(&d, number, &decode_32(&digest).unwrap_or([0; 32]), timing_of(s));
     s.plans.retain(|p| p.digest != digest && p.number == number);
     s.plans.push(StoredPlan { digest: digest.clone(), shown: hash_of_difference(&d), number, prev: s.head.clone(), plan });
     if s.plans.len() > 16 {
@@ -312,7 +316,7 @@ pub fn approval_screen(ctx: &Ctx<'_, impl Provider>, digest: &str) -> KResult<(S
         return msg("the difference is not the one that was shown: plan again");
     }
     let raw = decode_32(&sp.digest).ok_or_else(|| KErr::Msg("digest".into()))?;
-    Ok((sp.digest.clone(), render(&d, sp.number, &raw)))
+    Ok((sp.digest.clone(), render(&d, sp.number, &raw, timing_of(&s))))
 }
 
 /// Sign what a person approved. `digest` is the digest printed by the plan. The plan is checked
@@ -597,6 +601,10 @@ pub async fn process_claims<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<ClaimRepor
                     seen: ctx.now,
                     rebind: code.rebind,
                 };
+                if let Err(e) = refuse_equal_label(&s, &aw) {
+                    rep.ignored.push((cid, e.to_string()));
+                    continue;
+                }
                 if needs {
                     s.awaiting.retain(|a| a.claim_id != cid);
                     s.awaiting.push(aw);
@@ -690,6 +698,15 @@ pub enum ConfirmOutcome {
     PlanStored { digest: String, text: String },
 }
 
+/// Two machines that read the same on the screen cannot be told apart by the person who approves.
+fn refuse_equal_label(s: &State, aw: &Awaiting) -> KResult<()> {
+    let f = super::diff::fold(&aw.label);
+    if s.slots.iter().any(|x| super::diff::fold(&x.label) == f && !(x.node == aw.node && x.index == aw.index)) {
+        return msg(format!("another machine already carries the label \"{}\" (compared without regard to case): ask for the claim again under another label", aw.label));
+    }
+    Ok(())
+}
+
 fn new_slot(aw: &Awaiting, now: u64) -> Slot {
     Slot { node: aw.node.clone(), index: aw.index, label: aw.label.clone(), holder: aw.holder.clone(), noise: aw.noise.clone(), mlkem: aw.mlkem.clone(), author: aw.author.clone(), joined: now }
 }
@@ -705,6 +722,7 @@ async fn admit_claim<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State, aw: &Awaiting
     if s.slots.iter().any(|x| x.node == aw.node && x.index == aw.index) {
         return msg("the place is filled already");
     }
+    refuse_equal_label(s, aw)?;
     let mut plan = base_plan(s, PlanKind::Admit);
     plan.slots.push(new_slot(aw, ctx.now));
     plan.slots.sort_by(|a, b| (&a.node, a.index).cmp(&(&b.node, b.index)));

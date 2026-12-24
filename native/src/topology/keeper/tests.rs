@@ -165,7 +165,7 @@ impl Node {
 async fn claim_one(fx: &Fx, n: &Node, place: &str, direct_code: bool, via: Via) -> (Invitation, Claim) {
     let text = issue_code(&fx.ctx(), place, 0, direct_code, false).await.expect("code");
     let inv = Invitation::from_text(&text).expect("invitation");
-    let (sealed, c) = n.claim(&inv, via, "my laptop");
+    let (sealed, c) = n.claim(&inv, via, &format!("my laptop {place}"));
     let st = n.send(&fx.cp, &inv, &sealed).await;
     assert!((200..300).contains(&st), "claim accepted by the provider, got {st}");
     (inv, c)
@@ -346,8 +346,8 @@ async fn the_difference_is_computed_from_the_verified_chain_and_names_who_gains_
     // Dropping the connection: both machines lose their lines, nobody gains.
     let (digest, text) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
     assert!(text.contains("Gains access: nobody"), "{text}");
-    assert!(text.contains("LOSES ACCESS (2 lines"), "{text}");
-    assert!(text.contains("my laptop") && text.contains("\"c\""), "{text}");
+    assert!(text.contains("LOSES ACCESS (1 permission,"), "{text}");
+    assert!(text.contains("my laptop") && text.contains("connection c]"), "{text}");
     // Putting it back from the empty one: both gain.
     let (_d, back) = plan_topology(&fx.ctx(), TOPO).await.unwrap();
     assert!(back.contains("Nothing changes"), "{back}");
@@ -800,6 +800,106 @@ async fn a_name_with_a_direction_mark_or_a_look_alike_never_reaches_a_screen() {
     assert_eq!(fx.state().number, 1);
     // And whatever a damaged state held, the screen shows plain characters only.
     assert_eq!(super::diff::safe("a\u{202e}b\u{0430}\u{200b}c\n"), "a?b??c?");
+    // German letters read as they are; combining marks, other scripts and marks do not.
+    assert_eq!(super::diff::safe("B\u{fc}ro-Rechner \u{df}"), "B\u{fc}ro-Rechner \u{df}");
+    assert_eq!(super::diff::safe("u\u{308}\u{3bf}\u{131}\u{200e}"), "u????");
+}
+
+/// Send a claim with the given label to the code of a place and run the keeper's claim pass.
+async fn claim_labelled(fx: &Fx, n: &Node, place: &str, label: &str) -> super::core::ClaimReport {
+    let text = issue_code(&fx.ctx(), place, 0, true, false).await.unwrap();
+    let inv = Invitation::from_text(&text).unwrap();
+    let (sealed, _) = n.claim(&inv, Via::Direct, label);
+    assert!((200..300).contains(&n.send(&fx.cp, &inv, &sealed).await));
+    process_claims(&fx.ctx()).await.unwrap()
+}
+
+#[tokio::test]
+async fn two_machines_with_one_label_are_refused_after_case_folding_and_an_existing_pair_is_marked() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    let rep = claim_labelled(&fx, &node(10), "a", "B\u{fc}ro-Rechner").await;
+    assert_eq!(rep.admitted.len(), 1, "{rep:?}");
+    let number = fx.state().number;
+    // The same label in another case, with other spacing, and the German sharp s against "ss".
+    for twin in ["B\u{dc}RO-RECHNER", "b\u{fc}ro-rechner", "B\u{fc}ro-Rechner ", " B\u{fc}ro-Rechner"] {
+        let rep = claim_labelled(&fx, &node(20), "b", twin).await;
+        assert!(rep.admitted.is_empty(), "{twin:?}: {rep:?}");
+        assert!(rep.ignored.iter().any(|(_, why)| why.contains("already carries the label")), "{twin:?}: {rep:?}");
+        assert_eq!(fx.state().number, number, "{twin:?}: nothing was signed");
+    }
+    // A different label is fine; the sharp s folds to ss.
+    let rep = claim_labelled(&fx, &node(20), "b", "Server").await;
+    assert_eq!(rep.admitted.len(), 1, "{rep:?}");
+    assert_eq!(super::diff::fold("Stra\u{df}e"), super::diff::fold("STRASSE"));
+    assert_eq!(super::diff::fold("my   Laptop"), super::diff::fold("MY laptop"));
+
+    // A state that holds two equal labels already (written by an older keeper or by hand): the
+    // screen of the next plan says so, with the keys that tell the machines apart.
+    let mut s = fx.state();
+    s.slots[0].label = "b\u{fc}ero".into();
+    s.slots[1].label = "B\u{dc}ERO".into();
+    s.save(&fx.ctx().dir()).unwrap();
+    let (_d, text) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    assert!(text.contains("WARNING: 2 machines carry the label \"b\u{fc}ero\""), "{text}");
+    let keys = |i: usize| fx.state().slots[i].holder[..12].to_string();
+    assert!(text.contains(&keys(0)) && text.contains(&keys(1)), "{text}");
+    // And a state without a pair has no warning.
+    let mut s = fx.state();
+    s.slots[1].label = "Server".into();
+    s.save(&fx.ctx().dir()).unwrap();
+    let (_d, text) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    assert!(!text.contains("WARNING"), "{text}");
+}
+
+#[tokio::test]
+async fn the_screen_says_when_a_removal_takes_effect_in_local_time_for_both_cases() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    admit_direct(&fx, &node(10), "a").await;
+    admit_direct(&fx, &node(20), "b").await;
+    let s = fx.state();
+    assert!(s.lease_issued > 0);
+    let lease_end = s.lease_issued + s.lease_secs;
+    let (_d, text) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    // Reachable provider: the polling interval the nodes keep.
+    assert!(text.contains("Provider reachable: within about 35 seconds"), "{text}");
+    // A provider that withholds: the end of the current lease (24 hours, earlier than the grants).
+    let want = super::diff::local_time(lease_end);
+    assert!(text.contains(&format!("holds the revision back: no later than {want}")), "{text}\nwant {want}");
+    assert!(want.contains("UTC") && want.len() > 20, "{want}");
+    // The grants being removed run out sooner than the lease: that is the bound.
+    let mut s2 = fx.state();
+    s2.lease_secs = 40 * 24 * 3600;
+    s2.save(&fx.ctx().dir()).unwrap();
+    let grants = super::diff::old_lines(&fx.state(), fx.ctx().now).unwrap().iter().map(|r| r.expires).max().unwrap();
+    assert!(grants < s2.lease_issued + s2.lease_secs);
+    let (_d, text) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    assert!(text.contains(&format!("no later than {}", super::diff::local_time(grants))), "{text}");
+    // A plan that removes nothing says nothing about removal.
+    s2.lease_secs = 24 * 3600;
+    s2.save(&fx.ctx().dir()).unwrap();
+    let (_d, text) = plan_topology(&fx.ctx(), TOPO).await.unwrap();
+    assert!(!text.contains("holds the revision back"), "{text}");
+}
+
+#[tokio::test]
+async fn each_connection_is_one_plain_sentence_with_the_technical_ids_behind_it() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    let (na, nb) = (node(10), node(20));
+    claim_labelled(&fx, &na, "a", "laptop").await;
+    claim_labelled(&fx, &nb, "b", "server").await;
+    let (_d, text) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    // The plain sentence for the machine that reaches the service, and one for the one that offers it.
+    assert!(text.contains("\"laptop\" (a#0) may no longer reach service web (127.0.0.1:8080) on \"server\" (b#0)"), "{text}");
+    // The ids and the short keys of both machines stand behind the sentence, so two screens can
+    // be compared by key.
+    let (ka, kb) = (fx.state().slots[0].holder[..12].to_string(), fx.state().slots[1].holder[..12].to_string());
+    assert!(text.contains(&format!("[keys {ka} and {kb}; connection c]")), "{text}");
+    // The connection is said once, not once for each end.
+    assert_eq!(text.matches("c]").count(), 1, "{text}");
+    assert!(!text.contains("no longer offer"), "{text}");
 }
 
 #[tokio::test]

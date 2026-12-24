@@ -198,3 +198,111 @@ async fn the_commands_in_order_out_of_order_without_a_terminal_and_without_a_net
     let r = run(&["topology", "keeper", "--once"], &[], None);
     assert!(r.err.contains("keeper:"), "{}", r.err);
 }
+
+// ---- The way a person really signs in: `ct-agent login`, then a keeper command ----------------
+
+#[derive(Clone, Default)]
+struct Idp {
+    /// Lifetime the device grant gives the access token, in seconds.
+    login_lifetime: Arc<std::sync::atomic::AtomicU64>,
+    give_refresh: Arc<std::sync::atomic::AtomicBool>,
+    refresh_ok: Arc<std::sync::atomic::AtomicBool>,
+    /// The refresh tokens the identity provider was shown.
+    refreshes: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+async fn idp_device() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({"device_code": "dev-1", "user_code": "ABCD-EFGH", "verification_uri": "http://idp.invalid/verify", "expires_in": 60, "interval": 1}))
+}
+
+async fn idp_token(
+    axum::extract::State(s): axum::extract::State<Idp>,
+    axum::Form(f): axum::Form<std::collections::HashMap<String, String>>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if f.get("grant_type").map(String::as_str) == Some("refresh_token") {
+        s.refreshes.lock().unwrap().push(f.get("refresh_token").cloned().unwrap_or_default());
+        if !s.refresh_ok.load(SeqCst) {
+            return (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"error": "invalid_grant", "error_description": "Token is not active"})));
+        }
+        return (axum::http::StatusCode::OK, axum::Json(serde_json::json!({"access_token": jwt(), "refresh_token": "r2", "expires_in": 3600, "refresh_expires_in": 7200})));
+    }
+    let mut v = serde_json::json!({"access_token": jwt(), "expires_in": s.login_lifetime.load(SeqCst)});
+    if s.give_refresh.load(SeqCst) {
+        v["refresh_token"] = "r1".into();
+        v["refresh_expires_in"] = 7200.into();
+    }
+    (axum::http::StatusCode::OK, axum::Json(v))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_login_from_ct_agent_login_is_what_the_keeper_uses_fresh_expired_and_dead() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let cp = start_cp().await;
+    let idp = Idp::default();
+    let app = axum::Router::new()
+        .route("/realms/ct/protocol/openid-connect/auth/device", axum::routing::post(idp_device))
+        .route("/realms/ct/protocol/openid-connect/token", axum::routing::post(idp_token))
+        .with_state(idp.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}/realms/ct", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let f1 = dir.path().join("t1.json");
+    std::fs::write(&f1, TOPO).unwrap();
+    let f1s = f1.to_str().unwrap().to_string();
+
+    // One scenario: log in the way a person does (no token in the environment), then `init`.
+    let scenario = |name: &str, lifetime: u64, refresh: bool, refresh_ok: bool| {
+        idp.login_lifetime.store(lifetime, SeqCst);
+        idp.give_refresh.store(refresh, SeqCst);
+        idp.refresh_ok.store(refresh_ok, SeqCst);
+        idp.refreshes.lock().unwrap().clear();
+        let stored = dir.path().join(format!("{name}-login.json"));
+        let keys = dir.path().join(format!("{name}-keys"));
+        let env = [("CT_OIDC_ISSUER", issuer.as_str()), ("CT_AGENT_LOGIN_TOKEN_FILE", stored.to_str().unwrap())];
+        let login = agent(&home, &["login"], &env, None);
+        assert_eq!(login.code, 0, "{name}: {}", login.err);
+        assert!(stored.exists(), "{name}: the login is stored");
+        let init = agent(&home, &["topology", "init", "--url", &cp.url, "--file", &f1s, "--scope", "s", "--keys-dir", keys.to_str().unwrap()], &env, None);
+        (init, stored, keys)
+    };
+
+    // A fresh login: used as it is, the identity provider is not asked again.
+    let (r, _, keys) = scenario("fresh", 3600, true, true);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(idp.refreshes.lock().unwrap().is_empty());
+    assert!(keys.join("s").exists());
+    let id = r.out.split_whitespace().nth(1).unwrap().to_string();
+    assert_eq!(head_number(&cp.url, &id).await, Some(0));
+
+    // Expired, with a refresh token: refreshed on the way, the new login is stored, the command works.
+    let (r, stored, keys) = scenario("expired-refreshable", 1, true, true);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(*idp.refreshes.lock().unwrap(), vec!["r1".to_string()]);
+    assert!(keys.join("s").exists());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&stored).unwrap()).unwrap();
+    assert!(file["access_expires_at"].as_u64().unwrap() > now + 1000, "the refreshed login was stored: {file}");
+    assert_eq!(file["refresh_token"], "r2");
+
+    // Expired, nothing to refresh with: the command stops, says what to do, creates nothing.
+    let (r, _, keys) = scenario("expired-no-refresh", 1, false, true);
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.err.contains("expired") && r.err.contains("ct-agent login"), "{}", r.err);
+    assert!(idp.refreshes.lock().unwrap().is_empty());
+    assert!(!keys.join("s").exists(), "nothing was created without a login");
+
+    // Expired, and the identity provider refuses the refresh token: same, and nothing is created.
+    let (r, _, keys) = scenario("expired-refused", 1, true, false);
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.err.contains("ct-agent login"), "{}", r.err);
+    assert_eq!(idp.refreshes.lock().unwrap().len(), 1);
+    assert!(!keys.join("s").exists());
+    cp.task.abort();
+}
