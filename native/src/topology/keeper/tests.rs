@@ -23,7 +23,7 @@ use super::core::*;
 use super::provider::{Http, PErr, Provider};
 use super::state::State;
 use crate::topology::keys::{Role, Store};
-use crate::topology::messages::{claim_mac, claim_seal_secret, ticket_tag, Claim, Invitation, Via};
+use crate::topology::messages::{claim_mac, claim_seal_secret, ticket_tag, Claim, Invitation, Route, Via};
 
 const TOPO: &str = r#"{"format":"ct-topology/2","name":"demo","nodes":{"a":{"kind":"single"},"b":{"kind":"single","services":{"web":"127.0.0.1:8080"}}},"connections":{"c":{"from":"a","to":"b","use":["web"]}}}"#;
 const TOPO_NO_CONN: &str = r#"{"format":"ct-topology/2","name":"demo","nodes":{"a":{"kind":"single"},"b":{"kind":"single","services":{"web":"127.0.0.1:8080"}}}}"#;
@@ -696,6 +696,7 @@ impl Provider for Lying<'_> {
             3 => h.epoch = 1 << 62,
             5 | 6 => h.epoch = 0,
             7 => h.server_time = None,
+            8 => h.delete_after = Some(1),
             1 => {
                 h.number = h.number.saturating_sub(1);
                 h.head = [3; 32];
@@ -1438,4 +1439,54 @@ async fn a_refused_checkpoint_says_the_provider_may_keep_it_and_an_old_state_fil
     let e = finish_recovery(&Ctx::new(&store3, SCOPE, &hide), true).await.unwrap_err().to_string();
     assert!(e.contains("IS kept here") && e.contains("fresh scope") && !e.contains("was not kept here"), "{e}");
     assert!(State::load(&ctx3.dir()).unwrap().checkpoint.is_some());
+}
+
+#[tokio::test]
+async fn a_plan_on_an_outdated_machine_says_so_and_an_alert_names_the_right_command() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    fx.backup().await;
+    let file = std::fs::read(fx.bak()).unwrap();
+    // Up to date: no warning.
+    let (_, text) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    assert!(!text.contains("OUTDATED"), "{text}");
+    // A recovery elsewhere moves the topology on.
+    let (_r, store2) = restored(&fx, &file).await;
+    finish_recovery(&Ctx::new(&store2, SCOPE, &fx.http), false).await.unwrap();
+    for text in [
+        plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap().1,
+        plan_rollback(&fx.ctx(), 1).await.unwrap().1,
+        plan_retire(&fx.ctx()).await.unwrap().1,
+    ] {
+        assert!(text.starts_with("WARNING: THIS MACHINE IS OUTDATED") && text.contains("will not be signed"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_scheduled_deletion_names_the_command_that_exists() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    let sched = Lying { inner: &fx.http, mode: 8 };
+    let rep = run_once(&Ctx::new(&fx.store, SCOPE, &sched)).await.unwrap();
+    assert!(rep.alerts.iter().any(|a| a.contains("ct-agent topology keeper keep")), "{:?}", rep.alerts);
+}
+
+#[tokio::test]
+async fn the_codes_carry_the_owners_route_and_keep_it() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    // No route set: the code has none.
+    let t0 = issue_code(&fx.ctx(), "a", 0, false, false).await.unwrap();
+    assert_eq!(Invitation::from_text(&t0).unwrap().route, Route::default());
+    let cert = [vec![0x30, 0x03, 2, 1, 1], vec![9; 20]].concat();
+    for (e, r, c) in [("edge.example", "", &cert[..]), ("edge.example:4433", "", &[1u8, 2][..]), ("edge.example:4433", "bad", &cert[..])] {
+        assert!(set_route(&fx.ctx(), e, r, c).await.is_err(), "{e} {r}");
+    }
+    set_route(&fx.ctx(), "edge.example:4433", "relay.example:4434", &cert).await.unwrap();
+    let t1 = issue_code(&fx.ctx(), "a", 1, false, false).await.unwrap();
+    let inv = Invitation::from_text(&t1).unwrap();
+    assert_eq!((inv.route.edge.as_str(), inv.route.relay.as_str(), &inv.route.edge_cert), ("edge.example:4433", "relay.example:4434", &cert));
+    // Kept in the state file, and the earlier code is as it was.
+    assert_eq!(fx.state().route_edge, "edge.example:4433");
+    assert_eq!(Invitation::from_text(&t0).unwrap().route, Route::default());
 }

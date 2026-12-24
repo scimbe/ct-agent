@@ -182,7 +182,7 @@ async fn the_commands_in_order_out_of_order_without_a_terminal_and_without_a_net
     assert!(r.out.contains("Approve with: topology approve"));
     let r = run(&["topology", "codes", "a"], &[], None);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert!(r.out.contains("ct-join-1."));
+    assert!(r.out.contains("ct-join-2."));
     let r = run(&["topology", "keeper", "status"], &[], None);
     assert!(r.out.contains("revision 1"), "{}", r.out);
     let r = run(&["topology", "keeper", "--once"], &[], None);
@@ -427,7 +427,7 @@ async fn an_equal_label_waits_with_its_reason_a_refusal_is_said_and_codes_need_n
     assert!(r.out.contains("admitted"), "{}", r.out);
     assert_eq!(head_number(&cp.url, &id).await, Some(3));
     // The refused claim did not spend the place: a new code for it works.
-    assert!(run(&["topology", "codes", "a", "1"]).out.contains("ct-join-1."));
+    assert!(run(&["topology", "codes", "a", "1"]).out.contains("ct-join-2."));
 
     // The help names the options and gives an example.
     for cmd in ["init", "plan", "approve", "codes", "rebind", "rollback", "retire", "backup", "keeper"] {
@@ -466,4 +466,23 @@ async fn the_keeper_files_are_checked_before_the_login_or_anything_else_is_read(
     let r = agent(&home, &args, &[], None);
     assert_eq!(r.code, 1);
     assert!(r.err.contains("permissions") && !r.err.contains("login"), "{}", r.err);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_missing_login_names_ct_agent_login() {
+    use std::os::unix::fs::PermissionsExt;
+    let cp = start_cp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let keys = dir.path().join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let f1 = dir.path().join("t1.json");
+    std::fs::write(&f1, TOPO).unwrap();
+    let r = agent(&home, &["topology", "init", "--url", &cp.url, "--file", f1.to_str().unwrap(), "--scope", "s", "--keys-dir", keys.to_str().unwrap()], &[], None);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("ct-agent login") && r.err.contains("no login under `topology`"), "{}", r.err);
+    let h = agent(&home, &["topology", "retire", "--help"], &[], None);
+    assert!(h.out.contains("ct-agent login"), "{}", h.out);
 }

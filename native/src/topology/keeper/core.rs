@@ -32,7 +32,7 @@ use super::diff::{difference, old_lines, plan_digest, render, signed_matches_sho
 use super::provider::{PErr, Provider};
 use super::state::{key_of, now_secs, take_lock, Awaiting, Code, Hist, Pending, PlanData, PlanKind, Refused, Repair, Slot, State, StateError, StoredPlan};
 use crate::topology::keys::{KeyError, Role, Store};
-use crate::topology::messages::{claim_mac, claim_seal_secret, key_fingerprint, ticket_tag, Claim, Invitation, Via};
+use crate::topology::messages::{claim_mac, claim_seal_secret, key_fingerprint, ticket_tag, Claim, Invitation, Route, Via};
 
 /// One year, the lifetime of the delegations the owner signs.
 pub const DELEGATION_SECS: u64 = 365 * 24 * 3600;
@@ -372,9 +372,53 @@ pub async fn plan_topology_full<P: Provider>(ctx: &Ctx<'_, P>, topology_json: &s
     }
     plan.topology_json = topology_json.to_string();
     ct_topology::file::parse_json(topology_json).map_err(|e| KErr::Msg(format!("the topology does not parse: {e}")))?;
-    let r = store_plan(&mut s, plan, ctx.now)?;
+    let warn = outdated_warning(ctx, &s).await;
+    let mut r = store_plan(&mut s, plan, ctx.now)?;
+    r.1 = format!("{warn}{}", r.1);
     s.save(&ctx.dir())?;
     Ok(r)
+}
+
+/// A warning for the screen of a plan when the provider holds a newer state than this keeper
+/// (a recovery elsewhere, another keeper): compared with the chain before anything is shown as
+/// "the next revision". Empty when the states agree; says so when the comparison is not possible.
+async fn outdated_warning<P: Provider>(ctx: &Ctx<'_, P>, s: &State) -> String {
+    if s.number == 0 {
+        return String::new();
+    }
+    let id = match topology_id(s) {
+        Ok(i) => i,
+        Err(_) => return String::new(),
+    };
+    match ctx.p.head(&id.0).await {
+        Err(e) => format!("NOTE: this machine could not compare its state with the provider ({e}); if another keeper has signed since, this plan is out of date.\n\n"),
+        Ok(h) if h.epoch > s.epoch || h.number > s.number || (h.number == s.number && h.epoch == s.epoch && encode(&h.head) != s.head) => format!(
+            "WARNING: THIS MACHINE IS OUTDATED. The provider holds epoch {} revision {}; this keeper has epoch {} revision {}. Another keeper or a recovery elsewhere has moved the topology on. A plan made here is not on top of that and will not be signed (`approve` refuses it). Find the machine that holds the current state, or restore from its backup, before planning.\n\n",
+            h.epoch, h.number, s.epoch, s.number
+        ),
+        Ok(_) => String::new(),
+    }
+}
+
+/// The route the invitations of this keeper carry.
+pub fn route_of(s: &State) -> KResult<Route> {
+    let r = Route { edge: s.route_edge.clone(), relay: s.route_relay.clone(), edge_cert: decode(&s.route_cert).unwrap_or_default() };
+    r.check().map_err(|e| KErr::Msg(format!("the stored route is not usable: {e}")))?;
+    Ok(r)
+}
+
+/// Keep the edge, the relay and the edge certificate (DER) that the invitations carry from now on.
+/// Codes issued earlier keep what they had.
+pub async fn set_route<P: Provider>(ctx: &Ctx<'_, P>, edge: &str, relay: &str, cert_der: &[u8]) -> KResult<()> {
+    let r = Route { edge: edge.to_string(), relay: relay.to_string(), edge_cert: cert_der.to_vec() };
+    r.check().map_err(|e| KErr::Msg(format!("the route is not usable: {e}")))?;
+    let _l = ctx.lock()?;
+    let mut s = State::load(&ctx.dir())?;
+    s.route_edge = r.edge;
+    s.route_relay = r.relay;
+    s.route_cert = encode(&r.edge_cert);
+    s.save(&ctx.dir())?;
+    Ok(())
 }
 
 /// Return to the content of an earlier revision, as a new one. Shown and approved like any plan.
@@ -385,7 +429,9 @@ pub async fn plan_rollback<P: Provider>(ctx: &Ctx<'_, P>, to: u64) -> KResult<(S
     let mut plan = base_plan(&s, PlanKind::Rollback);
     plan.topology_json = h.topology_json;
     plan.lease_secs = h.lease_secs;
-    let r = store_plan(&mut s, plan, ctx.now)?;
+    let warn = outdated_warning(ctx, &s).await;
+    let mut r = store_plan(&mut s, plan, ctx.now)?;
+    r.1 = format!("{warn}{}", r.1);
     s.save(&ctx.dir())?;
     Ok(r)
 }
@@ -399,7 +445,9 @@ pub async fn plan_retire<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<(String, Stri
     rev.extend(plan.slots.iter().map(|x| x.holder.clone()));
     plan.revoked = rev.into_iter().collect();
     plan.slots.clear();
-    let r = store_plan(&mut s, plan, ctx.now)?;
+    let warn = outdated_warning(ctx, &s).await;
+    let mut r = store_plan(&mut s, plan, ctx.now)?;
+    r.1 = format!("{warn}{}", r.1);
     s.save(&ctx.dir())?;
     Ok(r)
 }
@@ -647,7 +695,7 @@ pub async fn issue_code<P: Provider>(ctx: &Ctx<'_, P>, node: &str, index: u16, d
     let seed: [u8; 64] = decode(&s.claim_mlkem_seed).and_then(|v| v.try_into().ok()).ok_or_else(|| KErr::Msg("claim key".into()))?;
     let ml = MlKemKeypair::from_seed(&seed);
     let kx = *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(x)).as_bytes();
-    let inv = Invitation { meta: Meta::current(), topology: id.0, ticket, code_secret, cp_url: s.cp_url.clone(), keeper_x25519: kx, keeper_mlkem: ml.public().as_bytes().to_vec(), valid_until };
+    let inv = Invitation { meta: Meta::current(), topology: id.0, ticket, code_secret, cp_url: s.cp_url.clone(), keeper_x25519: kx, keeper_mlkem: ml.public().as_bytes().to_vec(), valid_until, route: route_of(&s)? };
     s.codes.push(Code { tag: encode(&tag), code_secret: encode(&code_secret), node: node.to_string(), index, needs_fingerprint: !direct, rebind, expires: valid_until, used: false, posted: false });
     s.save(&dir)?;
     ctx.crash("code_saved")?;
@@ -957,7 +1005,7 @@ pub async fn run_once<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<RunReport> {
             return Ok(rep);
         }
         if let Some(t) = held.delete_after {
-            rep.alerts.push(format!("a deletion of this topology is scheduled for {t} (asked for with the login alone); run `topology keep` to call it off"));
+            rep.alerts.push(format!("a deletion of this topology is scheduled for {t} (asked for with the login alone); run `ct-agent topology keeper keep` (owner key) to call it off"));
         }
         if let Err(e) = renew_lease_locked(ctx, &mut s, false).await {
             rep.errors.push(format!("renewing the freshness proof: {e}"));

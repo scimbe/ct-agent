@@ -91,7 +91,7 @@ fn report() -> Report {
 }
 
 pub(super) fn invitation() -> Invitation {
-    Invitation { meta: Meta::current(), topology: [1; 32], ticket: [2; 32], code_secret: [3; 32], cp_url: "https://cp.example".into(), keeper_x25519: [4; 32], keeper_mlkem: vec![5; MLKEM_PUB], valid_until: 1_790_086_400 }
+    Invitation { meta: Meta::current(), topology: [1; 32], ticket: [2; 32], code_secret: [3; 32], cp_url: "https://cp.example".into(), keeper_x25519: [4; 32], keeper_mlkem: vec![5; MLKEM_PUB], valid_until: 1_790_086_400, route: Route { edge: "edge.example:4433".into(), relay: "relay.example:4434".into(), edge_cert: [vec![0x30, 0x03, 2, 1, 1], vec![7; 40]].concat() } }
 }
 
 #[test]
@@ -291,16 +291,16 @@ fn the_claim_mac_covers_every_field_but_itself() {
 #[test]
 fn the_invitation_text_detects_a_typo_and_has_one_spelling_per_value() {
     let t = invitation().to_text();
-    assert!(t.starts_with("ct-join-1."));
+    assert!(t.starts_with("ct-join-2."));
     let mut chars: Vec<char> = t.chars().collect();
     let i = 20;
     chars[i] = if chars[i] == 'a' { 'b' } else { 'a' };
     let typo: String = chars.into_iter().collect();
     assert!(Invitation::from_text(&typo).is_err());
-    assert!(Invitation::from_text(&t.replace("ct-join-1.", "ct-join-2.")).is_err());
+    assert!(Invitation::from_text(&t.replace("ct-join-2.", "ct-join-3.")).is_err());
     assert!(Invitation::from_text("").is_err());
     // Upper case is the same value; a changed trailing padding bit is not.
-    assert_eq!(Invitation::from_text(&t.to_uppercase().replace("CT-JOIN-1.", "ct-join-1.")).ok(), Some(invitation()));
+    assert_eq!(Invitation::from_text(&t.to_uppercase().replace("CT-JOIN-2.", "ct-join-2.")).ok(), Some(invitation()));
 }
 
 #[test]
@@ -355,4 +355,48 @@ fn chain_material_and_the_claim_seal_key() {
     assert_ne!(claim_seal_secret(&[1; 32]), claim_seal_secret(&[2; 32]));
     let s = claim_seal_secret(&[1; 32]);
     assert_ne!(s[..32], s[32..], "two halves of one key are not the same bytes");
+}
+
+#[test]
+fn the_invitation_carries_a_route_that_is_read_strictly() {
+    let inv = invitation();
+    let back = Invitation::from_text(&inv.to_text()).unwrap();
+    assert_eq!(back, inv);
+    assert_eq!(back.route.edge, "edge.example:4433");
+    // No route at all is fine (the owner gave none).
+    let mut none = invitation();
+    none.route = Route::default();
+    assert_eq!(Invitation::from_text(&none.to_text()).unwrap().route, Route::default());
+    // What is not a route is refused, when read as well as when made.
+    let mut bad: Vec<(&str, Route)> = Vec::new();
+    let r = invitation().route;
+    bad.push(("relay without edge", Route { edge: String::new(), ..r.clone() }));
+    bad.push(("edge without certificate", Route { edge_cert: vec![], ..r.clone() }));
+    bad.push(("edge without port", Route { edge: "edge.example".into(), ..r.clone() }));
+    bad.push(("edge port 0", Route { edge: "edge.example:0".into(), ..r.clone() }));
+    bad.push(("edge with a space", Route { edge: "ed ge.example:1".into(), ..r.clone() }));
+    bad.push(("relay not an address", Route { relay: "relay".into(), ..r.clone() }));
+    bad.push(("certificate not DER", Route { edge_cert: vec![1, 2, 3], ..r.clone() }));
+    bad.push(("certificate too long", Route { edge_cert: [vec![0x30], vec![0; MAX_EDGE_CERT]].concat(), ..r.clone() }));
+    for (what, route) in bad {
+        assert!(route.check().is_err(), "{what}");
+        let mut i = invitation();
+        i.route = route;
+        assert!(Invitation::decode(&i.encode()).is_err(), "{what}: read back");
+    }
+    // The first version is named as such, other texts are not invitations, and every cut or
+    // appended byte is refused.
+    let old = inv.to_text().replacen("ct-join-2.", "ct-join-1.", 1);
+    assert!(Invitation::from_text(&old).unwrap_err().to_string().contains("first version"));
+    let bytes = inv.encode();
+    for n in [0, 1, bytes.len() / 2, bytes.len() - 1] {
+        assert!(Invitation::decode(&bytes[..n]).is_err(), "cut at {n}");
+    }
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(Invitation::decode(&longer).is_err());
+    // A type 4 message (the first version) is another type for this reader.
+    let mut v1 = bytes;
+    v1[4] = 4;
+    assert!(Invitation::decode(&v1).is_err());
 }

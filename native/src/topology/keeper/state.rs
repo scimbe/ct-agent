@@ -214,6 +214,13 @@ pub struct State {
     pub baseline: Option<String>,
     /// The checkpoint still has to reach the provider.
     pub checkpoint_unsent: bool,
+    /// The edge, the relay and the edge certificate (hex of the DER) the owner's invitations carry.
+    #[serde(default)]
+    pub route_edge: String,
+    #[serde(default)]
+    pub route_relay: String,
+    #[serde(default)]
+    pub route_cert: String,
     /// The state as it was before a recovery signed its checkpoint. If the control plane refuses
     /// that checkpoint, nothing of it is kept: this state comes back, with only the epoch that was
     /// signed remembered, and the recovery can be run again.

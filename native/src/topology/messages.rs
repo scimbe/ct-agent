@@ -44,8 +44,10 @@ const MAGIC: &[u8; 4] = b"CTMS";
 const T_SLICE: u8 = 1;
 const T_CLAIM: u8 = 2;
 const T_REPORT: u8 = 3;
-const T_INVITE: u8 = 4;
 const T_CHAIN: u8 = 5;
+/// The invitation, with a route (edge, relay, edge certificate). The first invitation (type 4, text
+/// `ct-join-1.`, no route) is not read any more.
+const T_INVITE2: u8 = 6;
 /// Longest chain material (bundles are bounded by [`MAX_BUNDLES`] and [`MAX_BUNDLE`] each; this caps the sum).
 pub const MAX_CHAIN: usize = 8 * 1024 * 1024;
 
@@ -66,6 +68,10 @@ pub const MAX_AUTHOR_KEY: usize = 4096;
 pub const MAX_EVENTS: usize = 64;
 pub const MAX_EVENT_TEXT: usize = 128;
 pub const MAX_URL: usize = 256;
+/// Longest edge or relay address (`host:port`).
+pub const MAX_ADDR: usize = 256;
+/// Longest edge trust-root certificate (DER), as the agent's own fetch allows.
+pub const MAX_EDGE_CERT: usize = 16 * 1024;
 /// Bytes of an ML-KEM-768 public key.
 pub const MLKEM_PUB: usize = 1184;
 /// Bytes of an encoded `SignedChannelGrant` (fixed).
@@ -740,22 +746,65 @@ pub struct Invitation {
     pub keeper_mlkem: Vec<u8>,
     /// The ticket is no use after this time.
     pub valid_until: u64,
+    /// Where the machine finds the way: the owner's own edge and relay and the edge's trust root.
+    pub route: Route,
 }
 
-const TEXT_PREFIX: &str = "ct-join-1.";
+/// What a joining machine needs besides the keeper's address: taken from the owner's own settings
+/// when the code is made. All empty means the owner gave none (the machine needs it another way).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Route {
+    /// `host:port` of the edge.
+    pub edge: String,
+    /// `host:port` of the relay, or empty.
+    pub relay: String,
+    /// DER of the certificate the edge is trusted by, or empty when `edge` is.
+    pub edge_cert: Vec<u8>,
+}
+
+fn addr_ok(a: &str) -> bool {
+    let Some((host, port)) = a.rsplit_once(':') else { return false };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    !host.is_empty() && host.len() <= MAX_HOST && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b)) && port.parse::<u16>().is_ok_and(|p| p > 0) && port.len() <= 5
+}
+
+impl Route {
+    /// The rules a route is held to when made and when read.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.edge.is_empty() {
+            return if self.relay.is_empty() && self.edge_cert.is_empty() { Ok(()) } else { Err("a relay or certificate without an edge") };
+        }
+        if !addr_ok(&self.edge) {
+            return Err("the edge is not host:port");
+        }
+        if !self.relay.is_empty() && !addr_ok(&self.relay) {
+            return Err("the relay is not host:port");
+        }
+        if self.edge_cert.is_empty() {
+            return Err("an edge needs its certificate");
+        }
+        if self.edge_cert.len() > MAX_EDGE_CERT || self.edge_cert[0] != 0x30 {
+            return Err("the certificate is not DER");
+        }
+        Ok(())
+    }
+}
+
+const TEXT_PREFIX: &str = "ct-join-2.";
+const OLD_TEXT_PREFIX: &str = "ct-join-1.";
 
 impl Invitation {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
-        head(&mut e, T_INVITE, &self.meta);
-        e.raw(&self.topology).raw(&self.ticket).raw(&self.code_secret).str(&self.cp_url).raw(&self.keeper_x25519).bytes(&self.keeper_mlkem).u64(self.valid_until);
+        head(&mut e, T_INVITE2, &self.meta);
+        e.raw(&self.topology).raw(&self.ticket).raw(&self.code_secret).str(&self.cp_url).raw(&self.keeper_x25519).bytes(&self.keeper_mlkem).u64(self.valid_until).str(&self.route.edge).str(&self.route.relay).bytes(&self.route.edge_cert);
         self.meta.put_tail(&mut e);
         e.finish()
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut d = Dec::new(bytes);
-        let hd = read_head(&mut d, T_INVITE)?;
+        let hd = read_head(&mut d, T_INVITE2)?;
         let topology = d.array::<32>()?;
         let ticket = d.array::<32>()?;
         let code_secret = d.array::<32>()?;
@@ -763,12 +812,17 @@ impl Invitation {
         let keeper_x25519 = d.array::<32>()?;
         let keeper_mlkem = fixed_bytes(&mut d, MLKEM_PUB, "ML-KEM public key has the wrong length")?;
         let valid_until = d.u64()?;
+        let edge = ascii_text(&mut d, MAX_ADDR)?;
+        let relay = ascii_text(&mut d, MAX_ADDR)?;
+        let edge_cert = d.bytes(MAX_EDGE_CERT)?.to_vec();
+        let route = Route { edge, relay, edge_cert };
+        route.check().map_err(|reason| d.err(reason))?;
         let meta = Meta::read_tail(&mut d, hd)?;
         d.finish()?;
-        Ok(Invitation { meta, topology, ticket, code_secret, cp_url, keeper_x25519, keeper_mlkem, valid_until })
+        Ok(Invitation { meta, topology, ticket, code_secret, cp_url, keeper_x25519, keeper_mlkem, valid_until, route })
     }
 
-    /// `ct-join-1.<base32>.<check>`: RFC 4648 base32 without padding, lower case, and four
+    /// `ct-join-2.<base32>.<check>`: RFC 4648 base32 without padding, lower case, and four
     /// characters of check (SHA-256) so a mistyped code is told from a wrong one.
     pub fn to_text(&self) -> String {
         let body = self.encode();
@@ -778,6 +832,9 @@ impl Invitation {
     pub fn from_text(text: &str) -> Result<Self, DecodeError> {
         let bad = |reason: &'static str| DecodeError { at: "invitation".into(), reason };
         let t = text.trim().to_ascii_lowercase();
+        if t.starts_with(OLD_TEXT_PREFIX) {
+            return Err(bad("an invitation of the first version: ask the owner for a new one"));
+        }
         let rest = t.strip_prefix(TEXT_PREFIX).ok_or_else(|| bad("not an invitation (wrong start)"))?;
         let (b32, check) = rest.rsplit_once('.').ok_or_else(|| bad("the check is missing"))?;
         let body = unbase32(b32).ok_or_else(|| bad("not base32"))?;
@@ -790,7 +847,7 @@ impl Invitation {
 
 fn check4(body: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let h = Sha256::digest([&b"ct-join-1 check"[..], body].concat());
+    let h = Sha256::digest([&b"ct-join-2 check"[..], body].concat());
     base32(&h[..3]).chars().take(4).collect()
 }
 

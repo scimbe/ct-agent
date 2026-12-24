@@ -23,6 +23,9 @@ struct Opts {
     keys: Option<PathBuf>,
     confirm: Option<String>,
     label: Option<String>,
+    edge: Option<String>,
+    relay: Option<String>,
+    edge_cert: Option<PathBuf>,
     lease_secs: Option<u64>,
     grant_secs: Option<u64>,
     to: Option<PathBuf>,
@@ -32,7 +35,7 @@ struct Opts {
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, confirm: None, label: None, lease_secs: None, grant_secs: None, to: None, owner_keys: std::env::var_os("CT_TOPOLOGY_OWNER_KEYS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from), flags: vec![], rest: vec![] };
+    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, confirm: None, label: None, edge: None, relay: None, edge_cert: None, lease_secs: None, grant_secs: None, to: None, owner_keys: std::env::var_os("CT_TOPOLOGY_OWNER_KEYS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from), flags: vec![], rest: vec![] };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -43,6 +46,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--grant-secs" => o.grant_secs = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--grant-secs needs a number of seconds")?),
             "--to" => o.to = Some(it.next().ok_or("--to needs a value")?.into()),
             "--owner-keys-dir" => o.owner_keys = Some(it.next().ok_or("--owner-keys-dir needs a value")?.into()),
+            "--edge" => o.edge = Some(it.next().ok_or("--edge needs host:port")?.clone()),
+            "--relay" => o.relay = Some(it.next().ok_or("--relay needs host:port")?.clone()),
+            "--edge-cert" => o.edge_cert = Some(it.next().ok_or("--edge-cert needs a file")?.into()),
             "--label" => o.label = Some(it.next().ok_or("--label needs a value")?.clone()),
             "--confirm" => o.confirm = Some(it.next().ok_or("--confirm needs a value")?.clone()),
             "--keys-dir" => o.keys = Some(it.next().ok_or("--keys-dir needs a value")?.into()),
@@ -115,11 +121,41 @@ pub fn no_core_dumps() {
     }
 }
 
+/// The certificate in a file, PEM or DER, as DER bytes.
+fn cert_der(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.starts_with(b"-----BEGIN") {
+        let (_, pem) = x509_parser::pem::parse_x509_pem(&raw).map_err(|e| format!("{}: not a PEM certificate ({e})", path.display()))?;
+        return Ok(pem.contents);
+    }
+    Ok(raw)
+}
+
+/// Set the route the invitations carry when it is given (flags, with the owner's own settings
+/// `CT_AGENT_EDGE`, `CT_CHANNEL_RELAY` and `CT_TOPOLOGY_EDGE_CERT_FILE` filling what is missing);
+/// with no flag at all, the settings are used only while the keeper holds no route yet.
+async fn apply_route(ctx: &Ctx<'_, Http>, o: &Opts) -> Result<(), Fail> {
+    let env = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let explicit = o.edge.is_some() || o.relay.is_some() || o.edge_cert.is_some();
+    let held = State::load(&ctx.dir()).map(|s| !s.route_edge.is_empty()).unwrap_or(false);
+    if !explicit && held {
+        return Ok(());
+    }
+    let edge = o.edge.clone().or_else(|| env("CT_AGENT_EDGE"));
+    let relay = o.relay.clone().or_else(|| env("CT_CHANNEL_RELAY")).unwrap_or_default();
+    let cert = o.edge_cert.clone().or_else(|| env("CT_TOPOLOGY_EDGE_CERT_FILE").map(PathBuf::from));
+    match (edge, cert) {
+        (Some(e), Some(c)) => set_route(ctx, &e, &relay, &cert_der(&c).map_err(Fail::Other)?).await.map_err(Fail::from),
+        _ if explicit => Err(Fail::Usage("--edge <host:port> and --edge-cert <file> belong together (the relay is optional)".into())),
+        _ => Ok(()),
+    }
+}
+
 /// The login the person has: the token `ct-agent login` (device grant) stored and refreshes, or
 /// `CT_OIDC_TOKEN` / `CT_OIDC_TOKEN_FILE`, exactly as the other commands that talk to the control
 /// plane take it. It is used for registering and erasing a topology, nothing else.
 async fn login_token() -> Result<String, Fail> {
-    crate::login::resolve_oidc_token().await.map_err(Fail::Other)
+    crate::login::resolve_oidc_token().await.map_err(|e| Fail::Other(format!("{e}\nThere is no login under `topology`: sign in with `ct-agent login` (or set CT_OIDC_TOKEN / CT_OIDC_TOKEN_FILE), then run this again.")))
 }
 
 fn store(o: &Opts) -> Result<Store, String> {
@@ -253,6 +289,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
         }
         "rebind" => {
             let (node, index) = place(&o.rest)?;
+            apply_route(&ctx, o).await?;
             let text = issue_code(&ctx, &node, index, o.flags.iter().any(|f| f == "--direct"), true).await?;
             println!("{text}");
             println!("Give this to the new machine. When it has claimed it, `topology codes confirm` with the fingerprint it shows moves the place (owner key).");
@@ -292,6 +329,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
             _ => {
                 let (node, index) = place(&o.rest)?;
                 let direct = o.flags.iter().any(|f| f == "--direct");
+                apply_route(&ctx, o).await?;
                 let text = issue_code(&ctx, &node, index, direct, false).await?;
                 println!("{text}");
                 if direct {
@@ -455,12 +493,12 @@ pub fn help_text(group: Group, name: &str) -> Option<String> {
             "ct-agent topology approve 3fa9c1d2...",
         ),
         "codes" => (
-            "  <node> [index]      issue a one-time join code for that place\n  --direct            the machine needs no typed fingerprint (carry the code there yourself)\n  list                show the waiting claims and the refused ones; fetches new claims first\n  confirm <id> <fingerprint>\n                      admit a waiting claim with the fingerprint the machine shows\n  --label <name>      with confirm: the name this machine gets in the topology. Needed when another\n                      machine has that name; the label a machine joins with is its host name unless\n                      it is given another, and it is the owner's to change.\n",
+            "  <node> [index]      issue a one-time join code for that place\n  --edge <host:port>  the edge the machine connects to; with --edge-cert <file> (PEM or DER, the edge's trust root)\n                      and optionally --relay <host:port> it goes into the code, so joining needs only the code.\n                      Taken from CT_AGENT_EDGE, CT_CHANNEL_RELAY and CT_TOPOLOGY_EDGE_CERT_FILE when not given, and kept\n  --direct            the machine needs no typed fingerprint (carry the code there yourself)\n  list                show the waiting claims and the refused ones; fetches new claims first\n  confirm <id> <fingerprint>\n                      admit a waiting claim with the fingerprint the machine shows\n  --label <name>      with confirm: the name this machine gets in the topology. Needed when another\n                      machine has that name; the label a machine joins with is its host name unless\n                      it is given another, and it is the owner's to change.\n",
             "ct-agent topology codes web 0\nct-agent topology codes confirm 4 abcde-fghij-klmno-pqrst --label \"server 2\"",
         ),
-        "rebind" => ("  <node> [index]      the place to move to another machine\n  --direct            no typed fingerprint\n", "ct-agent topology rebind web 0"),
+        "rebind" => ("  <node> [index]      the place to move to another machine\n  --direct            no typed fingerprint\n  --edge/--relay/--edge-cert  as for `codes`: the route the code carries\n", "ct-agent topology rebind web 0"),
         "rollback" => ("  <revision>          the earlier revision whose content becomes a new revision\n", "ct-agent topology rollback 3"),
-        "retire" => ("  erase               after the retirement was approved: remove the topology at the control plane\n", "ct-agent topology retire\nct-agent topology retire erase"),
+        "retire" => ("  erase               after the retirement was approved: remove the topology at the control plane (needs the login of `ct-agent login`)\n", "ct-agent topology retire\nct-agent topology retire erase"),
         "backup" => (
             "  --file <file>       where to write the backup (required)\n  --show-code         print the recovery code even where there is no terminal\n  --own-passphrase    use a passphrase of your own instead of a generated recovery code\n  check --file <f>    try a backup without restoring it\n  --restore --file <f> restore it on an empty machine\n",
             "ct-agent topology backup --file /media/usb/keeper.ctbk",
