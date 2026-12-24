@@ -331,6 +331,9 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
         if desired.is_none() && self.follower.proof_until() != 0 && now >= self.follower.proof_until() {
             self.say("nothing proves any longer that this machine belongs to the topology (it was removed, or the owner's keeper has not renewed the proof and the control plane has nothing newer): no connection runs. Asking again, at longer and longer intervals; ask the owner if this is not expected".to_string());
         }
+        if desired.is_some() && self.follower.slice_pending() {
+            self.say(format!("revision {} is verified but its slice for this machine has not come; the connections of the earlier slice run no longer than the proof of the earlier revision allows (until {})", self.follower.number(), self.follower.slice_until_for_say()));
+        }
         let refused = self.follower.refused_targets();
         if !refused.is_empty() {
             self.say(format!("this machine refuses to dial {} for the owner's slice: it was not allowed here; name a host you accept with --allow-target <host>", refused.join(", ")));

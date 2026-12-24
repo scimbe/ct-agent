@@ -317,6 +317,16 @@ impl Follower {
         Ok(slot)
     }
 
+    /// A newer head is held than the one the held slice belongs to: its slice has not come yet.
+    pub fn slice_pending(&self) -> bool {
+        self.slice.is_some() && !self.slice_is_current()
+    }
+
+    /// Until when (Unix seconds) the earlier slice may run while the new one is missing.
+    pub fn slice_until_for_say(&self) -> u64 {
+        self.proof_until.min(self.slice_until)
+    }
+
     /// Does the held slice belong to the head that is held (number and epoch)?
     fn slice_is_current(&self) -> bool {
         self.slice.as_ref().is_some_and(|s| s.number == self.state.number() && s.epoch == self.state.epoch())

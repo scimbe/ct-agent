@@ -481,6 +481,22 @@ fn ten_minutes_without_the_control_plane_end_nothing() {
     });
 }
 
+/// The provider serves the new revision and its proof but not the slice for this machine: the
+/// node says so, and the earlier slice runs no longer than the earlier proof.
+#[test]
+fn a_withheld_slice_is_said() {
+    rt().block_on(async {
+        let mut rig = Rig::new(prepare());
+        let mut eng = rig.engine(Arc::new(NoFault), NOW);
+        rig.serve(0);
+        eng.tick(NOW + 1).await.unwrap();
+        rig.serve(1);
+        rig.cp.0.borrow_mut().slices.remove(&2);
+        eng.tick(NOW + 20).await.unwrap();
+        assert!(eng.log.iter().any(|l| l.contains("has not come")), "{:?}", eng.log);
+    });
+}
+
 /// Acceptance: the control plane keeps answering "valid" and withholds the revision that takes
 /// a peer out. The session ends when the proof held ends, at the latest.
 #[test]
