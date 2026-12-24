@@ -42,6 +42,8 @@ pub struct ChainBatch {
     /// The newest freshness proof the provider holds, for the head of `bundles`. A node never
     /// takes the provider's word that a head is fresh, only this proof, checked.
     pub lease: Option<LeaseProof>,
+    /// The source has more revisions after the last one given; ask again at once.
+    pub more: bool,
 }
 
 /// A freshness proof with the delegation of its key.
@@ -59,7 +61,7 @@ pub struct LeaseProof {
 #[allow(async_fn_in_trait)]
 pub trait ChainSource {
     /// Revisions after `after` and the newest proof (`ChainMaterial` of the keeper's messages).
-    async fn chain_after(&self, after: u64) -> Result<ChainBatch, SourceError>;
+    async fn chain_after(&self, after: u64, epoch: u64) -> Result<ChainBatch, SourceError>;
     /// The sealed slice of `slot`, if one is newer than revision `after`.
     async fn slice(&self, slot: [u8; 32], after: u64) -> Result<Option<Vec<u8>>, SourceError>;
 }

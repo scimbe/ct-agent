@@ -33,7 +33,7 @@ struct Script {
 struct Cp(Rc<RefCell<Script>>);
 
 impl ChainSource for Cp {
-    async fn chain_after(&self, after: u64) -> Result<ChainBatch, SourceError> {
+    async fn chain_after(&self, after: u64, _epoch: u64) -> Result<ChainBatch, SourceError> {
         let mut s = self.0.borrow_mut();
         s.asked += 1;
         if s.down {
@@ -46,6 +46,7 @@ impl ChainSource for Cp {
             checkpoint: None,
             bundles: s.bundles.iter().filter(|(n, _)| *n > after).map(|(_, b)| b.clone()).collect(),
             lease: s.lease.clone().map(|(lease, delegation)| LeaseProof { lease, delegation, renewal: None }),
+            more: false,
         })
     }
     async fn slice(&self, _slot: [u8; 32], after: u64) -> Result<Option<Vec<u8>>, SourceError> {

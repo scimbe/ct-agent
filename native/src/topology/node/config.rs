@@ -36,7 +36,7 @@ pub const MACHINE_SETTINGS: &[&str] = &[
 
 /// Settings the signed slice may add (a subset of what the machine may set, for what the
 /// topology itself decides).
-pub const SLICE_SETTINGS: &[&str] = &["CT_CHANNEL_RELAY_ONLY"];
+pub const SLICE_SETTINGS: &[&str] = &["CT_CHANNEL_RELAY_ONLY", "CT_CHANNEL_FORWARD_ALLOW", "CT_CHANNEL_FORWARD_ALLOW_NON_LOOPBACK"];
 
 /// Names no source may set: they are written last and win.
 pub fn is_fixed(name: &str) -> bool {
@@ -185,6 +185,24 @@ mod tests {
         let env = child_env(&spec(Side::Initiate, 1), 60, "https://cp.example", &[], Path::new("/k"), Path::new("/p"));
         for (k, _) in &env {
             assert!(!crate::topology::node::lifeline::SECRET_NAMES.contains(&k.as_str()), "{k}");
+        }
+    }
+
+    /// A provider that names another edge can only change *where* the process dials. Everything
+    /// that decides *whom* it talks to (peer keys, grant check, `pq-required`, the channel id the
+    /// handshake is bound to) is the same for every edge address.
+    #[test]
+    fn another_edge_address_changes_where_the_process_dials_and_nothing_about_whom() {
+        let at = |edge: &str| {
+            let machine = vec![("CT_CHANNEL_BROKER".to_string(), edge.to_string()), ("CT_CHANNEL_RELAY".to_string(), edge.to_string())];
+            child_env(&spec(Side::Initiate, 1), 60, "https://cp.example", &machine, Path::new("/k"), Path::new("/p"))
+        };
+        let (good, rogue) = (at("edge.example:9443"), at("203.0.113.9:9443"));
+        let strip = |v: &[(String, String)]| v.iter().filter(|(k, _)| k != "CT_CHANNEL_BROKER" && k != "CT_CHANNEL_RELAY").cloned().collect::<Vec<_>>();
+        assert_eq!(strip(&good), strip(&rogue));
+        assert_ne!(get(&good, "CT_CHANNEL_BROKER"), get(&rogue, "CT_CHANNEL_BROKER"));
+        for fixed in ["CT_CHANNEL_PEER_PIN", "CT_CHANNEL_REQUIRE_PEER_GRANT", "CT_MESH_E2E", "CT_MESH_PQ_CHANNEL_ID", "CT_CHANNEL_OPERATOR_PUBKEY"] {
+            assert!(get(&rogue, fixed).is_some(), "{fixed}");
         }
     }
 }

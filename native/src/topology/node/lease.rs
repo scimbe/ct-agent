@@ -330,12 +330,33 @@ impl Follower {
                 peers,
                 grant: c.grant.grant.clone(),
                 grant_key,
-                settings: if c.relay_only { vec![("CT_CHANNEL_RELAY_ONLY".to_string(), "1".to_string())] } else { Vec::new() },
+                settings: slice_settings(c),
             };
             channels.insert(id, spec);
         }
         Some(Desired { number: self.state.number(), channels })
     }
+}
+
+/// The settings the signed slice gives one channel process: the relay-only wish, and on the
+/// accepting side the targets its peers may ask it to dial (`CT_CHANNEL_FORWARD_ALLOW`, exactly
+/// the services of the slice and nothing else; the process refuses every other target).
+fn slice_settings(c: &messages::ChannelEntry) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if c.relay_only {
+        out.push(("CT_CHANNEL_RELAY_ONLY".to_string(), "1".to_string()));
+    }
+    if c.side == messages::Side::Accept && !c.services.is_empty() {
+        let mut targets: Vec<String> = c.services.iter().map(|s| if s.host.contains(':') { format!("[{}]:{}", s.host, s.port) } else { format!("{}:{}", s.host, s.port) }).collect();
+        targets.sort();
+        targets.dedup();
+        let loopback = |h: &str| h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
+        if c.services.iter().any(|s| !loopback(&s.host)) {
+            out.push(("CT_CHANNEL_FORWARD_ALLOW_NON_LOOPBACK".to_string(), "1".to_string()));
+        }
+        out.push(("CT_CHANNEL_FORWARD_ALLOW".to_string(), targets.join(",")));
+    }
+    out
 }
 
 fn hex(b: &[u8]) -> String {
@@ -548,5 +569,23 @@ mod tests {
         let mut g = w.follower();
         assert!(g.replay(&log[0], NOW).is_err());
         assert_eq!(g.number(), 0);
+    }
+
+    #[test]
+    fn the_accepting_side_may_dial_exactly_the_services_of_its_slice() {
+        let w = World::new();
+        let mut plain = w.slice_plain(w.slot_ref("api", 0), NOW + DAY);
+        let svc = |n: &str, h: &str, p: u16| messages::ServiceEntry { name: n.into(), host: h.into(), port: p };
+        plain.channels[0].side = messages::Side::Accept;
+        plain.channels[0].services = vec![svc("db", "127.0.0.1", 5432), svc("web", "127.0.0.1", 80)];
+        let s = slice_settings(&plain.channels[0]);
+        assert!(s.contains(&("CT_CHANNEL_FORWARD_ALLOW".to_string(), "127.0.0.1:5432,127.0.0.1:80".to_string())));
+        assert!(!s.iter().any(|(k, _)| k == "CT_CHANNEL_FORWARD_ALLOW_NON_LOOPBACK"), "loopback targets need no second grant");
+        plain.channels[0].services.push(svc("x", "web.internal", 8080));
+        let s = slice_settings(&plain.channels[0]);
+        assert!(s.contains(&("CT_CHANNEL_FORWARD_ALLOW_NON_LOOPBACK".to_string(), "1".to_string())));
+        // The initiating side gets no allow list: it dials nothing for its peer.
+        plain.channels[0].side = messages::Side::Initiate;
+        assert!(slice_settings(&plain.channels[0]).iter().all(|(k, _)| !k.starts_with("CT_CHANNEL_FORWARD")));
     }
 }

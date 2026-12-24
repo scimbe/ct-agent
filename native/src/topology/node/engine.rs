@@ -231,24 +231,36 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
     /// leave the state as it was.
     async fn fetch(&mut self, now: u64) -> bool {
         let mut answered = true;
-        match self.source.chain_after(self.follower.number()).await {
-            Ok(batch) => {
-                if batch.checkpoint.is_some() || !batch.bundles.is_empty() {
-                    if let Err(e) = self.follower.ingest_chain(&batch.bundles, batch.checkpoint.as_deref(), now) {
-                        if !matches!(e, Refusal::Older { .. }) {
-                            self.log.push(format!("chain: {e}"));
+        // A long chain comes in pages: take them one after the other, each checked before the
+        // next is asked for, with a bound so a source that never ends cannot keep the node here.
+        for _ in 0..64 {
+            let epoch = self.follower.chain().epoch();
+            match self.source.chain_after(self.follower.number(), epoch).await {
+                Ok(batch) => {
+                    let before = self.follower.number();
+                    if batch.checkpoint.is_some() || !batch.bundles.is_empty() {
+                        if let Err(e) = self.follower.ingest_chain(&batch.bundles, batch.checkpoint.as_deref(), now) {
+                            if !matches!(e, Refusal::Older { .. }) {
+                                self.log.push(format!("chain: {e}"));
+                            }
                         }
                     }
-                }
-                if let Some(p) = batch.lease {
-                    if let Err(e) = self.follower.ingest_lease(&p.lease, &p.delegation, p.renewal.as_deref(), now) {
-                        self.log.push(format!("proof: {e}"));
+                    // The proof is for the head: only the last page is followed by it.
+                    if let (false, Some(p)) = (batch.more, batch.lease) {
+                        if let Err(e) = self.follower.ingest_lease(&p.lease, &p.delegation, p.renewal.as_deref(), now) {
+                            self.log.push(format!("proof: {e}"));
+                        }
+                    }
+                    // Only a page that moved the chain is followed by another.
+                    if !(batch.more && self.follower.number() != before) {
+                        break;
                     }
                 }
-            }
-            Err(e) => {
-                answered = false;
-                self.note_source_error(&e);
+                Err(e) => {
+                    answered = false;
+                    self.note_source_error(&e);
+                    break;
+                }
             }
         }
         let wanted = self.follower.slice_number() != Some(self.follower.number());

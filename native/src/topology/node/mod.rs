@@ -19,6 +19,7 @@ pub mod child_entry;
 pub mod cleanup;
 pub mod config;
 pub mod engine;
+pub mod join;
 #[cfg(test)]
 mod fixture;
 #[cfg(all(test, unix))]
@@ -26,6 +27,7 @@ mod model_tests;
 pub mod lease;
 pub mod reconcile;
 pub mod source;
+pub mod source_http;
 pub mod state;
 #[cfg(unix)]
 pub mod child;
@@ -38,7 +40,7 @@ use super::{not_available, Group, Spec};
 
 /// The commands this module answers for.
 pub const COMMANDS: &[Spec] = &[
-    Spec { group: Group::Topology, name: "join", summary: "Join this machine to a topology", available: false },
+    Spec { group: Group::Topology, name: "join", summary: "Join this machine to a topology", available: true },
     Spec { group: Group::Node, name: "run", summary: "Run this machine's channel processes", available: true },
 ];
 
@@ -46,6 +48,7 @@ pub const COMMANDS: &[Spec] = &[
 pub async fn run(group: Group, command: &str, args: &[String]) -> i32 {
     match (group, command) {
         (Group::Node, "run") => Box::pin(run_node(args)).await,
+        (Group::Topology, "join") => Box::pin(join::run(args)).await,
         _ => not_available(group, command),
     }
 }
@@ -68,23 +71,10 @@ async fn run_node(args: &[String]) -> i32 {
 mod run_main {
     use super::engine::{Engine, Exit, NoFault, SystemClock, Timing};
     use super::lease::OwnKeys;
-    use super::source::{ChainBatch, ChainSource, SourceError};
+    use super::source_http::HttpSource;
     use super::state::Dir;
     use crate::topology::keys::Store;
     use std::sync::Arc;
-
-    /// Until the control plane serves the chain and the proof to members, there is nothing to
-    /// fetch from: every call says so, and the node keeps what it has.
-    struct PendingSource;
-
-    impl ChainSource for PendingSource {
-        async fn chain_after(&self, _after: u64) -> Result<ChainBatch, SourceError> {
-            Err(SourceError::NoRoute)
-        }
-        async fn slice(&self, _slot: [u8; 32], _after: u64) -> Result<Option<Vec<u8>>, SourceError> {
-            Err(SourceError::NoRoute)
-        }
-    }
 
     fn scope_of(args: &[String]) -> Result<String, String> {
         let mut it = args.iter();
@@ -165,8 +155,22 @@ mod run_main {
                 return 1;
             }
         };
+        let topology = match super::engine::decode32(&pinned.topology) {
+            Some(t) => t,
+            None => {
+                eprintln!("ct-agent node run: node.json holds no topology id");
+                return 1;
+            }
+        };
+        let source = match HttpSource::new(&pinned.cp_url, topology, bundle.ed25519.expose()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ct-agent node run: {e}");
+                return 1;
+            }
+        };
         let clock = SystemClock;
-        let mut engine = match Engine::open(dir, store, &scope, keys, PendingSource, runner, Timing::default(), Arc::new(NoFault), super::engine::Clock::now(&clock)) {
+        let mut engine = match Engine::open(dir, store, &scope, keys, source, runner, Timing::default(), Arc::new(NoFault), super::engine::Clock::now(&clock)) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("ct-agent node run: {e}");
