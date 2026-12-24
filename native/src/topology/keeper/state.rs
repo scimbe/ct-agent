@@ -305,27 +305,15 @@ pub fn take_lock(dir: &Path, wait: std::time::Duration) -> Result<Lock, StateErr
         }
     }
     let file = crate::topology::keys::open_key(&path)?;
+    // `flock` on Unix, `LockFileEx` on Windows, both through `std`.
     let start = std::time::Instant::now();
     loop {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            // SAFETY: flock on a descriptor we own; no memory is involved.
-            let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if r == 0 {
-                return Ok(Lock { _file: file });
-            }
+        match file.try_lock() {
+            Ok(()) => return Ok(Lock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < wait => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(StateError::Busy(path)),
+            Err(std::fs::TryLockError::Error(e)) => return Err(StateError::Io(path, e)),
         }
-        #[cfg(not(unix))]
-        {
-            return Ok(Lock { _file: file });
-        }
-        #[cfg(unix)]
-        if start.elapsed() >= wait {
-            return Err(StateError::Busy(path));
-        }
-        #[cfg(unix)]
-        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 

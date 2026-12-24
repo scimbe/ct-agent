@@ -62,6 +62,13 @@ pub fn build_claim(inv: &Invitation, bundle: &NodeBundle, label: &str, via: Via,
 }
 
 /// The name of this machine, as the system gives it (empty if it does not).
+#[cfg(windows)]
+fn host_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+/// The name of this machine, as the system gives it (empty if it does not).
+#[cfg(unix)]
 fn host_name() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: `buf` is a writable buffer of the length passed; gethostname writes at most that many bytes.

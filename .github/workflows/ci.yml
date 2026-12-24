@@ -160,6 +160,35 @@ jobs:
       - name: Clippy (panic-free gate, -D warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  platforms:
+    # Every release binary that the Linux jobs above do not build. Without this job a call that
+    # one system does not have (`libc::gethostname` on Windows) was found only by the release
+    # run, after the tag was set. A full build, not `cargo check`: it also finds what is
+    # missing at link time. Same runners, targets and package as in release.yml.
+    needs: gate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-latest, target: i686-pc-windows-msvc }
+          - { os: windows-latest, target: aarch64-pc-windows-msvc }
+          - { os: macos-15,       target: aarch64-apple-darwin }
+          - { os: macos-15,       target: x86_64-apple-darwin }
+    env:
+      RUSTFLAGS: "-D warnings"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Add target
+        run: rustup target add ${{ matrix.target }}
+      - name: Build (-D warnings)
+        run: cargo build -p ct-agent --locked --target ${{ matrix.target }}
+      - name: The lock of a keeper's state excludes a second command
+        if: matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-apple-darwin'
+        run: cargo test -p ct-agent --locked --target ${{ matrix.target }} --test keeper_lock
+
   soak:
     # ct-agent#179: the paused-time soak harness (native/src/soak.rs, a
     # `#[cfg(test)]` module). Each test drives one long-running state machine --
