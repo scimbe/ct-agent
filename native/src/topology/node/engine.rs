@@ -172,10 +172,12 @@ pub struct Engine<S: ChainSource, R: Runner> {
     pub print: bool,
     /// Not before this time is a failed enrolment tried again (the control plane limits requests).
     next_enrol: u64,
-    last_said: String,
+    said_at: BTreeMap<String, u64>,
     last_refusal: String,
     /// The verified state gives this machine no connection (or no proof is left): ask slowly.
     no_connection: bool,
+    /// Since when (Unix seconds) the machine has had no connection.
+    no_connection_since: u64,
     /// Lines for the operator; kept short and free of secrets.
     pub log: Vec<String>,
 }
@@ -195,7 +197,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
                 log.push(format!("replay: {e}"));
             }
         }
-        Ok(Engine { follower, dir, store, scope: scope.to_string(), source, runner, timing, fault, backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300), u32::MAX), last_fetch_ok: true, enrolled: BTreeMap::new(), print: false, next_enrol: 0, last_said: String::new(), last_refusal: String::new(), no_connection: false, log })
+        Ok(Engine { follower, dir, store, scope: scope.to_string(), source, runner, timing, fault, backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300), u32::MAX), last_fetch_ok: true, enrolled: BTreeMap::new(), print: false, next_enrol: 0, said_at: BTreeMap::new(), last_refusal: String::new(), no_connection: false, no_connection_since: 0, log })
     }
 
     /// The hosts this machine agrees to dial besides itself (see `--allow-target`).
@@ -315,8 +317,8 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
     }
 
     fn note_source_error(&mut self, e: &SourceError) {
-        // Waiting is all an outage does. The line is the same each time so a log shows a pattern.
-        self.note(format!("source: {e}"));
+        // Waiting is all an outage does. Said once in five minutes, in words.
+        self.say(format!("the control plane's answer could not be used ({e}); this machine keeps what it verified before and asks again"));
     }
 
     async fn persist(&mut self) -> Result<(), EngineError> {
@@ -332,7 +334,11 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
         let desired = self.follower.desired(now);
         let proof_over = desired.is_none() && self.follower.proof_until() != 0 && now >= self.follower.proof_until();
         let no_connection = desired.as_ref().is_some_and(|d| d.channels.is_empty());
+        let was = self.no_connection;
         self.no_connection = proof_over || no_connection;
+        if self.no_connection && !was {
+            self.no_connection_since = now;
+        }
         if self.no_connection {
             self.say(format!(
                 "This topology currently gives this machine no connection{}; the owner may have removed it. Its keys are kept. Ask the owner, or leave with `ct-agent node leave --scope {}` (not available yet in this preview: until then remove the folder of this scope). This machine asks again every few minutes.",
@@ -398,11 +404,19 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
 
     /// Say a line to the person (and keep it in the log). The same line twice in a row is said once.
     fn say(&mut self, line: String) {
-        if self.print && self.last_said != line {
-            eprintln!("ct-agent node: {line}");
+        // The same line again only after five minutes, however many other lines came between.
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let fresh = self.said_at.get(&line).is_none_or(|t| at >= t + 300);
+        if fresh {
+            if self.print {
+                eprintln!("ct-agent node: {line}");
+            }
+            self.said_at.insert(line.clone(), at);
+            if self.said_at.len() > 64 {
+                self.said_at.retain(|_, t| at < *t + 300);
+            }
+            self.note(line);
         }
-        self.last_said = line.clone();
-        self.note(line);
     }
 
     /// Tell the control plane which channels this node serves, whenever the grant of one is new.
@@ -455,12 +469,17 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
         Ok(Exit::Removed(report))
     }
 
-    /// Seconds to the next fetch. Normally `poll`; after a failed fetch the growing backoff; a
-    /// machine the topology gives nothing to asks every two to five minutes, jittered (`rand01`
-    /// in [0, 1)), so a removed machine does not hammer the control plane.
-    pub fn next_wait(&mut self, rand01: f64) -> u64 {
+    /// Seconds to the next fetch. Normally `poll`; after a failed fetch the growing backoff. A
+    /// machine that has had no connection for ten minutes asks every two to five minutes,
+    /// jittered (`rand01` in [0, 1)), so a removed machine does not hammer the control plane;
+    /// in the first ten minutes (an outage that just ended) it asks every half minute at most, so
+    /// it is back soon after the control plane is.
+    pub fn next_wait(&mut self, now: u64, rand01: f64) -> u64 {
         if self.no_connection {
-            return 120 + (rand01.clamp(0.0, 0.999) * 180.0) as u64;
+            if now >= self.no_connection_since + 600 {
+                return 120 + (rand01.clamp(0.0, 0.999) * 180.0) as u64;
+            }
+            return self.timing.poll.min(30);
         }
         if self.last_fetch_ok {
             self.timing.poll
@@ -504,7 +523,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
             let exit = if now >= next_fetch {
                 let e = self.bounded_tick(clock, now).await?;
                 // A failed fetch waits longer, up to five minutes; a good one waits `poll`.
-                let wait = self.next_wait(rand::random::<f64>());
+                let wait = self.next_wait(clock.now(), rand::random::<f64>());
                 next_fetch = clock.now() + wait.max(1);
                 e
             } else {

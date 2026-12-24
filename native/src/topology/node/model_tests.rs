@@ -524,8 +524,9 @@ fn a_withheld_revision_ends_the_session_with_the_lease() {
         eng.tick(t).await.unwrap();
         assert_eq!(rig.running().len(), 0, "the proof is over: the process is stopped");
         assert!(eng.log.iter().any(|l| l.contains("gives this machine no connection") && l.contains("Its keys are kept")), "said in words: {:?}", eng.log);
-        assert!(eng.next_wait(0.0) >= 120 && eng.next_wait(0.999) <= 300, "asks slowly, jittered");
-        assert_ne!(eng.next_wait(0.1), eng.next_wait(0.9));
+        assert!(eng.next_wait(until + 5, 0.0) <= 30, "just after an outage it asks soon");
+        assert!(eng.next_wait(until + 700, 0.0) >= 120 && eng.next_wait(until + 700, 0.999) <= 300, "later it asks slowly, jittered");
+        assert_ne!(eng.next_wait(until + 700, 0.1), eng.next_wait(until + 700, 0.9));
         assert!(!rig.files().is_empty(), "the keys are kept");
         // Serving the same old proof again does not bring it back.
         eng.tick(until + 100).await.unwrap();
