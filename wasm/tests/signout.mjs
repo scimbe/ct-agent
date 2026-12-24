@@ -172,6 +172,75 @@ for (const layout of ['sibling', 'cross']) {
       if (stack.sockets) assert.ok((await stack.sockets()) <= 1, 'no second session was opened');
     });
 
+    // Losing the focus is never graced (the rule in k.js: gaining it with the user's own press may be, losing it never):
+    // an armed or filled field in a document without the focus is emptied, whatever the pointer did just before. Each case
+    // below is one the old grace window (100 ms after a release, and while a button was thought to be down) let through.
+    test(`a field filled in a document that lost the focus is emptied, whatever the pointer did before (${name}, ${layout})`, async (t) => {
+      const stack = await startStack({ layout });
+      const browser = await launch(name);
+      t.after(async () => {
+        await browser.close();
+        stack.stop();
+      });
+      const { page } = await enrolled(browser, stack);
+      const frame = () => keysFrame(page, stack);
+      await page.click('#signout');
+      await page.waitForSelector('iframe.ct-keys-open');
+      await poll('the box is shown', async () => (await frame().evaluate(() => document.visibilityState + ':' + window.innerWidth)).startsWith('visible:'));
+      const phrase = await frame().evaluate(() => document.getElementById('so-phrase').textContent);
+      const input = () => frame().locator('#so-input');
+      const goDisabled = () => frame().evaluate(() => document.getElementById('so-go').disabled);
+      const emptied = async (what) => {
+        await poll(what, async () => (await input().inputValue()) === '');
+        assert.equal(await goDisabled(), true, what + ': the button is off');
+      };
+      await new Promise((r) => setTimeout(r, 1500)); // (a frame that has just been shown ignores presses for a moment)
+
+      // 1. The loss falls inside 100 ms of the release: the clock of the frame stands still from the press on (what a fast
+      //    runner does by itself: press, the whole phrase, and the press outside, all within one tenth of a second).
+      await input().click();
+      await frame().evaluate(() => { window.__now = Date.now; const t = Date.now(); Date.now = () => t; });
+      await input().pressSequentially(phrase);
+      assert.equal(await input().inputValue(), phrase);
+      await page.mouse.click(5, 5);
+      await emptied('the loss within 100 ms of the release');
+      await frame().evaluate(() => { Date.now = window.__now; });
+      await new Promise((r) => setTimeout(r, 400));
+
+      // 2. The button is released outside the frame (the frame may never see the release), then the focus leaves.
+      const box = await input().boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.keyboard.type(phrase);
+      assert.equal(await input().inputValue(), phrase);
+      await page.mouse.move(5, 5);
+      await page.mouse.up();
+      await page.mouse.click(5, 5);
+      await emptied('the release outside the frame, then the loss');
+      await new Promise((r) => setTimeout(r, 400));
+
+      // 3. A button that is still down (a release that never comes) cannot hold a loss of focus off, nor any later reset.
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.keyboard.type(phrase);
+      assert.equal(await input().inputValue(), phrase);
+      await page.evaluate(() => { document.body.tabIndex = -1; document.body.focus(); window.focus(); });
+      await emptied('the loss with the button still down');
+      await page.mouse.up();
+      await new Promise((r) => setTimeout(r, 400));
+
+      // 4. And the user's ordinary use is not hindered: the press that gives the frame the focus keeps it, the
+      //    typing is taken (also over several quarters of a second), and the button turns on.
+      await page.mouse.click(5, 5); // the frame has no focus now
+      await new Promise((r) => setTimeout(r, 600));
+      await input().click();
+      await input().pressSequentially(phrase, { delay: 30 });
+      await new Promise((r) => setTimeout(r, 900));
+      assert.equal(await input().inputValue(), phrase, 'what was typed after the press stays');
+      await poll('the button is on', async () => !(await goDisabled()));
+      assert.equal(await hasMember(frame()), true, 'and nothing was deleted by it');
+    });
+
     test(`the window of its own says what it found: ${name}, ${layout}`, async (t) => {
       const stack = await startStack({ layout });
       const browser = await launch(name);
@@ -228,6 +297,12 @@ for (const layout of ['sibling', 'cross']) {
       const frame = () => keysFrame(page, stack);
       await poll('the frame offers the code box', async () => frame().evaluate(() => !document.getElementById('en').hidden && document.getElementById('so').hidden));
       const code = await stack.invite();
+      // A code left in the field is let go with the focus (the same rule as for the sign-out phrase).
+      await frame().locator('#en-input').click();
+      await frame().locator('#en-input').fill(code);
+      await page.mouse.click(5, 5);
+      await poll('the code is emptied by the focus leaving the frame', async () => (await frame().locator('#en-input').inputValue()) === '');
+      await new Promise((r) => setTimeout(r, 1000));
       await frame().locator('#en-input').click();
       await frame().locator('#en-input').fill(code);
       await poll('the button is on', async () => frame().evaluate(() => !document.getElementById('en-go').disabled));
@@ -238,7 +313,8 @@ for (const layout of ['sibling', 'cross']) {
       await new Promise((r) => setTimeout(r, 1500));
       await frame().locator('#en-go').click();
       await page.waitForURL(stack.origin + '/login', { timeout: 30000 });
-      assert.equal(await hasMember(frame()), true, 'enrolled from the frame');
+      // (the page's navigation may still be replacing the frame: ask until it can be asked)
+      await poll('enrolled from the frame', async () => hasMember(frame()));
     });
   }
 }

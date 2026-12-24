@@ -371,15 +371,8 @@
       $('so-go').disabled = !(typed === phrase && input.value === phrase && live() && shown() && proof);
       $('en-go').disabled = $('en-input').value.trim().length === 0 || !shown();
     };
-    let held = false; // a trusted pointer button is down in this document
-    let releasedAt = 0;
-    for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => {
-      held = false;
-      releasedAt = Date.now();
-    }, true);
     document.addEventListener('pointerdown', (event) => {
       if (!event.isTrusted) return;
-      held = true;
       if (event.target === input) {
         armed = true;
         armedAt = Date.now();
@@ -423,12 +416,27 @@
     $('en-input').addEventListener('input', refresh);
     // Changes from outside: the window loses or gets the focus (the application focuses its frame, the user leaves),
     // the page is hidden or shown, the frame is shown, hidden, moved into view or resized.
-    // (A focus that comes with the user's own press in this document, while the button is down, is not from outside.)
-    const fromOutside = () => {
-      if (!held && Date.now() - releasedAt > 100) reset();
+    // Losing the focus is never excused, and neither is anything that is armed or filled in a document without the focus
+    // (a browser may report the loss late or not at all): the blur empties the field at once and again a moment later,
+    // and the interval below looks at the state, not at a change.
+    // Gaining the focus is the user's own when it comes with a press in the field (which arms it, before the focus
+    // arrives); anything armed is lost with the focus, so an armed field here can only come from such a press.
+    const gainedFocus = () => {
+      if (!live()) reset();
     };
-    window.addEventListener('blur', fromOutside);
-    window.addEventListener('focus', fromOutside);
+    const letGo = () => {
+      reset();
+      $('en-input').value = '';
+      refresh();
+    };
+    const lostFocus = () => {
+      letGo();
+      setTimeout(() => {
+        if (!document.hasFocus()) letGo();
+      }, 60);
+    };
+    window.addEventListener('blur', lostFocus);
+    window.addEventListener('focus', gainedFocus);
     document.addEventListener('visibilitychange', reset);
     window.addEventListener('resize', reset);
     if (typeof IntersectionObserver === 'function') {
@@ -449,11 +457,13 @@
     let hadFocus = document.hasFocus();
     setInterval(() => {
       const has = document.hasFocus();
-      if (has !== hadFocus) {
-        hadFocus = has;
-        // (Getting the focus after the user's own press in the field is theirs; losing it is always a change.)
-        if (!(has && live())) fromOutside();
+      if (!has) {
+        // The state, whatever the last tick saw: nothing armed or filled stays in a document that has no focus.
+        if (armed || typed || input.value || $('en-input').value) letGo();
+      } else if (!hadFocus) {
+        gainedFocus();
       }
+      hadFocus = has;
       refresh();
     }, 250);
 
