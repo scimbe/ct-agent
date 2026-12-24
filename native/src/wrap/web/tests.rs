@@ -356,28 +356,52 @@ async fn an_invitation_made_or_withdrawn_by_another_process_counts_at_once() {
     assert_eq!(rig.shared.invitation(&commit), None, "a withdrawn invitation is as unknown as one that never existed");
 }
 
+fn web_config(more: &str) -> WebConfig {
+    ExposeConfig::from_toml(&format!("listen = \"127.0.0.1:0\"\n[web]\nlisten = \"127.0.0.1:8443\"\n{more}\n[[service]]\nname = \"web\"\ntarget = \"127.0.0.1:8080\"\n"))
+        .unwrap()
+        .web
+        .unwrap()
+}
+
 #[test]
-fn a_tunnel_socket_is_opened_only_from_the_entrances_own_origin() {
-    let config = |more: &str| {
+fn a_tunnel_socket_is_opened_only_from_the_key_origin_of_the_host_it_asked() {
+    use ct_wrap_shell::keyhost::{PlaceError, Role};
+    // Without a configured origin the host of the request decides, and a host with a key origin
+    // is needed: the socket belongs to the key origin, framed by its own application's pages.
+    let plain = web_config("");
+    let keys = place_of(&plain.names(), Some("app-keys.example.org")).unwrap();
+    assert_eq!(keys.role, Role::Keys);
+    assert!(origin_allowed(&keys, Some("https://app-keys.example.org")));
+    assert!(origin_allowed(&keys, Some("http://app-keys.example.org")), "without a configured origin the scheme is not known");
+    assert!(!origin_allowed(&keys, Some("https://app.example.org")), "the application's own host has no socket: it holds no key");
+    assert!(!origin_allowed(&keys, Some("https://evil-keys.example.org")), "a sibling of the key origin is not the key origin");
+    assert!(!origin_allowed(&keys, Some("https://app-keys.example.org.evil.example")));
+    assert!(!origin_allowed(&keys, Some("null")));
+    assert!(!origin_allowed(&keys, None), "a client that names no origin is no browser of this shell");
+    assert_eq!(place_of(&plain.names(), Some("127.0.0.1:8443")), Err(PlaceError::NoKeyOrigin));
+    // With one: that host's key origin and no other, whatever Host said before.
+    let fixed = web_config("origin = \"https://app.example.org\"");
+    let keys = place_of(&fixed.names(), Some("app-keys.example.org")).unwrap();
+    assert!(origin_allowed(&keys, Some("https://APP-keys.example.org")));
+    assert!(!origin_allowed(&keys, Some("http://app-keys.example.org")), "the scheme is configured");
+    assert_eq!(place_of(&fixed.names(), Some("elsewhere.example.org")), Err(PlaceError::NotServed));
+    // A key host that is not the derived one.
+    let given = web_config("origin = \"https://127.0.0.1:8443\"\nkeys_host = \"keys.example.org\"");
+    let keys = place_of(&given.names(), Some("keys.example.org")).unwrap();
+    assert!(origin_allowed(&keys, Some("https://keys.example.org")) && !origin_allowed(&keys, Some("https://127.0.0.1:8443")));
+}
+
+#[test]
+fn the_names_of_a_configuration_are_checked_when_it_is_read() {
+    let bad = |more: &str| {
         ExposeConfig::from_toml(&format!("listen = \"127.0.0.1:0\"\n[web]\nlisten = \"127.0.0.1:8443\"\n{more}\n[[service]]\nname = \"web\"\ntarget = \"127.0.0.1:8080\"\n"))
-            .unwrap()
-            .web
-            .unwrap()
+            .and_then(|c| c.validate().map(|_| c))
+            .is_err()
     };
-    // Without a configured origin: the origin the browser names is the host it asked.
-    let plain = config("");
-    assert!(origin_allowed(&plain, Some("http://127.0.0.1:8443"), Some("127.0.0.1:8443")));
-    assert!(origin_allowed(&plain, Some("https://app.example"), Some("app.example")));
-    assert!(!origin_allowed(&plain, Some("https://evil.example"), Some("app.example")));
-    assert!(!origin_allowed(&plain, Some("null"), Some("app.example")));
-    assert!(!origin_allowed(&plain, None, Some("app.example")), "a client that names no origin is no browser of this shell");
-    assert!(!origin_allowed(&plain, Some("https://app.example"), None));
-    // With one: that origin and no other, whatever Host says.
-    let fixed = config("origin = \"https://app.example\"");
-    assert!(origin_allowed(&fixed, Some("https://app.example"), Some("127.0.0.1:8443")));
-    assert!(origin_allowed(&fixed, Some("https://APP.example"), None));
-    assert!(!origin_allowed(&fixed, Some("http://app.example"), Some("app.example")));
-    assert!(!origin_allowed(&fixed, Some("https://app.example.evil.example"), Some("app.example.evil.example")));
+    assert!(!bad("origin = \"https://app.example.org\""));
+    assert!(bad("origin = \"https://127.0.0.1:8443\""), "no key origin can be named for an address");
+    assert!(!bad("origin = \"https://127.0.0.1:8443\"\nkeys_host = \"keys.example.org\""));
+    assert!(bad("keys_host = \"keys.example.org\""), "a key host without the origin that frames it");
 }
 
 #[test]

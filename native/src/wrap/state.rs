@@ -367,12 +367,18 @@ pub const WEB_GRANT_SECS: u64 = 3600;
 pub struct WebConfig {
     /// Address the browser entrance binds (TCP, HTTP), `ip:port`.
     pub listen: String,
-    /// The origin browsers use, `https://app.example` (no path). The tunnel socket is given
-    /// to pages of this origin only. Absent: the origin a request names itself (`Host`), which
-    /// is right for a listener browsers reach directly and wrong behind anything that
-    /// rewrites `Host`.
+    /// The origin browsers use, `https://app.example` (no path): the application's host. The
+    /// key origin (`https://app-keys.example`, see `keys_host`) is its sibling; the tunnel
+    /// socket is given to pages of the key origin only, and the key origin is framed by pages
+    /// of this one only. Absent: the host a request names itself (`Host`) decides, which is
+    /// right for a listener browsers reach directly and wrong behind anything that rewrites
+    /// `Host`; a host that has no key origin (an address, a single label) is refused then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// The key origin's host (`keys.example:8443`) if it is not the one derived from `origin`
+    /// (first label plus `-keys`). Needs `origin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys_host: Option<String>,
     /// Directory of the shell bundle (the output of `wasm/web/build.sh`, or the bundle of a
     /// release). `CT_WRAP_WEB_BUNDLE`, then `ct-wrap-web` next to the binary, if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -443,10 +449,16 @@ impl WebConfig {
         if self.tls_cert.is_some() != self.tls_key.is_some() {
             return Err("web: tls_cert and tls_key belong together".to_string());
         }
+        ct_wrap_shell::keyhost::check_names(&self.names()).map_err(|e| format!("web: {e}"))?;
         match self.grant_secs {
             Some(s) if !(10..=90 * 86_400).contains(&s) => Err("web grant_secs: between 10 seconds and 90 days".to_string()),
             _ => Ok(()),
         }
+    }
+
+    /// The names the entrance is configured with, for the choice of role by `Host`.
+    pub fn names(&self) -> ct_wrap_shell::keyhost::Names<'_> {
+        ct_wrap_shell::keyhost::Names { origin: self.origin.as_deref(), keys_host: self.keys_host.as_deref(), tls: self.tls_cert.is_some() }
     }
 
     /// The origin browsers use: configured, else derived from the listener.

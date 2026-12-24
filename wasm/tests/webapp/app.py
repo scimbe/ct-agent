@@ -85,6 +85,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, js, "text/javascript")
         if url.path == "/headers":
             return self.send(200, json.dumps({k.lower(): v for k, v in self.headers.items()}), "application/json")
+        if url.path == "/sets":
+            # Everything an application may put in an answer that a page of the application must never be handed
+            # back by the key origin: cookies (HttpOnly or not), their legacy form, credentials.
+            return self.send(
+                200,
+                "sets",
+                "text/plain",
+                [
+                    ("Set-Cookie", "hidden=top-secret-cookie; Path=/; HttpOnly"),
+                    ("Set-Cookie", "seen=visible-cookie; Path=/"),
+                    ("Set-Cookie2", "legacy=old; Path=/"),
+                    ("Authorization", "Bearer app-secret-token"),
+                    ("Proxy-Authorization", "Basic cHJveHk6c2VjcmV0"),
+                    ("X-Plain", "stays"),
+                ],
+            )
         if url.path == "/clear-site-data":
             # An application's logout that asks the browser to drop its storage.
             return self.send(200, "cleared", "text/plain", headers=[("Clear-Site-Data", '"storage", "cache"')])
@@ -113,6 +129,23 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith("/redirect/"):
             n = int(url.path.rsplit("/", 1)[1])
             return self.redirect("/redirect/%d" % (n - 1) if n > 1 else "/api/whoami")
+        if url.path == "/slowpage":
+            # An HTML document whose first bytes come at once and the rest later: the browser starts the new
+            # page (and ends the old one) before the body is there.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for part, wait in ((b"<!doctype html><title>slow</title><h1>slow</h1>", 0.5), (b"<p id=\"end\">end</p>", 0)):
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                self.wfile.flush()
+                time.sleep(wait)
+            self.wfile.write(b"0\r\n\r\n")
+            return None
+        if url.path == "/bigpage":
+            n = int(q.get("n", ["1000000"])[0])
+            rows = b"".join(b"<p>row %d</p>\n" % i for i in range(n // 16))
+            return self.send(200, b"<!doctype html><title>big</title>" + rows + b"<p id=\"end\">end</p>")
         if url.path == "/chunked":
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")

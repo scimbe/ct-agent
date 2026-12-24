@@ -349,3 +349,76 @@ closes the listener and exits with status 77; with `CT_CHANNEL_FORWARD_ON_GRANT_
 keeps the port bound instead and closes every new connection with a log line. See
 [exit status 77](channel.md#when-this-members-own-grant-ends-exit-status-77-308). Do not rely on
 revoking a grant to stop a running forward (see the note at the top).
+
+---
+
+## 5. A web application for browsers (`expose --web`, ct-wrap)
+
+**Status:** candidate (`0.9.0-ctwrap.rc.N`); the browser tests in `wasm/tests` run Chromium, Firefox and WebKit against it.
+
+**Result:** a member opens one link in any current browser, with nothing installed, and uses the web
+application as usual. Every request goes through the end-to-end protected channel; the provider's
+agent is its far end and the application never listens outside it.
+
+**What the provider needs:** two names for the one entrance, both with DNS and a certificate (a wildcard
+`*.example.org` covers both): the application's host `app.example.org` and a sibling `app-keys.example.org`
+(first label plus `-keys`). The sibling holds the member's keys in the browser, apart from the application's
+own scripts: a script of the application (a cross-site-scripting hole, a third-party library) can use the
+open session while the page is open, and cannot read the keys, the cookies the application set (HttpOnly ones
+included) or the grant, cannot keep access after the page is closed and cannot delete the keys.
+
+```bash
+ct-agent expose --web 8080 --web-listen 127.0.0.1:8443 --web-origin https://app.example.org \
+    --web-tls-cert fullchain.pem --web-tls-key privkey.pem
+```
+
+It prints the member's link, `https://app.example.org/.ct-wrap/invite#<code>` (an address of the shell, which the application never serves: a link at the application's own address would hand the code to its scripts in a browser that is already set up; links of the form `https://app.example.org/#<code>` still work), and a code on standard output. Another
+name for the key origin: `--web-keys-host HOST`. A host that has no such sibling (an address, a single label)
+is refused.
+
+**The member:** opens the link once. The code is in the fragment, which no server sees; the page hands it to
+the key origin and removes it from the address bar. After that the application's address works in every tab.
+
+- Third-party storage blocked, or frames from other hosts blocked by an extension: the page says the keys
+  could not be reached. Allow `app-keys.example.org` (the key origin) for `app.example.org`.
+- *Sign out in this page* on the status page (`/.ct-wrap/`) shows the key origin's own frame: type the phrase it
+  shows (`sign out app.example`: click in the field, type it key by key; pasting does not work, and the field empties when you click away or the application moves the frame), then press the separate button (Enter and the keyboard do not reach it); the frame says whether the keys were deleted, and means
+  it (it asks the browser's store afterwards). It works in every browser, Safari (WebKit) included. *Sign out in a
+  window of its own* does the same in a window with the key origin's address in the address bar; where that window
+  cannot see the keys (Safari, or a key origin on another site with partitioned storage) it says so and deletes
+  nothing: use the in-page button then. The provider's kill switch (`expose web off`) deletes them as well.
+- A browser that was set up with an earlier candidate is reset once and asks for a new invitation.
+
+**What the key origin does and does not protect (plainly):**
+
+- A script of the application can still send requests as the member while a page is open, exactly as its own
+  `fetch` could. It cannot read the keys, the grant, the cookie jar or HttpOnly cookies, cannot keep access
+  after the page is closed (the engine drops its keys after 10 seconds without a page), cannot enrol over a
+  member and cannot delete the keys.
+- The key origin's files are compared with the operator's signed build when its engine starts. That finds a stale
+  or damaged delivery; it does not hold back whoever delivers the key origin (the provider): the keys are protected
+  from the application's scripts, not from the provider's own delivery.
+- The application's own worker (`/.ct-wrap/sw.js`) is no longer checked against the signed build: only the key
+  origin is. Whoever controls what the application's host delivers sees the application's plaintext
+  (requests and answers as the page sees them) but gets no keys.
+- The application's pages find the relay between page and key origin by a ping. Any script of the application
+  can answer that ping and then sees the requests routed to it (it could read them anyway: it runs in the
+  application's origin). It does not reach the keys that way.
+- `scriptCookies` is a provider option, off by default. It is the one place the content of cookies leaves the
+  key origin: the cookies the application declared script-readable are handed to the page. Leave it off unless
+  the application's scripts need to read their own cookies.
+
+- An application that frames the key origin itself can cover it, or make it transparent, and get the user to click, type the
+  sign-out phrase and click again; the only thing that gains is the deletion of the keys in this browser (a new invitation is
+  needed).
+- Many streams of one page do not starve the others: one page of the key origin gets at most 15 of 30 slots, and streams
+  that run longer than 20 s are capped (6 per page, 20 in all); the one over the cap is ended with an error.
+- The invitation code is entered in the key origin's frame (a code in a link passes the application's address bar once).
+- Requests started by a page that is gone are ended by the key origin; the keys leave memory about 10 seconds after the last
+  page of the application is closed.
+
+**Limits:** WebSockets of the application are not carried (a service worker cannot intercept them). The
+application's own Content-Security-Policy must allow the script `/.ct-wrap/relay.js` of its own origin and a
+frame of the key origin; otherwise the page says so (`csp_incompatible`) instead of loosening the policy.
+Design, trust boundaries and the tests: [wrap-key-origin.md](wrap-key-origin.md).
+

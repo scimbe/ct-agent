@@ -11,15 +11,32 @@ import path from 'node:path';
 
 export const here = path.dirname(fileURLToPath(import.meta.url));
 
-export function freePort() {
-  return new Promise((resolve, reject) => {
+// The two names of the application. Both stacks serve the application's host and the key origin on
+// one listener and tell them apart by Host. `sibling` (the default, what a deployment has): the key
+// origin is a sibling host of the same site. `cross`: it is on another site, so that a browser with
+// partitioned third-party storage keeps the framed store apart from the top-level one.
+export const LAYOUTS = {
+  sibling: { app: 'app.t.localhost', keys: 'app-keys.t.localhost', sibling: 'evil.t.localhost', foreign: 'foreign.localhost' },
+  cross: { app: 'app.localhost', keys: 'app-keys.localhost', sibling: 'evil.localhost', foreign: 'foreign.localhost' },
+};
+
+// `count` different free ports, held until `release`: whoever listens on port 0 meanwhile (the
+// recorders) cannot be given one of them.
+export async function reservePorts(count) {
+  const servers = await Promise.all(Array.from({ length: count }, () => new Promise((resolve, reject) => {
     const server = createServer();
     server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  })));
+  const ports = servers.map((s) => s.address().port);
+  const release = () => Promise.all(servers.map((s) => new Promise((resolve) => s.close(resolve))));
+  return { ports, release };
+}
+
+export async function freePort() {
+  const { ports: [port], release } = await reservePorts(1);
+  await release();
+  return port;
 }
 
 function start(command, args, log) {
@@ -59,7 +76,7 @@ async function startAgentStack(options) {
   const agent = process.env.CT_WRAP_AGENT;
   const bundle = options.bundle || process.env.CT_WRAP_BUNDLE;
   if (!bundle) throw new Error('CT_WRAP_BUNDLE must be set (use run.sh)');
-  const [appPort, port] = [await freePort(), await freePort()];
+  const { ports: [appPort, port], release } = await reservePorts(2);
   const log = [];
   const state = mkdtempSync(path.join(tmpdir(), 'ct-wrap-agent-'));
   const env = { ...process.env, CT_AGENT_STATE_DIR: state, CT_AGENT_LOG_FORMAT: 'json' };
@@ -71,12 +88,14 @@ async function startAgentStack(options) {
         else resolve(stdout.trim());
       });
     });
-  const app = start('python3', [path.join(here, 'webapp', 'app.py'), String(appPort)], log);
   // The browser always talks to a relay in front of the entrance; with options.record it and
   // one on the application's leg keep what they carry.
   const front = await recorder(port);
   const back = options.record ? await recorder(appPort) : null;
-  const origin = (options.tls ? 'https' : 'http') + '://127.0.0.1:' + front.port;
+  await release();
+  const app = start('python3', [path.join(here, 'webapp', 'app.py'), String(appPort)], log);
+  const names = LAYOUTS[options.layout || process.env.CT_WRAP_LAYOUT || 'sibling'];
+  const origin = (options.tls ? 'https' : 'http') + '://' + names.app + ':' + front.port;
   let child = null;
   let build = null;
   // `expose run`, up when it has said where its browser entrance listens.
@@ -113,9 +132,10 @@ async function startAgentStack(options) {
       '--web-bundle', bundle, '--web-grant-valid', String(options.grantSecs || 900) + 's'];
     if (options.scriptCookies) init.push('--web-script-cookies');
     if (options.signedBy) init.push('--web-signed-by', options.signedBy);
-    // Behind the relay the entrance cannot know its public address by itself when it speaks
-    // TLS: the origin is said.
-    if (options.tls) init.push('--web-tls-cert', options.tls.cert, '--web-tls-key', options.tls.key, '--web-origin', origin);
+    // Behind the relay the entrance cannot know its public address by itself: the origin is said,
+    // and with it the key origin's name (its first label plus -keys).
+    init.push('--web-origin', origin);
+    if (options.tls) init.push('--web-tls-cert', options.tls.cert, '--web-tls-key', options.tls.key);
     const described = await run(init);
     await Promise.all([app.ready, launch()]);
     const events = () => {
@@ -128,7 +148,10 @@ async function startAgentStack(options) {
     };
     return {
       origin,
-      host: '127.0.0.1:' + front.port,
+      host: names.app + ':' + front.port,
+      names,
+      keysOrigin: origin.replace('//' + names.app, '//' + names.keys),
+      keysHost: names.keys + ':' + front.port,
       log,
       front,
       back,
@@ -170,19 +193,21 @@ export async function startStack(options = {}) {
   const provider = process.env.CT_WRAP_PROVIDER;
   const bundle = options.bundle || process.env.CT_WRAP_BUNDLE;
   if (!provider || !bundle) throw new Error('CT_WRAP_PROVIDER and CT_WRAP_BUNDLE must be set (use run.sh)');
-  const [appPort, port, adminPort] = [await freePort(), await freePort(), await freePort()];
+  const { ports: [appPort, port, adminPort], release } = await reservePorts(3);
   const log = [];
-  const app = start('python3', [path.join(here, 'webapp', 'app.py'), String(appPort)], log);
   // options.record: a recorder on each leg. The browser talks to the one in front of the
   // provider, the provider to the one in front of the application.
   const front = options.record ? await recorder(port) : null;
   const back = options.record ? await recorder(appPort) : null;
+  await release();
+  const app = start('python3', [path.join(here, 'webapp', 'app.py'), String(appPort)], log);
   const publicPort = front ? front.port : port;
   const args = ['--listen', '127.0.0.1:' + port, '--admin', '127.0.0.1:' + adminPort, '--app', '127.0.0.1:' + (back ? back.port : appPort),
     '--bundle', bundle, '--grant-secs', String(options.grantSecs || 900)];
   if (options.scriptCookies) args.push('--script-cookies');
   if (options.signedBy) args.push('--signed-by', options.signedBy);
-  if (front) args.push('--public-url', 'http://127.0.0.1:' + publicPort);
+  const names = LAYOUTS[options.layout || process.env.CT_WRAP_LAYOUT || 'sibling'];
+  args.push('--public-url', 'http://' + names.app + ':' + publicPort);
   const prov = start(provider, args, log);
   const stop = () => {
     app.child.kill('SIGKILL');
@@ -202,7 +227,7 @@ export async function startStack(options = {}) {
   // The exits from here on are the test's own doing.
   app.ready.catch(() => {});
   prov.ready.catch(() => {});
-  const origin = 'http://127.0.0.1:' + publicPort;
+  const origin = 'http://' + names.app + ':' + publicPort;
   const admin = async (method, what) => {
     const response = await fetch('http://127.0.0.1:' + adminPort + what, { method });
     if (!response.ok) throw new Error('admin ' + what + ': ' + response.status);
@@ -210,7 +235,10 @@ export async function startStack(options = {}) {
   };
   return {
     origin,
-    host: '127.0.0.1:' + publicPort,
+    host: names.app + ':' + publicPort,
+    names,
+    keysOrigin: origin.replace('//' + names.app, '//' + names.keys),
+    keysHost: names.keys + ':' + publicPort,
     log,
     front,
     back,
@@ -221,6 +249,8 @@ export async function startStack(options = {}) {
     kill: () => admin('POST', '/kill'),
     unkill: () => admin('POST', '/unkill'),
     drop: () => admin('POST', '/drop'),
+    // How many tunnel sockets are open now (reference provider only): the oracle for "nothing holds the keys any more".
+    sockets: async () => Number(await admin('GET', '/sockets')),
     revoke: () => admin('POST', '/revoke'),
     sessions: async () => (await admin('GET', '/sessions')).split('\n').filter(Boolean),
   };

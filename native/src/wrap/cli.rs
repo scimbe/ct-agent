@@ -114,7 +114,8 @@ USAGE:
                  side: this expose delivers the page, service worker and wasm module that
                  make a browser a member of the channel (hybrid handshake in the browser,
                  the application through the tunnel only), on --web-listen. The channel has
-                 this one service, `web`. A member opens `<origin>/#<invite code>` once.
+                 this one service, `web`. A member opens `<origin>/.ct-wrap/invite#<invite code>`
+                 once (links of the form `<origin>/#<invite code>` still work).
                  The web options:
                  --web-listen IP:PORT    the browser entrance (TCP)
                  --web-tls-cert FILE --web-tls-key FILE   PEM; the entrance then speaks TLS 1.3
@@ -122,7 +123,14 @@ USAGE:
                           a loopback entrance behind a TLS terminator on this host. Browsers
                           run a service worker on https:// (and on localhost) only.
                  --web-origin URL        the origin browsers use (https://app.example) when
-                          it is not the entrance's own address
+                          it is not the entrance's own address. A browser keeps its keys in a
+                          second origin of its own, a sibling host (https://app-keys.example:
+                          first label plus -keys), delivered by this same entrance; both names
+                          need DNS and a certificate (a wildcard covers both). Without it the
+                          Host of a request decides, and a host with no such sibling (an
+                          address, a single label) is refused.
+                 --web-keys-host HOST    the key origin's host when it is not the derived one
+                          (needs --web-origin)
                  --web-bundle DIR        the shell bundle (else CT_WRAP_WEB_BUNDLE, else
                           ct-wrap-web next to this binary)
                  --web-signed-by FILE    deliver the bundle only if its manifest is signed
@@ -306,15 +314,15 @@ fn parse_service(text: &str) -> Result<ServiceConfig, String> {
 }
 
 const CONFIG_FLAGS: [&str; 5] = ["confirm", "allow-remote", "accept-loopback-trust", "web-script-cookies", "web-forwarded-for"];
-const CONFIG_VALUES: [&str; 20] = [
+const CONFIG_VALUES: [&str; 21] = [
     "config", "listen", "advertise", "service", "plane-listen", "plane-url", "control-plane", "edge", "edge-ca", "endorse-with",
     "web", "web-listen", "web-origin", "web-bundle", "web-signed-by", "web-tls-cert", "web-tls-key", "web-grant-valid",
-    "web-host", "web-max-body",
+    "web-host", "web-max-body", "web-keys-host",
 ];
 /// The value options of the browser entrance other than `--web` itself.
-const WEB_VALUES: [&str; 9] = [
+const WEB_VALUES: [&str; 10] = [
     "web-listen", "web-origin", "web-bundle", "web-signed-by", "web-tls-cert", "web-tls-key", "web-grant-valid", "web-host",
-    "web-max-body",
+    "web-max-body", "web-keys-host",
 ];
 
 /// A CA certificate file, PEM (the first certificate in it) or DER, as lowercase hex DER.
@@ -597,6 +605,7 @@ fn web_from(args: &Args, config: &mut ExposeConfig) -> Outcome {
         ("web-tls-cert", &mut web.tls_cert),
         ("web-tls-key", &mut web.tls_key),
         ("web-host", &mut web.host),
+        ("web-keys-host", &mut web.keys_host),
     ] {
         if let Some(v) = text(key)? {
             *field = Some(v);
@@ -1044,7 +1053,7 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>, dra
             let code = new_invitation(&shared.state, label, 24 * 3600, 90 * 86_400).await?;
             match &shared.state.config.web {
                 Some(web) => eprintln!(
-                    "ct-agent expose: the member opens once, in a browser:  {}/#<code>   (fingerprint {})",
+                    "ct-agent expose: the member opens once, in a browser:  {}/.ct-wrap/invite#<code>   (fingerprint {})",
                     web.public_origin(),
                     short_fingerprint(&shared.channel)
                 ),
@@ -1229,7 +1238,7 @@ async fn new_invitation(state: &ExposeState, label: &str, valid: u64, grant_vali
     eprintln!("invitation {} for channel {}", &hex_encode(&commit)[..12], short_fingerprint(&state.channel()));
     eprintln!("redeem within {} s; the grant is then valid for {} days", valid, grant_valid / 86_400);
     match &state.config.web {
-        Some(web) => eprintln!("hand this code over out of band; it works once, in a browser at {}/#<code>:", web.public_origin()),
+        Some(web) => eprintln!("hand this code over out of band; it works once, in a browser at {}/.ct-wrap/invite#<code>:", web.public_origin()),
         None => eprintln!("hand this code over out of band; it works once:"),
     }
     Ok(invitation.code.to_code_string().as_str().to_string())

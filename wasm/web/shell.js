@@ -1,42 +1,24 @@
-// ct-wrap shell: brings a browser from "nothing" to "the service worker carries the
-// application". The provider agent delivers this page for every navigation the service
-// worker does not answer, and at /.ct-wrap/ as the status page.
+// ct-wrap shell, application side: brings a browser from "nothing" to "the service worker carries the
+// application", and shows the state. It holds no key and runs no engine: the invitation code is handed
+// to the key origin (a hidden frame of the key host, reached through relay.js), which redeems it and
+// keeps everything it yields (docs/wrap-key-origin.md). Nothing of it is stored in this origin.
 //
-// The build writes window.CT_WRAP_BUILD = { build, version, wasmSha256, swSha256 } in front. The
-// chain of integrity: index.html names this file, the SDK and the wasm glue with SRI; this
-// file names the wasm module and the service worker by SHA-256 and checks both before use.
-//
-// That chain starts at a page delivered under a WebPKI certificate. The second chain starts
-// at the invite code: the channel id in it fixes the operator's hybrid key, and the operator
-// signs the manifest of the shell (CtWrap.verifyShell). An invite code is redeemed and a
-// worker is registered only if this code is the signed build and every file the provider
-// delivers has the signed hash. What stays: this file is the one that checks. Who replaces
-// the page as a whole on its way runs code that does not (ADR-0028, "Browser path").
-// `version` (wasm/web/VERSION) is signed with the manifest; the browser keeps the highest it
-// has verified and refuses a lower one, so a signed older build cannot be put back.
+// The build writes window.CT_WRAP_BUILD = { build, version, swSha256 } in front. index.html names this
+// file, relay.js and the stylesheet with SRI; this file checks the service worker by SHA-256 before it
+// is registered. The signed chain (the operator's signature over the manifest, anchored in the channel id
+// of the invitation) is checked by the key origin, for the code that holds the keys.
 (function () {
   'use strict';
 
   const BASE = '/.ct-wrap/';
   const BUILD = window.CT_WRAP_BUILD;
-  const RELOAD_KEY = 'ct-wrap-reloads';
-  const SIGNED = {
-    expect: { build: BUILD.build, version: BUILD.version, wasmSha256: BUILD.wasmSha256, swSha256: BUILD.swSha256 },
-    files: ['index.html', 'shell.js', 'shell.css', 'ct-wrap.js', 'ct-wrap-wasm.js', 'ct-wrap.wasm', 'sw.js'],
-  };
+  const relay = window.CtWrapRelay;
   const $ = (id) => document.getElementById(id);
 
   function show(state, detail) {
     $('state').textContent = state;
     $('detail').textContent = detail || '';
     $('detail').hidden = !detail;
-  }
-
-  function fail(e) {
-    const code = (e && e.code) || 'internal';
-    document.documentElement.dataset.ctWrap = 'error';
-    document.documentElement.dataset.ctWrapError = code;
-    show(MESSAGES[code] || 'The protected connection could not be set up.', code + ': ' + String((e && e.message) || e));
   }
 
   const MESSAGES = {
@@ -48,165 +30,239 @@
     channel_id_mismatch: 'The provider answering here is not the one the invitation was issued for. Nothing was started.',
     bad_code: 'This is not an invitation code.',
     storage: 'The browser did not allow storing the keys (private window, or storage is blocked).',
+    already_enrolled: 'This browser is already set up for this application. To use another invitation, delete its keys first.',
+    keys_unavailable: 'The part of the connection that holds the keys could not be reached. Browsers that block third-party storage or frames can prevent it.',
     reload_loop: 'The service worker is registered but does not take over this page.',
+    killed: 'The provider has switched the protected connection off.',
   };
 
-  function askWorker(message) {
-    return new Promise((resolve, reject) => {
-      const worker = navigator.serviceWorker.controller;
-      if (!worker) {
-        reject(new CtWrap.CtWrapError('no_worker', 'no service worker controls this page'));
-        return;
-      }
-      const channel = new MessageChannel();
-      const timer = setTimeout(() => reject(new CtWrap.CtWrapError('no_worker', 'the service worker did not answer')), 30000);
-      channel.port1.onmessage = (event) => {
-        clearTimeout(timer);
-        resolve(event.data);
-      };
-      worker.postMessage(message, [channel.port2]);
-    });
+  function fail(e) {
+    const code = (e && e.code) || 'internal';
+    document.documentElement.dataset.ctWrap = 'error';
+    document.documentElement.dataset.ctWrapError = code;
+    show(MESSAGES[code] || 'The protected connection could not be set up.', code + ': ' + String((e && e.message) || e));
+  }
+
+  class ShellError extends Error {
+    constructor(code, message) {
+      super(message);
+      this.code = code;
+    }
+  }
+
+  async function ask(op, data) {
+    const answer = await relay.call(op, data, op === 'enroll' ? 120000 : 60000);
+    if (!answer.ok) throw new ShellError(answer.error.code, answer.error.message);
+    return answer;
+  }
+
+  // The worker's bytes are checked before the invitation is redeemed and before it is registered. The
+  // browser fetches the file again for the registration; both answers come from the provider agent --
+  // this check is against a damaged or half-updated delivery.
+  async function checkWorker() {
+    const response = await fetch(BASE + 'sw.js', { cache: 'no-store', credentials: 'omit' });
+    if (!response.ok) throw new ShellError('provider_error', 'service worker: HTTP ' + response.status);
+    const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', await response.arrayBuffer()));
+    const digest = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    if (digest !== BUILD.swSha256) throw new ShellError('integrity', 'the service worker is not the published one (sha256 ' + digest + ')');
   }
 
   async function registerWorker() {
-    // The worker's bytes are checked here before it is registered. The browser fetches the
-    // file again for the registration; both answers come from the provider agent, which is
-    // also the far end of the tunnel -- this check is against a damaged or half-updated
-    // delivery, the SRI chain is against a changed one.
-    const response = await fetch(BASE + 'sw.js', { cache: 'no-store', credentials: 'omit' });
-    if (!response.ok) throw new CtWrap.CtWrapError('provider_error', 'service worker: HTTP ' + response.status);
-    const digest = CtWrap.hex(new Uint8Array(await crypto.subtle.digest('SHA-256', await response.arrayBuffer())));
-    if (digest !== BUILD.swSha256) {
-      throw new CtWrap.CtWrapError('integrity', 'the service worker is not the published one (sha256 ' + digest + ')');
-    }
-    const registration = await navigator.serviceWorker.register(BASE + 'sw.js', { scope: '/', updateViaCache: 'none' });
+    await navigator.serviceWorker.register(BASE + 'sw.js', { scope: '/', updateViaCache: 'none' });
     await navigator.serviceWorker.ready;
     if (!navigator.serviceWorker.controller) {
       await new Promise((resolve) => {
         navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true });
-        // A worker that was active before this page loaded without it (hard reload) claims
-        // nothing new; ask again.
+        // A worker that was active before this page loaded without it (hard reload) claims nothing new.
         setTimeout(resolve, 3000);
       });
     }
-    return registration;
   }
 
-  async function status(connect) {
-    const s = await askWorker({ type: 'ct-wrap-status', connect });
+  // A browser set up by a pre-release build kept its keys in this origin. They are deleted here, once,
+  // and the invitation is asked for again: the keys now live in the key origin.
+  async function migrate() {
+    let found = false;
+    try {
+      const list = indexedDB.databases ? await indexedDB.databases() : [];
+      for (const db of list) {
+        if (db.name === 'ct-wrap') {
+          found = true;
+          await new Promise((resolve) => {
+            const request = indexedDB.deleteDatabase('ct-wrap');
+            request.onsuccess = request.onerror = request.onblocked = () => resolve();
+          });
+        }
+      }
+    } catch (_) {
+      // nothing to migrate
+    }
+    if (found) {
+      for (const registration of await navigator.serviceWorker.getRegistrations()) await registration.unregister();
+    }
+    return found;
+  }
+
+  function facts(s) {
     $('facts').hidden = !s.enrolled;
     $('actions').hidden = !s.enrolled;
     $('build').textContent = s.build || BUILD.build;
     if (s.enrolled) {
       $('fingerprint').textContent = s.fingerprint;
-      $('expires').textContent = new Date(s.grantExpiresAt * 1000).toLocaleString();
-      $('session').textContent = s.connected ? 'established, ' + s.handshakeHash.slice(0, 16) : 'not connected';
+      $('expires').textContent = s.grantExpiresAt ? new Date(s.grantExpiresAt * 1000).toLocaleString() : '';
+      $('session').textContent = s.connected ? 'established, ' + String(s.handshakeHash || '').slice(0, 16) : 'not connected';
     }
-    return s;
   }
 
   async function main() {
     $('build').textContent = BUILD.build;
-    if (!window.isSecureContext || !('serviceWorker' in navigator) || !window.WebAssembly || !window.indexedDB || !window.crypto || !crypto.subtle) {
-      throw new CtWrap.CtWrapError('unsupported', 'needs a secure context, service workers, WebAssembly, IndexedDB and WebCrypto');
+    if (!window.isSecureContext || !('serviceWorker' in navigator) || !window.MessageChannel || !window.crypto || !crypto.subtle) {
+      throw new ShellError('unsupported', 'needs a secure context, service workers, MessageChannel and WebCrypto');
     }
-    // An invitation code arrives in the fragment, which is never sent to a server. Take it
-    // out of the address bar and the history before anything else happens.
+    // An invitation code arrives in the fragment, which is never sent to a server. Take it out of the
+    // address bar and the history before anything else happens; it goes to the key origin and nowhere else.
     let code = null;
     if (location.hash.length > 1) {
-      const candidate = decodeURIComponent(location.hash.slice(1));
+      let candidate = '';
+      try {
+        candidate = decodeURIComponent(location.hash.slice(1));
+      } catch (_) {
+        // not a code
+      }
       if (/^ctw1-/.test(candidate)) {
         code = candidate;
-        history.replaceState(null, '', location.pathname + location.search);
+        history.replaceState(history.state, '', location.pathname + location.search);
       }
     }
-    await CtWrap.init({ wasm: BASE + 'ct-wrap.wasm', sha256: BUILD.wasmSha256 });
+    const migrated = await migrate();
+    const ready = await relay.ready;
+    if (!ready.up) throw new ShellError((ready.error && ready.error.code) || 'keys_unavailable', (ready.error && ready.error.message) || 'the key origin is not available');
+    if (ready.error) throw new ShellError(ready.error.code, ready.error.message);
+    $('forget').href = relay.keysOrigin + BASE + 'forget';
+    $('signout').addEventListener('click', () => relay.showKeys(true));
+    await checkWorker();
 
     const onStatusPage = location.pathname === BASE || location.pathname === BASE.slice(0, -1) || location.pathname === BASE + 'index.html';
-    let enrolled = !!(await CtWrap.Store.get('member'));
+    // An invitation link points here (`/.ct-wrap/invite#<code>`), at a path of the shell that the application never
+    // serves: a link at the application's own addresses would reach its scripts, in a browser that is set up
+    // already, with the code in `location.hash`. Links of the earlier form (`/#<code>`) work as before.
+    const onInvitePage = location.pathname === BASE + 'invite';
+    let enrolled = ready.enrolled === true;
 
-    if (code) {
+    const enrol = async (value) => {
       show('Redeeming the invitation.');
-      const result = await CtWrap.enroll(code, { base: BASE, shell: SIGNED });
-      code = null;
-      enrolled = true;
+      const result = (await ask('enroll', { code: value })).result;
       $('fingerprint').textContent = result.fingerprint;
-      // Another grant may be in use by a running worker: it has to load the new one.
+      // A worker that is running has to start again with the new member: it holds nothing, so there is nothing to carry over.
       const old = await navigator.serviceWorker.getRegistration('/');
       if (old) await old.unregister();
+    };
+
+    if (code && !enrolled) {
+      const value = code;
+      code = null;
+      await enrol(value);
+      enrolled = true;
+    } else if (code && onInvitePage) {
+      // Already set up: the code is not used and is gone from the address (above). On to the application.
+      document.documentElement.dataset.ctWrap = 'already';
+      show('This browser is already set up for this application: you are signed in, the invitation was not used.');
+      setTimeout(() => location.replace('/'), 1500);
+      return;
+    } else if (code) {
+      throw new ShellError('already_enrolled', 'this browser is already set up for this application');
+    } else if (onInvitePage && enrolled) {
+      location.replace('/');
+      return;
     }
 
     if (!enrolled) {
       document.documentElement.dataset.ctWrap = 'invite';
-      show('This application is reached through a protected channel. Enter your invitation code to set this browser up.');
-      $('invite').hidden = false;
-      // An invitation link opened while this page is showing changes only the fragment: the
-      // browser does not load the page again by itself.
-      window.addEventListener('hashchange', () => {
-        if (/^#ctw1-/.test(decodeURIComponent(location.hash))) location.reload();
+      show(
+        migrated
+          ? 'This browser was set up with a pre-release version of the protected connection. Its keys were deleted. Ask for a new invitation code, and enter it in the frame below.'
+          : 'This application is reached through a protected channel. Enter your invitation code in the frame below to set this browser up.',
+      );
+      // The code is entered in the key origin's own frame, which the application's scripts cannot read: shown here.
+      relay.showKeys(true);
+      let proceeding = false;
+      const proceed = async (work) => {
+        if (proceeding) return;
+        proceeding = true;
+        try {
+          await work();
+          relay.showKeys(false);
+          await started(onStatusPage);
+        } catch (e) {
+          proceeding = false;
+          fail(e);
+        }
+      };
+      // The frame redeemed a code: the keys are in place; the old worker (if any) starts again with them.
+      window.addEventListener('ct-wrap-keys', (event) => {
+        if (event.detail.event !== 'enrolled') return;
+        proceed(async () => {
+          const old = await navigator.serviceWorker.getRegistration('/');
+          if (old) await old.unregister();
+        });
       });
-      $('invite').addEventListener('submit', (event) => {
-        event.preventDefault();
-        const value = $('code').value.trim().replace(/^.*#/, '');
-        $('code').value = '';
-        $('invite').hidden = true;
-        if (!/^ctw1-/.test(value)) {
-          fail(new CtWrap.CtWrapError('bad_code', 'an invitation code starts with ctw1-'));
-          $('invite').hidden = false;
+      // An invitation link opened while this page is showing changes only the fragment: the browser does
+      // not load the page again by itself. (A code in a link passes the address bar of the application's
+      // origin once; it is taken out at once.)
+      window.addEventListener('hashchange', () => {
+        let candidate = '';
+        try {
+          candidate = decodeURIComponent(location.hash.slice(1));
+        } catch (_) {
           return;
         }
-        location.hash = '#' + encodeURIComponent(value);
-        location.reload();
+        if (/^ctw1-/.test(candidate)) {
+          history.replaceState(history.state, '', location.pathname + location.search);
+          proceed(() => enrol(candidate));
+        }
       });
       return;
     }
+    await started(onStatusPage);
 
-    show('Starting the protected connection.');
-    // Every start, not only the first: the channel id stored with the member is the anchor.
-    const member = await CtWrap.Store.get('member');
-    await CtWrap.verifyShell(member.channel, member.descriptor, SIGNED.expect, { base: BASE, files: SIGNED.files });
-    await registerWorker();
-
-    if (!onStatusPage) {
-      // The worker now answers for this address: load the application.
-      // Counted only within a short time: a later, unrelated visit of the shell starts at 0.
-      const [count, at] = (sessionStorage.getItem(RELOAD_KEY) || '0:0').split(':').map(Number);
-      const reloads = Date.now() - at < 30000 ? count : 0;
-      if (reloads >= 2) {
-        sessionStorage.removeItem(RELOAD_KEY);
-        throw new CtWrap.CtWrapError('reload_loop', 'still in the shell after ' + reloads + ' reloads');
+    async function started(statusPage) {
+      show('Starting the protected connection.');
+      await registerWorker();
+      if (onInvitePage) {
+        // The worker now answers for the application's address: go there (the shell page of the link is not it).
+        location.replace('/');
+        return;
       }
-      sessionStorage.setItem(RELOAD_KEY, reloads + 1 + ':' + Date.now());
-      location.reload();
-      return;
-    }
-
-    sessionStorage.removeItem(RELOAD_KEY);
-    $('forget').addEventListener('click', async () => {
-      $('forget').disabled = true;
-      show('Deleting the keys of this browser.');
-      try {
-        await askWorker({ type: 'ct-wrap-kill' });
-      } catch (_) {
-        // No worker to ask: delete here.
-        await CtWrap.Store.wipe();
-        const registration = await navigator.serviceWorker.getRegistration('/');
-        if (registration) await registration.unregister();
+      if (!statusPage) {
+        // The worker now answers for this address: load the application. Counted in the history entry, not
+        // in storage; only a loop is stopped.
+        const reloads = (history.state && history.state.ctReloads) || 0;
+        if (reloads >= 2) throw new ShellError('reload_loop', 'still in the shell after ' + reloads + ' reloads');
+        history.replaceState({ ctReloads: reloads + 1 }, '');
         location.reload();
+        return;
       }
-    });
-    const s = await status(true);
-    if (s.error && !s.connected) {
-      fail(s.error);
-    } else {
-      document.documentElement.dataset.ctWrap = 'ready';
-      show('The protected connection is established.');
+      history.replaceState(null, '');
+      const s = (await ask('status', { connect: true })).status;
+      facts(s);
+      if (s.error && !s.connected) {
+        fail(s.error);
+      } else {
+        document.documentElement.dataset.ctWrap = 'ready';
+        show('The protected connection is established.');
+      }
     }
   }
 
-  /* global wasm_bindgen */
-  if (typeof CtWrap === 'undefined' || typeof wasm_bindgen === 'undefined') {
-    // The browser refused the SDK or the wasm glue (subresource integrity).
+  // The keys were deleted (or created) in another window, or the provider switched the connection off.
+  window.addEventListener('ct-wrap-keys', (event) => {
+    if (event.detail.event === 'killed') fail(new ShellError('killed', 'the provider switched the connection off'));
+    else if (event.detail.enrolled === false) location.reload();
+  });
+
+  /* global CtWrapRelay */
+  if (!relay) {
+    // The browser refused relay.js (subresource integrity).
     document.documentElement.dataset.ctWrap = 'error';
     document.documentElement.dataset.ctWrapError = 'integrity';
     show(MESSAGES.integrity, 'integrity: a script of the shell was not loaded');
