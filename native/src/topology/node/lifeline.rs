@@ -45,15 +45,29 @@ mod imp {
     /// A pipe with both ends close-on-exec.
     pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` is a valid array of two ints, which is what pipe(2) writes.
-        cvt(unsafe { libc::pipe(fds.as_mut_ptr()) })?;
-        // SAFETY: both numbers were just returned by pipe(2) and nobody else owns them.
-        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        for fd in [&r, &w] {
-            // SAFETY: fcntl on a descriptor we own.
-            cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        // Where there is `pipe2` both ends are close-on-exec from the first instant: no process
+        // forked at the same moment can inherit one. Elsewhere `pipe` and `fcntl` are two steps,
+        // so creating takes the turn that forking takes too (`supervise::FD_TURN`).
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+        {
+            // SAFETY: `fds` is a valid array of two ints, which is what pipe2(2) writes.
+            cvt(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) })?;
+            // SAFETY: both numbers were just returned by pipe2(2) and nobody else owns them.
+            Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
         }
-        Ok((r, w))
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly")))]
+        {
+            let _turn = crate::supervise::FD_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `fds` is a valid array of two ints, which is what pipe(2) writes.
+            cvt(unsafe { libc::pipe(fds.as_mut_ptr()) })?;
+            // SAFETY: both numbers were just returned by pipe(2) and nobody else owns them.
+            let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            for fd in [&r, &w] {
+                // SAFETY: fcntl on a descriptor we own.
+                cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+            }
+            Ok((r, w))
+        }
     }
 
     /// A copy of `fd` at a number of 10 or more, so that placing it at 3 or 4 in the child can
@@ -121,6 +135,12 @@ mod imp {
                 if libc::dup2(l, LIFELINE_FD) < 0 || libc::dup2(s, SECRETS_FD) < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                // The child holds keys too: no core file, and (where the system allows) not
+                // readable by a debugger of the same user. The dump flag does not survive an exec.
+                let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                libc::setrlimit(libc::RLIMIT_CORE, &zero);
+                #[cfg(target_os = "linux")]
+                libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
                 Ok(())
             });
         }
@@ -237,5 +257,93 @@ mod tests {
         drop(life);
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await.expect("the child ended with the node").unwrap();
         assert_eq!(status.code(), Some(EXIT_PARENT_GONE));
+    }
+
+    /// 29 of 3200 secrets pipes had their write end in a process forked at the same moment, which
+    /// then never let the reader see the end. Every pipe must end for its reader at once.
+    #[test]
+    fn a_secrets_pipe_is_not_inherited_by_a_process_forked_at_the_same_moment() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forker = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut kept = Vec::new();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    if kept.len() < 200 {
+                        let spawned = {
+                            let _turn = crate::supervise::FD_TURN.lock().unwrap_or_else(|e| e.into_inner());
+                            std::process::Command::new("/bin/sh").args(["-c", "exec sleep 5"]).spawn()
+                        };
+                        if let Ok(c) = spawned {
+                            kept.push(c);
+                        }
+                    }
+                    kept.retain_mut(|c| c.try_wait().map(|s| s.is_none()).unwrap_or(false));
+                }
+                for mut c in kept {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            })
+        };
+        let v = zeroize::Zeroizing::new("x".to_string());
+        let mut leaked = 0;
+        for _ in 0..1500 {
+            let r = secrets_pipe(&[("CT_CHANNEL_GRANT", &v)]).unwrap();
+            // SAFETY: fcntl on a descriptor we own: make reading not wait.
+            unsafe { libc::fcntl(r.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+            let mut f = std::fs::File::from(r);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 256];
+            // A sibling that is between fork and exec holds a copy for a moment: wait that out.
+            // One that never lets go (an inherited end) is still there a second later.
+            let t0 = std::time::Instant::now();
+            let end = loop {
+                match f.read(&mut chunk) {
+                    Ok(0) => break true,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if t0.elapsed() > std::time::Duration::from_secs(1) {
+                            break false;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(_) => break true,
+                }
+            };
+            if !end {
+                leaked += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        forker.join().unwrap();
+        assert_eq!(leaked, 0, "the end of the pipe was held open by a sibling in {leaked} of 1500 pipes");
+    }
+
+    /// A channel process holds keys: its core file limit is zero whatever the node's was.
+    #[test]
+    fn a_channel_process_is_started_without_core_files() {
+        // SAFETY: plain system calls on this test process's own limit.
+        let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut r) };
+        if r.rlim_max == 0 {
+            return; // nothing to show: the system allows no core files here
+        }
+        let raised = libc::rlimit { rlim_cur: r.rlim_max.min(1 << 20), rlim_max: r.rlim_max };
+        // SAFETY: as above.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raised) };
+        let (lr, _lw) = pipe().unwrap();
+        let v = zeroize::Zeroizing::new("x".to_string());
+        let s = secrets_pipe(&[("CT_CHANNEL_GRANT", &v)]).unwrap();
+        let mut tc = tokio::process::Command::new("/bin/sh");
+        tc.args(["-c", "ulimit -c"]).stdout(std::process::Stdio::piped());
+        attach(&mut tc, &lr, &s);
+        let out = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async { tc.output().await.unwrap() });
+        // SAFETY: put this process's limit back.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &r) };
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
     }
 }

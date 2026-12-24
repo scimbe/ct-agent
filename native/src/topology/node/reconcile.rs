@@ -75,6 +75,9 @@ pub struct ChannelSpec {
     /// The services of the connection, `(name, host:port)`, ascending by name. The accepting
     /// side dials exactly these; the initiating side picks the one it listens for.
     pub services: Vec<(String, String)>,
+    /// When the grant ends (Unix seconds; not part of the fingerprint). A process is never
+    /// started with a grant that has ended or is about to.
+    pub grant_until: u64,
 }
 
 impl ChannelSpec {
@@ -242,7 +245,7 @@ mod tests {
     }
 
     fn spec(id: u8, logical: &str, peer: PeerPin) -> ChannelSpec {
-        ChannelSpec { id: ChannelId([id; 32]), logical: logical.into(), side: Side::Initiate, builders: 1, peers: vec![peer], grant: vec![id], grant_key: [9; 32], settings: vec![], services: vec![] }
+        ChannelSpec { id: ChannelId([id; 32]), logical: logical.into(), side: Side::Initiate, builders: 1, peers: vec![peer], grant: vec![id], grant_key: [9; 32], settings: vec![], services: vec![], grant_until: 0 }
     }
 
     fn desired(specs: Vec<ChannelSpec>) -> Desired {

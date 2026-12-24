@@ -31,6 +31,8 @@ struct Script {
     enrolled: Vec<Vec<Enrolment>>,
     enrol_refuses: Option<String>,
     withdrawn: usize,
+    /// The provider takes the request and never answers (a dripping provider).
+    hang: bool,
 }
 
 #[derive(Clone, Default)]
@@ -38,6 +40,10 @@ struct Cp(Rc<RefCell<Script>>);
 
 impl ChainSource for Cp {
     async fn chain_after(&self, after: u64, _epoch: u64) -> Result<ChainBatch, SourceError> {
+        let hang = self.0.borrow().hang;
+        if hang {
+            std::future::pending::<()>().await;
+        }
         let mut s = self.0.borrow_mut();
         s.asked += 1;
         if s.down {
@@ -501,9 +507,31 @@ fn a_withheld_revision_ends_the_session_with_the_lease() {
         t = until;
         eng.tick(t).await.unwrap();
         assert_eq!(rig.running().len(), 0, "the proof is over: the process is stopped");
+        assert!(eng.log.iter().any(|l| l.contains("any longer that this machine belongs")), "said in words: {:?}", eng.log);
         // Serving the same old proof again does not bring it back.
         eng.tick(until + 100).await.unwrap();
         assert_eq!(rig.running().len(), 0);
+    });
+}
+
+/// Review finding: a provider that never finishes its answer must not delay the stop at the end
+/// of the lease. The stop runs on its own timer, whatever the network calls do.
+#[test]
+fn a_provider_that_never_answers_cannot_delay_the_stop_at_the_end_of_the_lease() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+    rt.block_on(async {
+        let mut rig = Rig::new(prepare());
+        rig.serve(0);
+        let mut eng = rig.engine(Arc::new(NoFault), NOW);
+        assert!(eng.tick(NOW + 1).await.unwrap().is_none());
+        assert_eq!(rig.running().len(), 1);
+        let until = eng.proof_until_for_tests();
+        rig.cp.0.borrow_mut().hang = true;
+        let clock = super::engine::TokioClock::new(NOW + 1);
+        let span = until - (NOW + 1) + 60;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(span), eng.run(&clock, std::future::pending::<()>())).await;
+        assert!(rig.running().is_empty(), "the connection ended with the lease although the provider never answered");
+        assert!(eng.log.iter().any(|l| l.contains("too slowly")), "the slow round was cut and said: {:?}", eng.log);
     });
 }
 

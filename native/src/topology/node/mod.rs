@@ -81,15 +81,17 @@ mod run_main {
         scope: String,
         opts: super::config::MachineOpts,
         forwards: Vec<(String, u16)>,
+        allow: Vec<String>,
     }
 
-    const USAGE: &str = "usage: ct-agent node run --scope <name> [options]   (preview)\n\nRuns this machine of the signed topology it joined. It waits for the owner's approval, enrols its connections with the control plane and keeps them up.\n\noptions:\n  --scope <name>           the machine's name from `topology join` (required)\n  --forward <service>=<port>  listen on 127.0.0.1:<port> and carry it to <service> of a connection this machine starts (repeatable; one service per connection)";
+    const USAGE: &str = "usage: ct-agent node run --scope <name> [options]   (preview)\n\nRuns this machine of the signed topology it joined. It waits for the owner's approval, enrols its connections with the control plane and keeps them up.\n\noptions:\n  --scope <name>           the machine's name from `topology join` (required)\n  --forward <service>=<port>  listen on 127.0.0.1:<port> and carry it to <service> of a connection this machine starts (repeatable; one service per connection)\n  --allow-target <host>    let the owner's slices make this machine dial <host> (repeatable); without it only this machine itself is dialled";
 
     fn scope_of(args: &[String]) -> Result<Args, String> {
         let mut it = args.iter();
         let mut scope = None;
         let mut opts = super::config::MachineOpts::default();
         let mut forwards: Vec<(String, u16)> = Vec::new();
+        let mut allow: Vec<String> = Vec::new();
         while let Some(a) = it.next() {
             if opts.take(a, &mut it)? {
                 continue;
@@ -105,10 +107,22 @@ mod run_main {
                     }
                     forwards.push((name.to_string(), port));
                 }
+                "--allow-target" => {
+                    let h = it.next().ok_or("--allow-target needs a host")?;
+                    if !super::lease::valid_host(h) {
+                        return Err("--allow-target: a host name or address (letters, digits, . - _ :)".to_string());
+                    }
+                    allow.push(h.clone());
+                }
                 other => return Err(format!("unknown argument '{other}'")),
             }
         }
-        Ok(Args { scope: scope.ok_or_else(|| "--scope <name> is required".to_string())?, opts, forwards })
+        let scope = scope.ok_or_else(|| "--scope <name> is required".to_string())?;
+        // Before any path is built from it: a name of lower-case letters, digits and hyphens.
+        if !crate::topology::keys::valid_scope(&scope) {
+            return Err("the scope is a name of at most 64 characters: a-z, 0-9, -".to_string());
+        }
+        Ok(Args { scope, opts, forwards, allow })
     }
 
     /// The machine settings of this run: what join stored, changed by what this run names. An
@@ -126,13 +140,15 @@ mod run_main {
             println!("{USAGE}\n{}", super::config::MachineOpts::HELP);
             return 0;
         }
-        let Args { scope, opts, forwards } = match scope_of(args) {
+        let Args { scope, opts, forwards, allow } = match scope_of(args) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("ct-agent node run: {e}\n{USAGE}\n{}", super::config::MachineOpts::HELP);
                 return crate::topology::EXIT_USAGE;
             }
         };
+        // Keys are in memory from here on: no core file, no debugger of the same user.
+        crate::topology::keeper::cli::no_core_dumps();
         let store = match Store::default_location() {
             Ok(s) => s,
             Err(e) => {
@@ -224,6 +240,7 @@ mod run_main {
             }
         };
         engine.print = true;
+        engine.allow_targets(allow);
         eprintln!("ct-agent node run: started; it waits for approval and then connects (stop with Ctrl-C)");
         let stop = async {
             let _ = tokio::signal::ctrl_c().await;
@@ -275,7 +292,7 @@ mod run_main {
             let a = scope_of(&v(&["--scope", "s", "--edge", "e:1", "--listen", "0.0.0.0:2", "--forward", "web=18080", "--forward", "db=15432"])).unwrap();
             assert_eq!((a.scope.as_str(), a.opts.edge.as_deref(), a.opts.listen.as_deref()), ("s", Some("e:1"), Some("0.0.0.0:2")));
             assert_eq!(a.forwards, vec![("web".to_string(), 18080), ("db".to_string(), 15432)]);
-            for bad in [&["--scope", "s", "--forward", "web"][..], &["--scope", "s", "--forward", "web=0"], &["--scope", "s", "--forward", "a=1", "--forward", "b=1"], &["--scope", "s", "--forward", "a=1", "--forward", "a=2"], &["--scope", "s", "--nonsense"], &["--edge", "e:1"]] {
+            for bad in [&["--scope", "../x"][..], &["--scope", "a/b"], &["--scope", ""], &["--scope", "A"], &["--scope", "s", "--forward", "web"][..], &["--scope", "s", "--forward", "web=0"], &["--scope", "s", "--forward", "a=1", "--forward", "b=1"], &["--scope", "s", "--forward", "a=1", "--forward", "a=2"], &["--scope", "s", "--nonsense"], &["--edge", "e:1"]] {
                 assert!(scope_of(&v(bad)).is_err(), "{bad:?}");
             }
         }

@@ -13,6 +13,9 @@ use crate::channel_run::OWN_GRANT_ENDED_EXIT;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+/// The turn creating a close-on-exec descriptor and forking a child take (see `lifeline::pipe`).
+pub static FD_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Why a supervised child exited -- the whole point of this binary: turn "it died" into
 /// "here is why," using only externally observable signals (exit status, captured stderr).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -116,7 +119,12 @@ where
         // orphan that a restarted supervisor would then run a second copy next to.
         .kill_on_drop(true);
     configure(&mut command);
-    let mut child = command.spawn()?;
+    // A descriptor created by `pipe` + `fcntl` (where there is no `pipe2`) must not be inherited by
+    // a process forked in between: creating and forking take turns.
+    let mut child = {
+        let _turn = FD_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        command.spawn()?
+    };
 
     // `.stderr(Stdio::piped())` above guarantees the handle; an absent one is
     // reported as a spawn error rather than panicking the supervisor (ct-agent#176).

@@ -34,6 +34,19 @@ const K_SLICE: u8 = 4;
 /// No record is longer than this (a bundle may be 512 KiB; a sealed slice 1 MiB).
 const MAX_RECORD: usize = 4 << 20;
 
+/// Open the log for appending without following a symbolic link at its place (where the system
+/// has the flag): a link someone put there must not make the node write its records elsewhere.
+fn open_private_append(path: &std::path::Path) -> io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    o.open(path)
+}
+
 /// What joining pinned. Read at every start; the genesis is checked against the id each time.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Pinned {
@@ -112,7 +125,7 @@ impl Dir {
     /// Append one record and make it durable.
     pub fn append(&self, entry: &Entry) -> io::Result<()> {
         let bytes = encode(entry);
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(self.log_path())?;
+        let mut f = open_private_append(&self.log_path())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -273,6 +286,19 @@ mod tests {
             Entry::Lease { lease: vec![9; 10], delegation: vec![8; 3], renewal: Some(vec![7]) },
             Entry::Slice(vec![6; 100]),
         ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_not_appended_through_a_symbolic_link() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = Dir::new(t.path().join("node"));
+        dir.ensure().unwrap();
+        let elsewhere = t.path().join("elsewhere");
+        std::fs::write(&elsewhere, b"keep").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.log_path()).unwrap();
+        assert!(dir.append(&Entry::Bundle(vec![1, 2, 3])).is_err(), "a link at the place of the log is refused");
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"keep", "nothing was written through it");
     }
 
     #[test]

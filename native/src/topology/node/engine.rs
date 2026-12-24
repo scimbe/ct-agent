@@ -88,6 +88,9 @@ pub trait Runner {
     async fn reap(&mut self) -> usize;
 }
 
+/// Most lines the operator log keeps.
+pub const LOG_LINES: usize = 200;
+
 /// Timing of the loop, in seconds.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -95,13 +98,15 @@ pub struct Timing {
     pub poll: u64,
     /// Between two plans without a fetch (readiness, overlap, deadline).
     pub housekeeping: u64,
+    /// The longest a whole round of fetching may take; what is not done by then is dropped.
+    pub tick_budget: u64,
     /// The overlap rule.
     pub overlap: Overlap,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Timing { poll: 30, housekeeping: 5, overlap: Overlap::default() }
+        Timing { poll: 30, housekeeping: 5, tick_budget: 20, overlap: Overlap::default() }
     }
 }
 
@@ -190,6 +195,11 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
         Ok(Engine { follower, dir, store, scope: scope.to_string(), source, runner, timing, fault, backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300), u32::MAX), last_fetch_ok: true, enrolled: BTreeMap::new(), print: false, next_enrol: 0, last_said: String::new(), log })
     }
 
+    /// The hosts this machine agrees to dial besides itself (see `--allow-target`).
+    pub fn allow_targets(&mut self, hosts: Vec<String>) {
+        self.follower.set_allowed_hosts(hosts);
+    }
+
     /// The follower, read only.
     pub fn follower(&self) -> &Follower {
         &self.follower
@@ -205,7 +215,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
         self.fault.point("reap")?;
         let n = self.runner.reap().await;
         if n > 0 {
-            self.log.push(format!("ended {n} channel process(es) an earlier run left behind"));
+            self.note(format!("ended {n} channel process(es) an earlier run left behind"));
         }
         Ok(())
     }
@@ -248,14 +258,14 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
                     if batch.checkpoint.is_some() || !batch.bundles.is_empty() {
                         if let Err(e) = self.follower.ingest_chain(&batch.bundles, batch.checkpoint.as_deref(), now) {
                             if !matches!(e, Refusal::Older { .. }) {
-                                self.log.push(format!("chain: {e}"));
+                                self.note(format!("chain: {e}"));
                             }
                         }
                     }
                     // The proof is for the head: only the last page is followed by it.
                     if let (false, Some(p)) = (batch.more, batch.lease) {
                         if let Err(e) = self.follower.ingest_lease(&p.lease, &p.delegation, p.renewal.as_deref(), now) {
-                            self.log.push(format!("proof: {e}"));
+                            self.note(format!("proof: {e}"));
                         }
                     }
                     // Only a page that moved the chain is followed by another.
@@ -275,7 +285,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
             match self.source.slice(slot, self.follower.number().saturating_sub(1)).await {
                 Ok(Some(sealed)) => {
                     if let Err(e) = self.follower.ingest_slice(&sealed, now) {
-                        self.log.push(format!("slice: {e}"));
+                        self.note(format!("slice: {e}"));
                     }
                 }
                 Ok(None) => {}
@@ -290,10 +300,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
 
     fn note_source_error(&mut self, e: &SourceError) {
         // Waiting is all an outage does. The line is the same each time so a log shows a pattern.
-        self.log.push(format!("source: {e}"));
-        if self.log.len() > 200 {
-            self.log.drain(..100);
-        }
+        self.note(format!("source: {e}"));
     }
 
     async fn persist(&mut self) -> Result<(), EngineError> {
@@ -307,26 +314,55 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
 
     async fn apply(&mut self, now: u64) -> Result<(), EngineError> {
         let desired = self.follower.desired(now);
+        if desired.is_none() && self.follower.proof_until() != 0 && now >= self.follower.proof_until() {
+            self.say("nothing proves any longer that this machine belongs to the topology (it was removed, or the owner's keeper has not renewed the proof and the control plane has nothing newer): no connection runs. Asking again, at longer and longer intervals; ask the owner if this is not expected".to_string());
+        }
+        let refused = self.follower.refused_targets();
+        if !refused.is_empty() {
+            self.say(format!("this machine refuses to dial {} for the owner's slice: it was not allowed here; name a host you accept with --allow-target <host>", refused.join(", ")));
+        }
         self.enrol(desired.as_ref(), now).await;
         let live = self.runner.live(now);
+        // A process whose grant ended is held, not started again with it: say that it waits.
+        if let Some(d) = desired.as_ref() {
+            for (id, l) in &live {
+                if l.ended && d.channels.get(id).is_some_and(|s| s.grant_digest() == l.grant) {
+                    self.say(format!("connection {}: its grant has ended; waiting for the keeper to renew it (the keeper has to be running)", short(id)));
+                }
+            }
+        }
         let steps = plan(desired.as_ref(), &live, now, self.timing.overlap);
         for step in steps {
             match step {
                 Action::Stop(id, why) => {
                     self.fault.point("stop")?;
                     self.runner.stop(&id).await;
-                    self.log.push(format!("stopped {} ({why:?})", short(&id)));
+                    self.note(format!("stopped {} ({why:?})", short(&id)));
                 }
                 Action::Start(id) => {
                     let Some(spec) = desired.as_ref().and_then(|d| d.channels.get(&id)) else { continue };
                     self.fault.point("start")?;
                     if let Err(e) = self.runner.start(spec, self.follower.lease_secs(), now).await {
-                        self.log.push(format!("start {}: {e}", short(&id)));
+                        self.say(format!("connection {} not started: {e}", short(&id)));
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn proof_until_for_tests(&self) -> u64 {
+        self.follower.proof_until()
+    }
+
+    /// Keep a line for the operator; the log is bounded (the newest lines stay).
+    fn note(&mut self, line: String) {
+        self.log.push(line);
+        if self.log.len() > LOG_LINES {
+            let drop = self.log.len() - LOG_LINES / 2;
+            self.log.drain(..drop);
+        }
     }
 
     /// Say a line to the person (and keep it in the log). The same line twice in a row is said once.
@@ -335,7 +371,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
             eprintln!("ct-agent node: {line}");
         }
         self.last_said = line.clone();
-        self.log.push(line);
+        self.note(line);
     }
 
     /// Tell the control plane which channels this node serves, whenever the grant of one is new.
@@ -376,7 +412,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
 
     async fn remove_self(&mut self) -> Result<Exit, EngineError> {
         if let Err(e) = self.source.withdraw().await {
-            self.log.push(format!("withdraw: {e}"));
+            self.note(format!("withdraw: {e}"));
         }
         let live: Vec<ChannelId> = self.runner.live(0).keys().copied().collect();
         for id in live {
@@ -388,6 +424,31 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
         Ok(Exit::Removed(report))
     }
 
+    /// One round of fetching, bounded as a whole and by the end of the proof: whichever comes
+    /// first ends it, and what is then due (the stop at the end of a lease) is done at once with
+    /// the time as it is then. A provider that answers a byte at a time cannot delay it.
+    async fn bounded_tick(&mut self, clock: &dyn Clock, now: u64) -> Result<Option<Exit>, EngineError> {
+        let until = self.follower.proof_until();
+        let to_proof = if until > now { until - now } else { 0 };
+        let budget = if to_proof > 0 { self.timing.tick_budget.min(to_proof) } else { self.timing.tick_budget }.max(1);
+        let done = tokio::time::timeout(Duration::from_secs(budget), self.tick(now)).await;
+        match done {
+            Ok(r) => {
+                let exit = r?;
+                // The awaits took time: plan again with the time as it is now.
+                if exit.is_none() {
+                    return self.housekeeping(clock.now()).await;
+                }
+                Ok(exit)
+            }
+            Err(_) => {
+                self.last_fetch_ok = false;
+                self.say("the control plane answered too slowly; what it did not finish is dropped".to_string());
+                self.housekeeping(clock.now()).await
+            }
+        }
+    }
+
     /// Run until `stop` resolves or a verified revision removes this node.
     pub async fn run(&mut self, clock: &dyn Clock, stop: impl Future<Output = ()>) -> Result<Exit, EngineError> {
         self.startup().await?;
@@ -396,10 +457,10 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
         loop {
             let now = clock.now();
             let exit = if now >= next_fetch {
-                let e = self.tick(now).await?;
+                let e = self.bounded_tick(clock, now).await?;
                 // A failed fetch waits longer, up to five minutes; a good one waits `poll`.
                 let wait = if self.last_fetch_ok { self.timing.poll } else { self.backoff.next_delay().map(|d| d.as_secs()).unwrap_or(300) };
-                next_fetch = now + wait.max(1);
+                next_fetch = clock.now() + wait.max(1);
                 e
             } else {
                 self.housekeeping(now).await?

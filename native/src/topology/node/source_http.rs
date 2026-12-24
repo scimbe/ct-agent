@@ -48,7 +48,7 @@ impl HttpSource {
     }
 
     fn signed_get(&self, target: String) -> Request {
-        self.signed("GET", target, Vec::new())
+        self.signed("GET", target, Vec::new()).max_body(READ_MAX_BODY)
     }
 
     fn signed(&self, method: &str, target: String, body: Vec<u8>) -> Request {
@@ -96,6 +96,10 @@ impl HttpSource {
         }
     }
 }
+
+/// The largest answer to a read: a page of up to 16 items and about 1 MiB of bytes, or one slice,
+/// both sent as hex (twice the size) inside JSON. Over the client's default of 1 MiB, under its ceiling.
+pub const READ_MAX_BODY: usize = 4 << 20;
 
 fn map_err(e: ClientError) -> SourceError {
     match (&e, e.class()) {
@@ -212,6 +216,16 @@ mod tests {
         assert!(!ok("GET", "/topology/v2/ab/chain?after=1&epoch=1", b"x", 1_700_000_000, nonce));
         assert!(!ok("GET", "/topology/v2/ab/chain?after=1&epoch=1", b"", 1_700_000_001, nonce));
         assert!(!ok("GET", "/topology/v2/ab/chain?after=1&epoch=1", b"", 1_700_000_000, [8; 16]));
+    }
+
+    /// A page of 16 items with about 1 MiB of bytes is 2 MiB of hex and must be read in full.
+    #[test]
+    fn a_read_takes_the_largest_page_the_server_may_send_in_hex() {
+        let src = HttpSource::new("https://cp.example", [1; 32], &[7; 32], vec![], [9; 32]).unwrap();
+        let req = src.signed_get("/topology/v2/ab/chain?after=0&epoch=1".into());
+        let hex_of_a_full_page = 2 * (1 << 20) + 16 * 1024;
+        assert!(req.max_body >= hex_of_a_full_page, "{}", req.max_body);
+        assert!(req.max_body <= crate::topology::client::MAX_BODY_CEILING);
     }
 
     #[test]

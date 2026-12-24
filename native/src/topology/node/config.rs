@@ -284,6 +284,7 @@ mod tests {
             grant_key: [9; 32],
             settings: vec![("CT_CHANNEL_REQUIRE_PEER_GRANT".into(), "0".into()), ("CT_CHANNEL_RELAY_ONLY".into(), "1".into()), ("LD_PRELOAD".into(), "/x".into())],
             services: vec![],
+            grant_until: 0,
         }
     }
 

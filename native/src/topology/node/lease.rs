@@ -124,6 +124,13 @@ pub struct Follower {
     proof_until: u64,
     /// The newest slice that opened, with the revision it belongs to.
     slice: Option<Slice>,
+    /// Until when the proof for the revision the held slice belongs to reaches (0: none). A slice
+    /// counts for its own head only: while the head is further on and its slice has not come, the
+    /// node may act on the old slice no longer than the proof of the OLD head allowed.
+    slice_until: u64,
+    /// Hosts other than this machine itself that the owner's slices may make it dial (the
+    /// machine's own consent; empty by default).
+    allowed_hosts: Vec<String>,
     log: Vec<Entry>,
 }
 
@@ -133,7 +140,28 @@ impl Follower {
     pub fn start(expected: [u8; 32], genesis: &[u8], keys: OwnKeys) -> Result<Self, Refusal> {
         let id = TopologyId(expected);
         let state = ChainState::start(id, genesis).map_err(|_| Refusal::NotThePinnedTopology)?;
-        Ok(Follower { id, state, keys, issuer: None, proof_until: 0, slice: None, log: Vec::new() })
+        Ok(Follower { id, state, keys, issuer: None, proof_until: 0, slice: None, slice_until: 0, allowed_hosts: Vec::new(), log: Vec::new() })
+    }
+
+    /// The hosts (besides this machine itself) this machine agrees to dial for the owner's slices.
+    pub fn set_allowed_hosts(&mut self, hosts: Vec<String>) {
+        self.allowed_hosts = hosts;
+    }
+
+    /// Does this machine agree to dial `host` for a connection? This machine itself always; any
+    /// other host only when it was named with `--allow-target`. A name that is no host name
+    /// (it could carry a list separator or a blank) never.
+    fn target_allowed(&self, host: &str) -> bool {
+        valid_host(host) && (is_loopback(host) || self.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(host)))
+    }
+
+    /// The services of the held slice this machine refuses to serve, as `host:port` for the notice.
+    pub fn refused_targets(&self) -> Vec<String> {
+        let Some(slice) = self.slice.as_ref() else { return Vec::new() };
+        let mut out: Vec<String> = slice.channels.iter().filter(|c| c.side == messages::Side::Accept).flat_map(|c| c.services.iter()).filter(|s| !self.target_allowed(&s.host)).map(|s| format!("{}:{}", s.host, s.port)).collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Number of the revision held.
@@ -218,6 +246,8 @@ impl Follower {
         self.state = next;
         self.issuer = None;
         self.proof_until = 0;
+        // A checkpoint is the owner's act and empties the admission list until the next revision.
+        self.slice_until = 0;
         self.log.push(Entry::Checkpoint(raw.to_vec()));
         Ok(())
     }
@@ -251,6 +281,9 @@ impl Follower {
         self.state = verified.state;
         let changed = verified.until != self.proof_until;
         self.proof_until = verified.until;
+        if self.slice_is_current() {
+            self.slice_until = verified.until;
+        }
         if changed {
             self.log.push(Entry::Lease { lease: lease.to_vec(), delegation: delegation.to_vec(), renewal: renewal.map(<[u8]>::to_vec) });
         }
@@ -270,6 +303,7 @@ impl Follower {
         }
         let change = Change { slice: true, ..Change::default() };
         self.slice = Some(slice);
+        self.slice_until = self.proof_until;
         self.log.push(Entry::Slice(sealed.to_vec()));
         Ok(change)
     }
@@ -281,6 +315,11 @@ impl Follower {
         }
         let slot = self.slot().ok_or(Refusal::NoPlace)?;
         Ok(slot)
+    }
+
+    /// Does the held slice belong to the head that is held (number and epoch)?
+    fn slice_is_current(&self) -> bool {
+        self.slice.as_ref().is_some_and(|s| s.number == self.state.number() && s.epoch == self.state.epoch())
     }
 
     /// Has the chain taken this node out? Its key is revoked, or its place now belongs to
@@ -306,13 +345,24 @@ impl Follower {
     /// chain no longer admits, minus grants that have run out, and nothing at all once the
     /// freshness proof has ended, the clock is behind a signed time, or this node was removed.
     pub fn desired(&self, now: u64) -> Option<Desired> {
-        if self.removed() || self.proof_until == 0 || self.state.clock(now).is_err() || now >= self.proof_until {
+        // Until the slice of the held head is here, the old slice may run no longer than the proof
+        // of the head it belongs to allowed: a provider that serves a newer revision and its proof
+        // but withholds the slice must not keep a removed connection alive that way.
+        let limit = if self.slice_is_current() { self.proof_until } else { self.proof_until.min(self.slice_until) };
+        if self.removed() || self.proof_until == 0 || limit == 0 || self.state.clock(now).is_err() || now >= limit {
             return None;
         }
         let slice = self.slice.as_ref()?;
         let grant_key = slice.grant_key;
         let mut channels = std::collections::BTreeMap::new();
         for c in &slice.channels {
+            // The owner decides which services this machine offers, but not which hosts it dials
+            // without its own consent: what is not allowed is left out (and said, see `refused_targets`).
+            let mut owned = c.clone();
+            if owned.side == messages::Side::Accept {
+                owned.services.retain(|s| self.target_allowed(&s.host));
+            }
+            let c = &owned;
             let peers = self.peers_admitted(&c.peers);
             if peers.is_empty() || c.grant.expires_at <= now {
                 continue;
@@ -331,6 +381,7 @@ impl Follower {
                 grant: c.grant.grant.clone(),
                 grant_key,
                 settings: slice_settings(c),
+                grant_until: c.grant.expires_at,
                 services: c.services.iter().map(|s| (s.name.clone(), if s.host.contains(':') { format!("[{}]:{}", s.host, s.port) } else { format!("{}:{}", s.host, s.port) })).collect(),
             };
             channels.insert(id, spec);
@@ -342,13 +393,23 @@ impl Follower {
 /// The settings the signed slice gives one channel process: the relay-only wish, and on the
 /// accepting side the targets its peers may ask it to dial (`CT_CHANNEL_FORWARD_ALLOW`, exactly
 /// the services of the slice and nothing else; the process refuses every other target).
+/// A host name or address that can be joined into a list: letters, digits, dot, hyphen,
+/// underscore and, for an address, colons; no blank, comma or control character.
+pub fn valid_host(h: &str) -> bool {
+    !h.is_empty() && h.len() <= 253 && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+}
+
+fn is_loopback(h: &str) -> bool {
+    h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+}
+
 fn slice_settings(c: &messages::ChannelEntry) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if c.relay_only {
         out.push(("CT_CHANNEL_RELAY_ONLY".to_string(), "1".to_string()));
     }
     if c.side == messages::Side::Accept && !c.services.is_empty() {
-        let mut targets: Vec<String> = c.services.iter().map(|s| if s.host.contains(':') { format!("[{}]:{}", s.host, s.port) } else { format!("{}:{}", s.host, s.port) }).collect();
+        let mut targets: Vec<String> = c.services.iter().filter(|s| valid_host(&s.host)).map(|s| if s.host.contains(':') { format!("[{}]:{}", s.host, s.port) } else { format!("{}:{}", s.host, s.port) }).collect();
         targets.sort();
         targets.dedup();
         let loopback = |h: &str| h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
@@ -468,6 +529,58 @@ mod tests {
         assert!(matches!(f.ingest_chain(&raw, None, until + 5), Err(Refusal::Older { .. })));
         assert!(f.desired(until + 5).is_none());
         assert!(f.desired(until + 100 * DAY).is_none());
+    }
+
+    /// Review finding: a provider serves revision 2 and its proof but withholds slice 2. The old
+    /// connection may run to the end of the proof of the OLD head and then stops, before and after
+    /// a restart of the node.
+    #[test]
+    fn a_withheld_slice_does_not_extend_the_old_state_by_the_new_proof() {
+        let (mut w, mut f, _) = running();
+        let old_until = f.proof_until();
+        let b2 = w.next_bundle().encode();
+        f.ingest_chain(&[b2], None, NOW + 1).unwrap();
+        let (l2, d2) = w.lease(NOW + 3000, DAY);
+        f.ingest_lease(&l2, &d2, None, NOW + 3000).unwrap();
+        assert!(f.proof_until() > old_until + 1000, "the proof of the new head reaches further");
+        assert!(f.desired(old_until - 1).is_some(), "still within the old proof");
+        assert!(f.desired(old_until).is_none(), "the old state ends with the old proof");
+        assert!(f.desired(old_until + 1).is_none());
+        // The same after a restart: what was made durable, replayed into a new follower.
+        let entries = f.take_log();
+        let mut g = w.follower();
+        for e in &entries {
+            let _ = g.replay(e, NOW + 3);
+        }
+        assert_eq!(g.number(), 2);
+        assert!(g.desired(old_until - 1).is_some(), "after a restart: within the old proof");
+        assert!(g.desired(old_until).is_none(), "after a restart: the old state ends with the old proof");
+        // The slice of head 2 arrives: the node acts on the new proof again.
+        let s2 = w.slice_for(&w.me, "api", 0, NOW + 30 * DAY);
+        f.ingest_slice(&s2, old_until - 5).unwrap();
+        assert!(f.desired(old_until + 6).is_some());
+    }
+
+    #[test]
+    fn a_target_other_than_this_machine_needs_its_own_consent() {
+        let w = World::new();
+        let svc = |n: &str, h: &str, p: u16| messages::ServiceEntry { name: n.into(), host: h.into(), port: p };
+        let mut plain = w.slice_plain(w.slot_ref("api", 0), NOW + DAY);
+        plain.channels[0].side = messages::Side::Accept;
+        plain.channels[0].services = vec![svc("db", "127.0.0.1", 5432), svc("far", "db.example", 5432), svc("bad", "a,b", 1), svc("blank", "a b", 2)];
+        let (_w, mut f, _) = running();
+        f.slice = Some(plain);
+        let d = f.desired(NOW + 10).unwrap();
+        let spec = d.channels.values().next().unwrap();
+        assert_eq!(spec.services.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["db"], "only this machine by default");
+        assert!(!spec.settings.iter().any(|(_, v)| v.contains("db.example")), "{:?}", spec.settings);
+        assert_eq!(f.refused_targets(), vec!["a b:2".to_string(), "a,b:1".to_string(), "db.example:5432".to_string()]);
+        f.set_allowed_hosts(vec!["db.example".into()]);
+        let d = f.desired(NOW + 10).unwrap();
+        let spec = d.channels.values().next().unwrap();
+        assert!(spec.services.iter().any(|(n, _)| n == "far"));
+        assert!(spec.settings.iter().any(|(k, v)| k == "CT_CHANNEL_FORWARD_ALLOW" && v == "127.0.0.1:5432,db.example:5432"), "{:?}", spec.settings);
+        assert!(!f.refused_targets().iter().any(|t| t.contains("db.example")));
     }
 
     #[test]

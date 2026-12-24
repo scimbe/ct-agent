@@ -74,7 +74,7 @@ fn host_name() -> String {
 }
 
 fn help() -> String {
-    format!("usage: ct-agent topology join [options] < invitation   (preview)\n\nReads the invitation from standard input (never from the command line) and sends the owner a claim to approve. The machine is named after its host name unless --label is given; the owner may rename it when confirming. The edge is only where connections are made, never whom they are made with.\n\noptions:\n  --scope <name>           a name for this machine's keys and state (default: the start of the topology id)\n  --label <name>           the name shown at approval\n{}", super::config::MachineOpts::HELP)
+    format!("usage: ct-agent topology join [options] < invitation   (preview)\n\nReads the invitation from standard input (never from the command line) and sends the owner a claim to approve. The machine is named after its host name unless --label is given; the owner may rename it when confirming. The edge is only where connections are made, never whom they are made with.\n\noptions:\n  --scope <name>           a name for this machine's keys and state (default: the start of the topology id)\n  --label <name>           the name shown at approval\n  --expect <fingerprint>   the owner key fingerprint you were told (for a script); without it you are asked\n{}", super::config::MachineOpts::HELP)
 }
 
 fn usage() -> i32 {
@@ -82,9 +82,49 @@ fn usage() -> i32 {
     crate::topology::EXIT_USAGE
 }
 
+/// The fingerprint of the owner's keys named in an invitation, as the person is shown it: 32
+/// hex characters in groups of four. (The invitation itself is not signed: this is what the person
+/// compares with what the owner tells them.)
+pub fn owner_fingerprint(inv: &Invitation) -> String {
+    let d = Sha256::digest([&b"ct-agent invitation owner"[..], &inv.keeper_x25519[..], &inv.keeper_mlkem[..]].concat());
+    d[..16].chunks(2).map(|c| c.iter().map(|b| format!("{b:02x}")).collect::<String>()).collect::<Vec<_>>().join("-")
+}
+
+fn normalized(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_hexdigit()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// What joining means, who the owner is, and the person's yes. `expect` is the fingerprint given
+/// for a script; otherwise `ask` shows the question and returns the answer (None: no terminal).
+fn consent(inv: &Invitation, topology_hex: &str, expect: Option<&str>, ask: impl FnOnce(&str) -> Option<String>) -> Result<(), String> {
+    let fp = owner_fingerprint(inv);
+    let said = format!(
+        "This invitation is for topology {topology_hex}\nwith the owner key fingerprint {fp}\nJoining means: the owner of this topology decides which services this machine offers and which connections it makes, from now on and without asking again here. Your machine dials only itself unless you allow more (see --allow-target of `node run`). Only join if the owner told you this fingerprint."
+    );
+    if let Some(e) = expect {
+        eprintln!("{said}");
+        return if normalized(e) == normalized(&fp) { Ok(()) } else { Err("the fingerprint you gave is not the one of this invitation. Nothing was created or sent.".to_string()) };
+    }
+    match ask(&said) {
+        Some(a) if matches!(a.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "j" | "ja") => Ok(()),
+        Some(_) => Err("not confirmed. Nothing was created or sent.".to_string()),
+        None => Err("there is no terminal to ask on. Pass --expect <fingerprint> with the fingerprint the owner told you. Nothing was created or sent.".to_string()),
+    }
+}
+
+fn ask_on_terminal(said: &str) -> Option<String> {
+    use std::io::{BufRead, Write};
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+    let mut out = &tty;
+    writeln!(out, "{said}\nJoin? Type yes to continue: ").ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(&tty).read_line(&mut line).ok()?;
+    Some(line)
+}
+
 /// Run the command.
 pub async fn run(args: &[String]) -> i32 {
-    let (mut scope, mut label) = (None, None::<String>);
+    let (mut scope, mut label, mut expect) = (None, None::<String>, None::<String>);
     let mut opts = super::config::MachineOpts::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -102,6 +142,10 @@ pub async fn run(args: &[String]) -> i32 {
                 return 0;
             }
             "--scope" => scope = it.next().cloned(),
+            "--expect" => match it.next() {
+                Some(f) => expect = Some(f.clone()),
+                None => return usage(),
+            },
             "--label" => match it.next() {
                 Some(l) => label = Some(l.clone()),
                 None => return usage(),
@@ -138,6 +182,10 @@ pub async fn run(args: &[String]) -> i32 {
         return 1;
     }
     let topology_hex: String = inv.topology.iter().map(|b| format!("{b:02x}")).collect();
+    if let Err(e) = consent(&inv, &topology_hex, expect.as_deref(), ask_on_terminal) {
+        eprintln!("ct-agent topology join: {e}");
+        return 1;
+    }
     let scope = scope.unwrap_or_else(|| topology_hex[..16].to_string());
     if !crate::topology::keys::valid_scope(&scope) {
         eprintln!("ct-agent topology join: the scope is a name of at most 64 characters: a-z, 0-9, -");
@@ -248,6 +296,22 @@ mod tests {
             keeper_mlkem: keeper.mlkem_public(),
             valid_until: u64::MAX,
         }
+    }
+
+    #[test]
+    fn joining_needs_a_yes_or_the_expected_fingerprint_and_says_what_it_means() {
+        let keeper = super::super::fixture::Machine::new(40);
+        let inv = invitation(&keeper);
+        let fp = owner_fingerprint(&inv);
+        let mut shown = String::new();
+        assert!(consent(&inv, "ab", None, |s| { shown = s.to_string(); Some("yes\n".into()) }).is_ok());
+        assert!(shown.contains(&fp) && shown.contains("ab") && shown.contains("decides which services this machine offers"), "{shown}");
+        assert!(consent(&inv, "ab", None, |_| Some("no".into())).is_err());
+        assert!(consent(&inv, "ab", None, |_| None).unwrap_err().contains("--expect"));
+        assert!(consent(&inv, "ab", Some(&fp.to_uppercase()), |_| panic!("no question when the fingerprint is given")).is_ok());
+        assert!(consent(&inv, "ab", Some("0000-0000"), |_| None).is_err());
+        let other = invitation(&super::super::fixture::Machine::new(41));
+        assert_ne!(fp, owner_fingerprint(&other));
     }
 
     #[test]

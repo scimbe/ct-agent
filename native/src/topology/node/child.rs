@@ -69,6 +69,20 @@ pub struct ChildJob {
     pub lock_path: PathBuf,
     /// Pacing.
     pub pace: Pace,
+    /// When the grant given to the process ends (Unix seconds; 0: no end known).
+    pub grant_until: u64,
+    /// The time, to compare with `grant_until`.
+    pub clock: Arc<dyn super::engine::Clock>,
+}
+
+/// A process is not started with a grant that has this few seconds left or fewer: it would be
+/// refused at the edge, or cut at once, and the plain backoff would keep trying the same grant.
+pub const GRANT_MARGIN: u64 = 10;
+
+impl ChildJob {
+    fn grant_over(&self) -> bool {
+        self.grant_until != 0 && self.clock.now() + GRANT_MARGIN >= self.grant_until
+    }
 }
 
 /// How a child task ended.
@@ -87,6 +101,10 @@ pub async fn run_child(job: ChildJob, lifeline: Arc<Lifeline>, mut stop: watch::
         if *stop.borrow() {
             return ChildEnd::Stopped;
         }
+        if job.grant_over() {
+            eprintln!("ct-agent node: the grant of a channel process has ended; waiting for a new one (the keeper renews it)");
+            return ChildEnd::GrantEnded;
+        }
         let started = Instant::now();
         if let Some(tx) = &spawned {
             let _ = tx.send(started);
@@ -101,7 +119,9 @@ pub async fn run_child(job: ChildJob, lifeline: Arc<Lifeline>, mut stop: watch::
                 CrashReason::CleanExit(-1)
             }
         };
-        if final_status(&reason).is_some() {
+        // Whatever the exit status: with the grant over, the same grant is never tried again (the
+        // accepting side exits 1 where the initiating side exits 77).
+        if final_status(&reason).is_some() || job.grant_over() {
             eprintln!("ct-agent node: a channel process's own grant ended; waiting for a new one");
             return ChildEnd::GrantEnded;
         }
@@ -276,6 +296,9 @@ impl Runner for ProcRunner {
         if self.handles.contains_key(&spec.id) {
             return Err("a process for this channel already exists".into());
         }
+        if spec.grant_until != 0 && now + GRANT_MARGIN >= spec.grant_until {
+            return Err("its grant has ended or is about to; waiting for the keeper to renew it".into());
+        }
         let id_hex = spec.id.hex();
         let mesh_key = self.dir.mesh_key_path();
         write_mesh_key(&mesh_key, &self.mlkem_seed).map_err(|e| format!("mesh key file: {e}"))?;
@@ -297,6 +320,8 @@ impl Runner for ProcRunner {
             ]),
             lock_path: self.dir.channel_lock_path(&id_hex),
             pace: self.pace,
+            grant_until: spec.grant_until,
+            clock: Arc::new(super::engine::SystemClock),
         };
         let (tx, rx) = watch::channel(false);
         let task = tokio::spawn(run_child(job, self.lifeline.clone(), rx, None));
@@ -329,6 +354,8 @@ mod tests {
             secrets: Arc::new(secrets.into_iter().map(|(n, v)| (n, Zeroizing::new(v.to_string()))).collect()),
             lock_path: PathBuf::from("/nonexistent"),
             pace,
+            grant_until: 0,
+            clock: Arc::new(super::super::engine::SystemClock),
         }
     }
 
@@ -359,6 +386,42 @@ mod tests {
             at.push(i);
         }
         (end, at)
+    }
+
+    struct Steered(std::sync::atomic::AtomicU64);
+    impl super::super::engine::Clock for Steered {
+        fn now(&self) -> u64 {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Review of the end-to-end run: the accepting side's process exits 1, not 77, when its grant
+    /// ends; it was started again at once with the same, ended grant and the edge refused it.
+    /// With the grant over, no exit status makes the node start it again with that grant.
+    #[tokio::test]
+    async fn a_process_whose_grant_is_over_is_never_started_again_with_it_whatever_its_exit_status() {
+        let clock = Arc::new(Steered(std::sync::atomic::AtomicU64::new(900)));
+        let mut j = job("exit 1", vec![("CT_CHANNEL_GRANT", "g")], fast());
+        j.grant_until = 1000;
+        j.clock = clock.clone();
+        // Plenty of grant left: an exit 1 is a crash and is started again.
+        let (end, at) = observe(j.clone(), 400).await;
+        assert!(end.is_none() && at.len() >= 2, "{end:?} {}", at.len());
+        // The grant ends while it runs: the next exit is not followed by a start.
+        let life = Arc::new(Lifeline::new().unwrap());
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut slow = j.clone();
+        slow.args = vec!["-c".into(), "sleep 0.3; exit 1".into()];
+        let task = tokio::spawn(run_child(slow, life, stop_rx, Some(tx)));
+        rx.recv().await.unwrap();
+        clock.0.store(995, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(8), task).await.unwrap().unwrap(), ChildEnd::GrantEnded);
+        assert!(rx.try_recv().is_err(), "no second start with the ended grant");
+        // A grant about to end is not started at all.
+        let (end, at) = observe(j.clone(), 300).await;
+        assert_eq!(end, Some(ChildEnd::GrantEnded));
+        assert!(at.is_empty(), "never started");
     }
 
     #[tokio::test]
