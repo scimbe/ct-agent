@@ -37,6 +37,21 @@
     files: ['k.html', 'k.js', 'ke.js', 'shell.css', 'ct-wrap.js', 'ct-wrap-wasm.js', 'ct-wrap.wasm'],
   };
   const MAX_CONCURRENT = 30;
+  // Fair shares of those slots. One page of this origin (one frame) holds at most MAX_SLOTS_PER_CLIENT at a time, the last
+  // RESERVED slots go only to pages that hold fewer than LIGHT,
+  // and when slots are given back the page with the fewest goes first; so that two frames that open many streams
+  // leave the others (the user's own tabs) their slots. An exchange that runs longer than LONG_MS counts as
+  // long-lived (a stream, a big download): at most MAX_LONG_TOTAL of them at once and MAX_LONG_PER_CLIENT for a page,
+  // which leaves MAX_CONCURRENT - MAX_LONG_TOTAL slots for short requests; the one that is over is ended with a
+  // `busy` error that says so.
+  const MAX_SLOTS_PER_CLIENT = 15;
+  // The last RESERVED slots are for pages that hold fewer than LIGHT of them: the user's other tabs are not
+  // shut out by pages that hold many.
+  const RESERVED = 6;
+  const LIGHT = 3;
+  const LONG_MS = 20000;
+  const MAX_LONG_TOTAL = 20;
+  const MAX_LONG_PER_CLIENT = 6;
   const CONTROL_INTERVAL_MS = 15000;
   const IDLE_MS = 10000;
   const DEFAULT_MAX_BODY = 64 * 1024 * 1024;
@@ -117,10 +132,9 @@
         // From here on every request is refused; the clean-up runs on its own, so that the request that noticed
         // it is answered at once (a wipe can wait for connections that other pages hold open).
         killed = true;
+        for (const entry of exchanges) entry.abort();
         killing = (async () => {
           release();
-          // after the answers that are on their way (the application's worker may be in the middle of one)
-          await new Promise((resolve) => setTimeout(resolve, 1500));
           await wipe();
           await tell('killed');
           try {
@@ -250,15 +264,36 @@
     }
   }
 
-  async function acquire() {
-    if (active >= MAX_CONCURRENT) await new Promise((resolve) => waiting.push(resolve));
-    else active++;
+  const slotsBy = new Map();
+  const longBy = new Map();
+  let longTotal = 0;
+
+  const mayTake = (client) => {
+    const mine = slotsBy.get(client) || 0;
+    return active < MAX_CONCURRENT && mine < MAX_SLOTS_PER_CLIENT && (active < MAX_CONCURRENT - RESERVED || mine < LIGHT);
+  };
+
+  function take(client) {
+    active++;
+    slotsBy.set(client, (slotsBy.get(client) || 0) + 1);
   }
 
-  function release_slot() {
-    const next = waiting.shift();
-    if (next) next();
-    else active--;
+  async function acquire(client) {
+    while (!mayTake(client)) await new Promise((resolve) => waiting.push({ client, resolve }));
+    take(client);
+  }
+
+  // Give a slot back; the waiting page with the fewest slots that may take one now goes next.
+  function release_slot(client) {
+    active--;
+    slotsBy.set(client, (slotsBy.get(client) || 1) - 1);
+    if (!slotsBy.get(client)) slotsBy.delete(client);
+    let best = -1;
+    for (let i = 0; i < waiting.length; i++) {
+      if (!mayTake(waiting[i].client)) continue;
+      if (best < 0 || (slotsBy.get(waiting[i].client) || 0) < (slotsBy.get(waiting[best].client) || 0)) best = i;
+    }
+    if (best >= 0) waiting.splice(best, 1)[0].resolve();
   }
 
   // Exchanges in flight, and how many each page of this origin has.
@@ -283,6 +318,9 @@
         }
       }
     }
+    // The kill switch, while something is running: every 3 s with an exchange in flight, else at the usual interval
+    // (a page's tick also asks, but a request that is running must not wait for it).
+    if (pool || exchanges.size) refreshControl(false, exchanges.size ? 3000 : CONTROL_INTERVAL_MS).catch(() => {});
     try {
       if ((await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).length) lastClientAt = now;
     } catch (_) {
@@ -367,7 +405,7 @@
       return;
     }
     perClient.set(clientId, mine + 1);
-    const entry = { alive: Date.now(), reply, abort: null };
+    const entry = { alive: Date.now(), reply, abort: null, reason: null, long: false };
     exchanges.add(entry);
     let abortHead = null;
     const abortedBeforeHead = new Promise((_, reject) => {
@@ -420,8 +458,19 @@
         if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || REQUEST_DROP.has(name.toLowerCase())) continue;
         headers.push([name, value]);
       }
-      await acquire();
+      await acquire(clientId);
       slot = true;
+      entry.longTimer = setTimeout(() => {
+        entry.longTimer = null;
+        if (longTotal >= MAX_LONG_TOTAL || (longBy.get(clientId) || 0) >= MAX_LONG_PER_CLIENT) {
+          entry.reason = { code: 'busy', message: 'too many long-lived requests at once (a stream or a big transfer): this one was ended so that other requests keep their share' };
+          entry.abort();
+          return;
+        }
+        entry.long = true;
+        longTotal++;
+        longBy.set(clientId, (longBy.get(clientId) || 0) + 1);
+      }, LONG_MS);
       if (aborted) throw Object.assign(new Error('the request was ended before it started'), { code: 'aborted' });
       // Cookies page scripts set (document.cookie), if the provider lets scripts see cookies at all.
       let changed = false;
@@ -495,8 +544,12 @@
           });
           continue;
         }
-        const { done, value } = await reader.read();
+        const { done, value } = await reader.read().catch((e) => {
+          if (aborted) return { done: true, value: undefined, aborted: true };
+          throw e;
+        });
         touch();
+        if (aborted) break;
         if (done) {
           send({ t: 'end' });
           return;
@@ -509,14 +562,19 @@
       }
       void sent;
       // (ended from this side: the page is gone, or nobody takes what it asked for)
-      send({ t: 'error', code: 'aborted', message: 'the request was ended' });
+      send(Object.assign({ t: 'error' }, entry.reason || { code: 'aborted', message: 'the request was ended' }));
     } catch (e) {
       if (answer) answer.abort();
-      send(Object.assign({ t: 'error' }, coded(e)));
+      send(Object.assign({ t: 'error' }, entry.reason || coded(e)));
     } finally {
       exchanges.delete(entry);
       perClient.set(clientId, (perClient.get(clientId) || 1) - 1);
-      if (slot) release_slot();
+      if (entry.longTimer) clearTimeout(entry.longTimer);
+      if (entry.long) {
+        longTotal--;
+        longBy.set(clientId, (longBy.get(clientId) || 1) - 1);
+      }
+      if (slot) release_slot(clientId);
       touch();
       reply.onmessage = null;
       try {

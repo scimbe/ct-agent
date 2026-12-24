@@ -110,23 +110,32 @@ partitioning exist), the claim in its commit message is corrected here.
   1. *In the page* (always): the status page's button *Sign out in this page* shows K's frame
      (`CtWrapRelay.showKeys(true)`, class `ct-keys-open`, fixed overlay). K asks for a fixed phrase that
      states the effect and the host, in the language of the page: `sign out app.example` (`abmelden
-     app.example` with a German browser). The phrase must be typed key by key: K builds the typed text from
-     `beforeinput` events that are trusted, one character each, and clears the field on any insertion as a whole
-     (paste, drop, input method, script), on `blur`, when the page is hidden and after every refusal. K acts
-     only if: the hello came from the page of A derived from K's host (a non-app frame stays refused:
-     there is no sign-out at all outside it), the document is visible and focused, the frame is at least
-     280x160, the field holds exactly the typed phrase, and the submit event is trusted. No message from A
-     starts it or fills it in: K has no such operation. It deletes the database and unregisters the engine, then asks
-     the browser whether the member is still in the store (`indexedDB.databases()` and the engine's own
-     answer); the box says "Deleted" or "Not deleted" from that answer, never from the request.
-     **What remains:** an application that frames K itself can lay its own elements over the frame (all
-     transparencies, filters and blend modes were tried against it; no browser tells a frame whether it is
-     covered, and IntersectionObserver v2 did not stop it in headless Chromium) and talk the user into typing
-     `sign out app.example`. What it gains is the deletion of the member on this browser: the user must sign
-     in again with a new invitation. It does not gain the keys, and not access. The phrase names the effect and
-     the host, so a user who reads it knows what typing it does; it is not a defence against a user who
-     types what they do not read. A script's `requestSubmit()` is not enough: the phrase must be in the field,
-     and only trusted keystrokes get it there.
+     app.example` with a German browser). K acts only if all of these hold:
+     - the hello came from the page of A derived from K's host (a non-app frame stays refused: there is no
+       sign-out at all outside it), the document is visible and focused, the frame is at least 280x160, and where
+       the browser offers IntersectionObserver v2 (Chromium) the frame is reported really visible;
+     - the user pressed a pointer button in the field (a trusted `pointerdown`) since the frame was last shown,
+       hidden, resized or focused from outside, and typed within 8 s of that press or of the last key;
+     - the phrase was typed key by key: K builds the text from trusted `beforeinput` events of one character
+       each, and empties the field on any insertion as a whole (paste, drop, input method, script), on window
+       blur or focus from outside, when the page is hidden or the frame shown, hidden or resized (an
+       IntersectionObserver reports it), and after every refusal. Keys alone never arm the field: a field
+       focused by a script, or earlier, takes no typing;
+     - then a *separate* trusted pointer press on the button (`detail > 0`, with a pointer press just before).
+       There is no form: Enter does nothing, a key press on the button (Tab, Space) does nothing, a script's
+       `click()` does nothing, and the button sits away from the field.
+     No message from A starts it or fills it in: K has no such operation. It deletes the database and
+     unregisters the engine, then asks the browser whether the member is still in the store
+     (`indexedDB.databases()` and the engine's own answer); the box says "Deleted" or "Not deleted" from that
+     answer, never from the request.
+     **What remains:** no browser tells a frame that it is covered or fully transparent (WebKit has no
+     visibility proof at all, and IntersectionObserver v2 did not stop a lure in headless Chromium). An application
+     that frames K itself can lay its own elements over, or make transparent, that frame and get the user to press
+     where K's field is, to type `sign out app.example` and to press where K's button is. That takes the user
+     doing three things with their own hands, one of which is typing the phrase; what it gains is the deletion
+     of the member on this browser (a new invitation is needed). No key leaves K, and no access is gained. The
+     field also refuses typing for keyboard-only users who reach it with Tab (no press); they use the window of
+     their own (2.) instead.
   2. *In a window of its own* (`https://K/.ct-wrap/forget`, `rel=noopener`, `X-Frame-Options: DENY`):
      shows K's host in the address bar and needs a click. Where this top-level page has no keys in
      its store (WebKit, which keeps the framed store apart from the top-level one; K on another site with
@@ -184,6 +193,17 @@ late or is large), `browser.mjs` (`CT_WRAP_BROWSER=firefox|webkit` runs it in an
   input event. What remains: a code that arrives as a link (`https://app.example/#ctw1-...`) passes A's address bar
   once and is removed by `shell.js`; a script of A running at that moment can read `location.hash`. Typing the code
   into K's frame avoids it.
+- **Fair shares of the tunnel.** The engine has 30 slots for requests in flight. One page of K holds at most 15 at
+  once, the last 6 slots go only to pages that hold fewer than 3, and when slots are given back the page with the
+  fewest goes first, so that two frames with 30 streams each
+  leave the user's other tabs their slots. A request that runs longer than 20 s counts as long-lived (a stream, a
+  big transfer): at most 20 at once, 6 for one page; the one that is over is ended with a `busy` error that says so
+  (the first 20 s of a stream are free). Tested with two frames of 30 streams and an ordinary request of the user's
+  tab, which is answered at once and again after the long streams were cut back (`isolation.mjs`).
+- **Invitation links** point at `/.ct-wrap/invite#<code>`, a page of the shell that the application never serves.
+  The shell takes the code out of the address, hands it to K and goes on to `/`; in a browser that is set up it says
+  so and drops the code. A link of the earlier form (`/#<code>`) works as before, and in a browser that is already
+  set up it reaches the application with the code in `location.hash`: this is why `ct-agent` prints the new form.
 - **A hostile invitation** (a code made by another provider, handed to K by a script of A): `enroll` fetches the
   channel descriptor from *this* key origin's own provider and checks it against the channel id in the code, then the signed
   shell; the code of another provider does not verify, before an invitation is redeemed, and nothing is stored
@@ -194,14 +214,17 @@ late or is large), `browser.mjs` (`CT_WRAP_BROWSER=firefox|webkit` runs it in an
   the pages are told (`hostile.mjs`). An exchange already in flight when the switch is thrown ends with the request.
   What a kill cannot do: reach a browser that has no page of this application open (its engine sleeps; it looks
   at the next start).
-  Open finding, Firefox only: after the key origin has carried out the kill, a navigation of an open tab of the
-  application does not complete (the page's first script, answered with `Clear-Site-Data`, never finishes). It is
-  independent of how soon the engine looks (measured with 15 s and with 2 s), so it is not new, and I did not
-  find its cause. The provider answers nothing of the application meanwhile. In the Firefox run of `browser.mjs`
-  the engine of the open tab had not deleted the member 45 s after the switch (a minimal script did not show
-  it, so the cause is not settled), while a page of the key origin that starts after the switch deletes it at once;
-  the test checks that. What a user of Firefox sees: a tab that does not load a switched-off application, and
-  keys that are gone at the next visit of any page of the key origin.
+  A tab that is open ends cleanly within seconds: while an exchange is running the engine looks every 3 s, aborts
+  all exchanges on a kill, deletes the member, tells the pages, and the application's worker unregisters itself;
+  the next navigation is answered by the provider with the "switched off" page (`hostile.mjs`, `browser.mjs`, in
+  all three browsers).
+  A Firefox bug shaped this: Firefox never settles a response that carries `Clear-Site-Data: "storage"` for an
+  origin that has a service worker registration. A worker's own `fetch()` of such a response never returns (the
+  engine's and the application worker's look at the control document hung, so the kill was never carried out),
+  and a page whose answers carry the header never finishes loading (reproduced with a script of a dozen lines
+  and no application at all). The detour: the control document and every answer of the application's host carry
+  no `Clear-Site-Data`; the worker and the key origin leave by themselves, and only the key origin's own pages
+  keep the header, where there is no registration of the application's worker to meet it.
 - **Downgrade to the single-origin shell.** A browser that has the old shell finds the new shell the next time it
   loads `/.ct-wrap/` from the provider: the old shell's keys in A are removed by the migration the new shell
   already carries (one reset, a new invitation is asked for). A provider that serves the old shell again

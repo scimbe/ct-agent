@@ -249,7 +249,7 @@ test('one command for the provider: `expose --web` creates the channel, serves i
   });
   await poll('the invite code on standard output: ' + err, () => /\n$/.test(out));
   assert.match(out, /^ctw1-\S+\n$/, 'standard output carries the code and nothing else');
-  assert.ok(err.includes('the member opens once, in a browser:  ' + origin + '/#<code>'), err);
+  assert.ok(err.includes('the member opens once, in a browser:  ' + origin + '/.ct-wrap/invite#<code>'), err);
   assert.match(err, /PolyForm Noncommercial[\s\S]*LICENSE-COMMERCIAL\.md/, 'the licence notice is shown when it starts');
   assert.equal((await fetch(keysOrigin + '/.ct-wrap/channel')).status, 200);
   assert.equal((await fetch(origin + '/.ct-wrap/channel')).status, 404, 'the application\'s host does not serve the provider\'s calls');
@@ -257,7 +257,7 @@ test('one command for the provider: `expose --web` creates the channel, serves i
   const browser = await chromium.launch();
   try {
     const page = await (await browser.newContext()).newPage();
-    await page.goto(origin + '/#' + out.trim());
+    await page.goto(origin + '/.ct-wrap/invite#' + out.trim());
     await page.waitForURL(origin + '/login');
     assert.equal(await page.title(), 'Login');
   } finally {

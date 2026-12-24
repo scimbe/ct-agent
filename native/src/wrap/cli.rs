@@ -114,7 +114,8 @@ USAGE:
                  side: this expose delivers the page, service worker and wasm module that
                  make a browser a member of the channel (hybrid handshake in the browser,
                  the application through the tunnel only), on --web-listen. The channel has
-                 this one service, `web`. A member opens `<origin>/#<invite code>` once.
+                 this one service, `web`. A member opens `<origin>/.ct-wrap/invite#<invite code>`
+                 once (links of the form `<origin>/#<invite code>` still work).
                  The web options:
                  --web-listen IP:PORT    the browser entrance (TCP)
                  --web-tls-cert FILE --web-tls-key FILE   PEM; the entrance then speaks TLS 1.3
@@ -1052,7 +1053,7 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>, dra
             let code = new_invitation(&shared.state, label, 24 * 3600, 90 * 86_400).await?;
             match &shared.state.config.web {
                 Some(web) => eprintln!(
-                    "ct-agent expose: the member opens once, in a browser:  {}/#<code>   (fingerprint {})",
+                    "ct-agent expose: the member opens once, in a browser:  {}/.ct-wrap/invite#<code>   (fingerprint {})",
                     web.public_origin(),
                     short_fingerprint(&shared.channel)
                 ),
@@ -1237,7 +1238,7 @@ async fn new_invitation(state: &ExposeState, label: &str, valid: u64, grant_vali
     eprintln!("invitation {} for channel {}", &hex_encode(&commit)[..12], short_fingerprint(&state.channel()));
     eprintln!("redeem within {} s; the grant is then valid for {} days", valid, grant_valid / 86_400);
     match &state.config.web {
-        Some(web) => eprintln!("hand this code over out of band; it works once, in a browser at {}/#<code>:", web.public_origin()),
+        Some(web) => eprintln!("hand this code over out of band; it works once, in a browser at {}/.ct-wrap/invite#<code>:", web.public_origin()),
         None => eprintln!("hand this code over out of band; it works once:"),
     }
     Ok(invitation.code.to_code_string().as_str().to_string())

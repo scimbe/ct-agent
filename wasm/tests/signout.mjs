@@ -88,17 +88,24 @@ for (const layout of ['sibling', 'cross']) {
       const input = () => frame().locator('#so-input');
       const goDisabled = () => frame().evaluate(() => document.getElementById('so-go').disabled);
 
+      // Typing counts only after a press in the field. Focused by a script (what the application's own script does
+      // to a frame of its own), with typing that is trusted keys: nothing arrives.
+      await frame().evaluate(() => document.getElementById('so-input').focus());
+      await page.keyboard.type(phrase);
+      assert.equal(await input().inputValue(), '', 'typing into a field nobody pressed is not taken');
+      assert.equal(await goDisabled(), true);
+
       // Not typed key by key: inserted as a whole (what a paste or an input method does), the field is emptied.
       await input().click();
       await page.keyboard.insertText(phrase);
       assert.equal(await input().inputValue(), '', 'an insertion as a whole is not taken');
       assert.equal(await goDisabled(), true);
-      // Set by a script (inside the frame: more than the application can do), submitted by a script: nothing, and emptied.
+      // Set by a script (inside the frame: more than the application can do): nothing, and emptied.
       await frame().evaluate((p) => {
         const i = document.getElementById('so-input');
         i.value = p;
         i.dispatchEvent(new Event('input', { bubbles: true }));
-        document.getElementById('so-form').requestSubmit();
+        document.getElementById('so-go').click();
       }, phrase);
       await new Promise((r) => setTimeout(r, 600));
       assert.equal(await hasMember(frame()), true, 'synthetic events delete nothing');
@@ -106,20 +113,56 @@ for (const layout of ['sibling', 'cross']) {
       // Typed right, then the window loses the focus (the user clicks outside the frame): emptied.
       await input().click();
       await input().pressSequentially(phrase);
+      assert.equal(await input().inputValue(), phrase);
       await page.mouse.click(5, 5);
       await poll('the field is emptied by the focus leaving it', async () => (await input().inputValue()) === '');
       assert.equal(await goDisabled(), true);
+      // Typed right, then the application hides and shows its frame again, or focuses it: emptied (a press is needed again).
+      let which = 0;
+      for (const change of [
+        async (f) => { f.style.display = 'none'; await new Promise((r) => setTimeout(r, 400)); f.style.display = ''; },
+        async () => { /* nothing from outside: the user paused */ await new Promise((r) => setTimeout(r, 9000)); },
+      ]) {
+        await input().click();
+        await input().pressSequentially(phrase);
+        assert.equal(await input().inputValue(), phrase);
+        await page.evaluate(`(${change.toString()})(document.querySelector('iframe.ct-keys-open'))`);
+        await new Promise((r) => setTimeout(r, 300));
+        if (which === 1) {
+          // Paused for longer than a press counts for, then more typing: refused (a field pressed earlier and brought back to the front).
+          await page.keyboard.type('x');
+          await poll('typing after a pause is not taken', async () => (await input().inputValue()) === '' || (await goDisabled()));
+          which++;
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        await poll('the field is emptied by a change from outside (' + which++ + ')', async () => (await input().inputValue()) === '');
+        assert.equal(await goDisabled(), true);
+        await new Promise((r) => setTimeout(r, 1200));
+      }
       // Wrong phrase: no.
       await input().click();
       await page.keyboard.type('sign out elsewhere');
       assert.equal(await goDisabled(), true);
-      await input().fill('');
-      // Right phrase, typed: the button turns on; the press deletes.
+      await input().click({ clickCount: 3 });
+      await page.keyboard.press('Backspace');
+      // Right phrase, typed after a press, then Enter, and then the button reached by keys: nothing is deleted.
       await input().click();
       await input().pressSequentially(phrase);
       await poll('the button is on', async () => !(await goDisabled()));
-      // (a browser ignores mouse presses for a moment in a frame that has just been shown; a person types longer than that)
+      await page.keyboard.press('Enter');
+      await new Promise((r) => setTimeout(r, 600));
+      assert.equal(await hasMember(frame()), true, 'Enter deletes nothing');
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Space');
+      await new Promise((r) => setTimeout(r, 600));
+      assert.equal(await hasMember(frame()), true, 'a key press on the button deletes nothing');
+      // Typed again after a press, then the separate press on the button deletes. (A browser ignores mouse presses for
+      // a moment in a frame that has just been shown; a person types longer than that.)
       await new Promise((r) => setTimeout(r, 1500));
+      await input().click();
+      await input().pressSequentially(phrase);
+      await poll('the button is on', async () => !(await goDisabled()));
       await frame().locator('#so-go').click();
       // The application's page learns of it (the frame is hidden again, the invitation is asked for) and the
       // record is gone from the store, asked of the browser.

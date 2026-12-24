@@ -254,19 +254,27 @@
   //
   // Signing out. The user types a fixed phrase that says what happens and for which application
   // ("sign out app.example", in the page's language), key by key: a paste, a drop, a script's input, an
-  // input method that inserts more than one character, or any other edit empties the field. The field is also
-  // emptied when the window loses the focus and after every refusal. Nothing is deleted unless this page was
-  // said hello to by the application's own origin, the phrase stands in the field as typed, the page is
-  // displayed (size, visibility, focus) and the typing is made of trusted keystrokes.
-  // What this does not stop: a page of the application that shows this frame under something of its own and
-  // talks the user into typing that phrase. The phrase is the whole of what it can get them to do, and it
-  // names the effect and the host; a browser's own clickjacking protections apply to the frame as to any
-  // other. A user who types "sign out app.example" meaning it, signs out.
+  // input method that inserts more than one character, or any other edit empties the field. Typing counts only
+  // after a trusted pointer press in the field since the frame was last shown, hidden, resized or focused from
+  // outside; each of those, and a blur, empties the field. Confirming is a second trusted pointer press on a button
+  // that keys do not reach and that sits away from the field. Nothing is deleted unless this page was said hello to
+  // by the application's own origin, the phrase stands in the field as typed, the page is displayed (size,
+  // visibility, focus; and, where the browser offers IntersectionObserver v2, really visible) and both presses
+  // are trusted.
+  // What this does not stop: a page of the application that shows this frame under something of its own (opacity,
+  // an overlay: no browser tells a frame it is covered) and gets the user to press in the field, type the phrase and
+  // press the button. Each of these is something the user does with their own hands, and the phrase names the
+  // effect and the host; what it gains is a new invitation for the user, no key leaves. A user who types
+  // "sign out app.example" meaning it, signs out.
   //
   // Entering a code. The code is typed or pasted here, in this document, and goes to the engine from here: a
   // script of the application, in this tab or another, cannot read it (it is not in the application's
   // origin). A code that arrives in a link passes the application's address bar once, before the shell
   // takes it out.
+  // How long a press in the field lets typing begin (and how long a pause in typing is allowed): a field the user
+  // pressed some time ago, that the application brings back to the front, does not take typing.
+  const ARM_MS = 8000;
+
   const TEXT = {
     en: {
       soTitle: 'Sign out',
@@ -313,10 +321,10 @@
     const main = document.createElement('main');
     main.id = 'keybox';
     main.innerHTML =
-      '<section id="so" hidden><h1></h1><p id="so-text"></p><form id="so-form" autocomplete="off"><p><label>' +
+      '<section id="so" hidden><h1></h1><p id="so-text"></p><div id="so-form"><p><label>' +
       '<span id="so-label"></span> <strong id="so-phrase"></strong><br>' +
       '<input id="so-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label></p>' +
-      '<p><button id="so-go" type="submit" disabled></button></p></form><p id="so-state" role="status"></p></section>' +
+      '<p id="so-gap"><button id="so-go" type="button" disabled></button></p></div><p id="so-state" role="status"></p></section>' +
       '<section id="en" hidden><h1></h1><p id="en-text"></p><form id="en-form" autocomplete="off"><p><label><span id="en-label"></span> ' +
       '<input id="en-input" type="password" autocomplete="off" spellcheck="false"></label></p>' +
       '<p><button id="en-go" type="submit" disabled></button></p></form><p id="en-state" role="status"></p></section>';
@@ -333,23 +341,69 @@
 
     const shown = () => document.visibilityState === 'visible' && document.hasFocus() && window.innerWidth >= 280 && window.innerHeight >= 160;
 
-    // Signing out: the field holds only what was typed, one character per trusted key.
+    // Signing out: the field holds only what was typed, one character per trusted key, and typing counts only after
+    // the user pressed a pointer button inside this document since this frame was last shown, hidden, resized or
+    // focused from outside (the application can do all of those to its frame; it cannot press anything in it, and
+    // nothing it does arms the field). The phrase is confirmed by a second, separate trusted press on a button that
+    // keys do not reach (no form, Enter does nothing, a key press on the button does nothing) and that sits away from
+    // the field. Where the browser can say whether the frame is really visible to the user (IntersectionObserver v2),
+    // that is required as well.
     let typed = '';
+    let armed = false; // a trusted pointer press in the field since the last change from outside
+    let armedAt = 0; // and when: it counts for ARM_MS after the press or the last key typed
+    let pressedGo = 0; // when the last trusted pointer press on the button was
+    let proof = !('isVisible' in IntersectionObserverEntry.prototype); // true where there is no proof to ask
+    const input = $('so-input');
     const clear = () => {
       typed = '';
-      $('so-input').value = '';
+      input.value = '';
       refresh();
     };
+    // Something changed from outside: nothing typed so far counts, the field is let go.
+    const live = () => armed && Date.now() - armedAt < ARM_MS;
+    const reset = () => {
+      armed = false;
+      pressedGo = 0;
+      if (document.activeElement === input) input.blur();
+      clear();
+    };
     const refresh = () => {
-      $('so-go').disabled = !(typed === phrase && $('so-input').value === phrase && shown());
+      $('so-go').disabled = !(typed === phrase && input.value === phrase && live() && shown() && proof);
       $('en-go').disabled = $('en-input').value.trim().length === 0 || !shown();
     };
-    $('so-input').addEventListener('beforeinput', (event) => {
-      if (!event.isTrusted) {
+    let held = false; // a trusted pointer button is down in this document
+    let releasedAt = 0;
+    for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => {
+      held = false;
+      releasedAt = Date.now();
+    }, true);
+    document.addEventListener('pointerdown', (event) => {
+      if (!event.isTrusted) return;
+      held = true;
+      if (event.target === input) {
+        armed = true;
+        armedAt = Date.now();
+      }
+      if (event.target === $('so-go')) pressedGo = Date.now();
+    }, true);
+    input.addEventListener('focus', () => {
+      // Focus that did not come with a press (a script of the application focusing the frame, a tab key, a field
+      // focused earlier): nothing is typed into it.
+      if (!live()) {
+        input.blur();
+        clear();
+      }
+    });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') event.preventDefault();
+    });
+    input.addEventListener('beforeinput', (event) => {
+      if (!event.isTrusted || !live()) {
         event.preventDefault();
         clear();
       } else if (event.inputType === 'insertText' && typeof event.data === 'string' && event.data.length === 1) {
         typed += event.data;
+        armedAt = Date.now();
       } else if (event.inputType === 'deleteContentBackward') {
         typed = typed.slice(0, -1);
       } else {
@@ -358,54 +412,72 @@
         clear();
       }
     });
-    $('so-input').addEventListener('input', (event) => {
-      if (!event.isTrusted || $('so-input').value !== typed) clear();
+    input.addEventListener('input', (event) => {
+      if (!event.isTrusted || !live() || input.value !== typed) clear();
       else refresh();
     });
-    for (const type of ['paste', 'drop', 'cut']) $('so-input').addEventListener(type, (event) => {
+    for (const type of ['paste', 'drop', 'cut']) input.addEventListener(type, (event) => {
       event.preventDefault();
       clear();
     });
     $('en-input').addEventListener('input', refresh);
-    window.addEventListener('blur', () => {
-      clear();
-    });
-    window.addEventListener('focus', refresh);
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState !== 'visible') clear();
-      else refresh();
-    });
-    window.addEventListener('resize', refresh);
-    setInterval(refresh, 250);
+    // Changes from outside: the window loses or gets the focus (the application focuses its frame, the user leaves),
+    // the page is hidden or shown, the frame is shown, hidden, moved into view or resized.
+    // (A focus that comes with the user's own press in this document, while the button is down, is not from outside.)
+    const fromOutside = () => {
+      if (!held && Date.now() - releasedAt > 100) reset();
+    };
+    window.addEventListener('blur', fromOutside);
+    window.addEventListener('focus', fromOutside);
+    document.addEventListener('visibilitychange', reset);
+    window.addEventListener('resize', reset);
+    if (typeof IntersectionObserver === 'function') {
+      let last = null;
+      const options = { threshold: [0, 0.9] };
+      if ('isVisible' in IntersectionObserverEntry.prototype) Object.assign(options, { trackVisibility: true, delay: 100 });
+      new IntersectionObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        const now = entry.isIntersecting && entry.intersectionRatio >= 0.9 && ('isVisible' in entry ? entry.isVisible : true);
+        if ('isVisible' in entry) proof = now;
+        if (last !== null && last !== now) reset();
+        last = now;
+        refresh();
+      }, options).observe(main);
+    }
+    // Where an event is missed (a browser that does not tell a frame about every change of focus), a change in whether
+    // this document has the focus is noticed within a quarter of a second.
+    let hadFocus = document.hasFocus();
+    setInterval(() => {
+      const has = document.hasFocus();
+      if (has !== hadFocus) {
+        hadFocus = has;
+        // (Getting the focus after the user's own press in the field is theirs; losing it is always a change.)
+        if (!(has && live())) fromOutside();
+      }
+      refresh();
+    }, 250);
 
-    $('so-form').addEventListener('submit', async (event) => {
-      event.preventDefault();
-      // (`submit` is fired by the browser even when a script asks for it, so it proves nothing by itself: the phrase
-      // in the field, built only from the user's own keystrokes, is the evidence. No script of the application runs in this document.)
-      const ok = event.isTrusted && authorised() && typed === phrase && $('so-input').value === phrase && shown();
+    $('so-go').addEventListener('click', async (event) => {
+      // A press with a pointer, on this button, just before (a key press on it, or a script's click(), has no
+      // pointer press and `detail` 0).
+      const pressed = Date.now() - pressedGo < 3000 && event.detail > 0;
+      pressedGo = 0;
+      const ok = event.isTrusted && pressed && authorised() && live() && typed === phrase && input.value === phrase && shown() && proof;
       if (!ok) {
-        clear();
+        reset();
         return;
       }
       $('so-go').disabled = true;
-      $('so-input').disabled = true;
+      input.disabled = true;
       $('so-state').textContent = T.soWorking;
       try {
         const result = await wipeKeys();
-        if (result.wiped) {
-          $('so-state').textContent = result.found === false ? T.soNone : T.soDone;
-          $('so-input').disabled = false;
-          clear();
-        } else {
-          $('so-state').textContent = T.soFailed;
-          $('so-input').disabled = false;
-          clear();
-        }
+        $('so-state').textContent = result.wiped ? (result.found === false ? T.soNone : T.soDone) : T.soFailed;
       } catch (e) {
         $('so-state').textContent = T.soFailed + ' ' + String((e && e.message) || e);
-        $('so-input').disabled = false;
-        clear();
       }
+      input.disabled = false;
+      reset();
       void refreshBoxes();
     });
 

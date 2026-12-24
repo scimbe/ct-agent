@@ -372,7 +372,7 @@ ct-agent expose --web 8080 --web-listen 127.0.0.1:8443 --web-origin https://app.
     --web-tls-cert fullchain.pem --web-tls-key privkey.pem
 ```
 
-It prints the member's link, `https://app.example.org/#<code>`, and a code on standard output. Another
+It prints the member's link, `https://app.example.org/.ct-wrap/invite#<code>` (an address of the shell, which the application never serves: a link at the application's own address would hand the code to its scripts in a browser that is already set up; links of the form `https://app.example.org/#<code>` still work), and a code on standard output. Another
 name for the key origin: `--web-keys-host HOST`. A host that has no such sibling (an address, a single label)
 is refused.
 
@@ -382,8 +382,7 @@ the key origin and removes it from the address bar. After that the application's
 - Third-party storage blocked, or frames from other hosts blocked by an extension: the page says the keys
   could not be reached. Allow `app-keys.example.org` (the key origin) for `app.example.org`.
 - *Sign out in this page* on the status page (`/.ct-wrap/`) shows the key origin's own frame: type the phrase it
-  shows (`sign out app.example`, key by key; pasting does not work, and the field empties when you click away)
-  and press the button; the frame says whether the keys were deleted, and means
+  shows (`sign out app.example`: click in the field, type it key by key; pasting does not work, and the field empties when you click away or the application moves the frame), then press the separate button (Enter and the keyboard do not reach it); the frame says whether the keys were deleted, and means
   it (it asks the browser's store afterwards). It works in every browser, Safari (WebKit) included. *Sign out in a
   window of its own* does the same in a window with the key origin's address in the address bar; where that window
   cannot see the keys (Safari, or a key origin on another site with partitioned storage) it says so and deletes
@@ -409,8 +408,11 @@ the key origin and removes it from the address bar. After that the application's
   key origin: the cookies the application declared script-readable are handed to the page. Leave it off unless
   the application's scripts need to read their own cookies.
 
-- An application that frames the key origin itself can cover it with its own elements and talk the user into typing
-  the sign-out phrase; the only thing that gains is the deletion of the keys in this browser (a new invitation is needed).
+- An application that frames the key origin itself can cover it, or make it transparent, and get the user to click, type the
+  sign-out phrase and click again; the only thing that gains is the deletion of the keys in this browser (a new invitation is
+  needed).
+- Many streams of one page do not starve the others: one page of the key origin gets at most 15 of 30 slots, and streams
+  that run longer than 20 s are capped (6 per page, 20 in all); the one over the cap is ended with an error.
 - The invitation code is entered in the key origin's frame (a code in a link passes the application's address bar once).
 - Requests started by a page that is gone are ended by the key origin; the keys leave memory about 10 seconds after the last
   page of the application is closed.

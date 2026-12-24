@@ -143,6 +143,10 @@
     await checkWorker();
 
     const onStatusPage = location.pathname === BASE || location.pathname === BASE.slice(0, -1) || location.pathname === BASE + 'index.html';
+    // An invitation link points here (`/.ct-wrap/invite#<code>`), at a path of the shell that the application never
+    // serves: a link at the application's own addresses would reach its scripts, in a browser that is set up
+    // already, with the code in `location.hash`. Links of the earlier form (`/#<code>`) work as before.
+    const onInvitePage = location.pathname === BASE + 'invite';
     let enrolled = ready.enrolled === true;
 
     const enrol = async (value) => {
@@ -159,8 +163,17 @@
       code = null;
       await enrol(value);
       enrolled = true;
+    } else if (code && onInvitePage) {
+      // Already set up: the code is not used and is gone from the address (above). On to the application.
+      document.documentElement.dataset.ctWrap = 'already';
+      show('This browser is already set up for this application: you are signed in, the invitation was not used.');
+      setTimeout(() => location.replace('/'), 1500);
+      return;
     } else if (code) {
       throw new ShellError('already_enrolled', 'this browser is already set up for this application');
+    } else if (onInvitePage && enrolled) {
+      location.replace('/');
+      return;
     }
 
     if (!enrolled) {
@@ -215,6 +228,11 @@
     async function started(statusPage) {
       show('Starting the protected connection.');
       await registerWorker();
+      if (onInvitePage) {
+        // The worker now answers for the application's address: go there (the shell page of the link is not it).
+        location.replace('/');
+        return;
+      }
       if (!statusPage) {
         // The worker now answers for this address: load the application. Counted in the history entry, not
         // in storage; only a loop is stopped.

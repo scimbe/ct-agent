@@ -78,10 +78,13 @@ const SCRIPT_CLIENT = `(() => {
       channel.port1.postMessage({ id: id++, op: 'exchange', request }, [reply.port2]);
     });
     // An exchange the script starts and does not serve: it never reads, never gives credit, never answers a ping.
-    const raw = (request) => {
+    const raw = (request, alive) => {
       const reply = new MessageChannel();
       const got = [];
-      reply.port1.onmessage = (e) => got.push(e.data && e.data.t === 'error' ? 'error:' + e.data.code : e.data && e.data.t);
+      reply.port1.onmessage = (e) => {
+        if (alive && e.data && e.data.t === 'ping') reply.port1.postMessage({ t: 'pong' });
+        got.push(e.data && e.data.t === 'error' ? 'error:' + e.data.code : e.data && e.data.t);
+      };
       channel.port1.postMessage({ id: id++, op: 'exchange', request }, [reply.port2]);
       return got;
     };
@@ -287,7 +290,7 @@ for (const name of BROWSERS) {
         while (!big.some((x) => String(x).startsWith('error:')) && Date.now() - t0 < 20000) await new Promise((r) => setTimeout(r, 250));
         const bigEnded = big.find((x) => String(x).startsWith('error:')) || null;
         const bigMs = Date.now() - t0;
-        // 70 at once on a stream that never ends: 30 run, the rest wait for a slot, from the 65th on they are refused.
+        // 70 at once on a stream that never ends: 15 run, the rest wait for a slot, from the 65th on they are refused.
         const logs = [];
         for (let i = 0; i < 70; i++) logs.push(c.raw({ method: 'GET', target: '/events', headers: [], site: 0 }));
         await new Promise((r) => setTimeout(r, 2500));
@@ -295,7 +298,7 @@ for (const name of BROWSERS) {
         const busy = logs.filter((l) => l.includes('error:busy')).length;
         return { heads, busy, bigEnded, bigMs };
       }, stack.keysOrigin);
-      assert.equal(out.heads, 30, 'thirty run at once');
+      assert.equal(out.heads, 15, 'fifteen run at once for one page of the key origin, the others wait');
       assert.equal(out.busy, 6, 'the rest are refused: ' + JSON.stringify(out));
       assert.ok(out.bigEnded, 'an answer nobody takes is ended: ' + JSON.stringify(out));
       assert.ok(out.bigMs < 15000, 'and not after minutes: ' + out.bigMs);
@@ -347,6 +350,44 @@ for (const name of BROWSERS) {
     await page.close();
     await poll('no tunnel socket is held after the page is gone', async () => (await stack.sockets()) === 0, 20000);
     assert.ok(Date.now() - t0 < 12000, 'within about 10 seconds of the last page: ' + (Date.now() - t0));
+  });
+
+  test(`two frames with many long streams do not starve the user's other tabs: fair shares, a cap on long-lived streams, a clear error to the one over (${name})`, async (t) => {
+    const stack = await startStack({ record: true });
+    const browser = await launch(name);
+    const context = await browser.newContext();
+    t.after(async () => {
+      await browser.close();
+      stack.stop();
+    });
+    await context.addInitScript(SCRIPT_CLIENT);
+    const page = await context.newPage();
+    await page.goto(stack.origin + '/#' + (await stack.invite()));
+    await login(page, stack);
+    // Two frames of the key origin, each wants thirty streams that do not end.
+    await page.evaluate(async (keys) => {
+      window.__logs = [];
+      for (let k = 0; k < 2; k++) {
+        const c = await __client(keys);
+        for (let i = 0; i < 30; i++) window.__logs.push(c.raw({ method: 'GET', target: '/events', headers: [], site: 0 }, true));
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }, stack.keysOrigin);
+    // The user's own tab still gets an answer, at once and again after the long streams have been cut back.
+    const quick = () => page.evaluate(async () => {
+      const t0 = Date.now();
+      const r = await fetch('/api/whoami', { cache: 'no-store' });
+      return { status: r.status, ms: Date.now() - t0 };
+    });
+    const first = await quick();
+    assert.equal(first.status, 200);
+    assert.ok(first.ms < 5000, 'the other tab is not starved: ' + first.ms + ' ms');
+    await new Promise((r) => setTimeout(r, 24000));
+    const later = await quick();
+    assert.equal(later.status, 200);
+    assert.ok(later.ms < 5000, 'nor after the long-lived streams are counted: ' + later.ms + ' ms');
+    const errors = await page.evaluate(() => window.__logs.flat().filter((x) => String(x).startsWith('error:')));
+    assert.ok(errors.includes('error:busy'), 'a long-lived stream over the cap is ended with a busy error: ' + JSON.stringify(errors.slice(0, 5)));
   });
 
   test(`flow control, abort, and large transfers through the relay (${name})`, async (t) => {

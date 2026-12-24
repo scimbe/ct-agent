@@ -46,7 +46,10 @@
 //!
 //! [`Settings::kill`] turns every answer into "leave": the control document tells a running
 //! worker to unregister, the worker script is replaced by one that does only that (for a worker
-//! too broken to ask), every response carries `Clear-Site-Data: "storage"`, and the four provider
+//! too broken to ask), every response of the key origin except the control document carries
+//! `Clear-Site-Data: "storage"` (none of the application's host does: in Firefox a page whose answers clear
+//! the storage of a host that has a service worker never finishes loading, and a worker's fetch of such an
+//! answer never settles; the application's worker and the kill worker leave by themselves), and the four provider
 //! calls are refused. The key origin deletes its own database when it sees it (it polls the same
 //! document, and the kill page frames it: no browser needs to support `Clear-Site-Data` for that).
 
@@ -574,9 +577,16 @@ impl Delivery {
                 "keysHost": place.keys_host,
             })
         };
+        // Without `Clear-Site-Data`, also when switched off: this document is fetched by the workers themselves
+        // (the engine, the application's worker, the kill worker), and Firefox does not settle a worker's fetch
+        // whose answer clears the storage of the worker's own registration: the fetch never returns, the kill is
+        // never carried out and the navigations that wait for the worker never end. Pages and scripts are
+        // answered with the header as before.
+        let mut headers = self.common("application/json", "no-store");
+        headers.retain(|(name, _)| *name != "Clear-Site-Data");
         Outcome::Response(Response {
             status: 200,
-            headers: self.common("application/json", "no-store"),
+            headers,
             body: doc.to_string().into_bytes(),
         })
     }
@@ -593,6 +603,16 @@ impl Delivery {
     /// | files | `shell.js`, `shell.css`, `relay.js`, `sw.js` | `k.js`, `ke.js`, `ct-wrap.js`, `ct-wrap-wasm.js`, `ct-wrap.wasm`, `shell.css` |
     /// | calls | `control` | `control`, `manifest.json`, `shell.sig`, `ws`, `channel`, `redeem`, `invitation/<hex>` |
     pub fn respond(&self, place: &Place, req: &Req<'_>) -> Outcome {
+        let mut out = self.respond_inner(place, req);
+        if place.role != Role::Keys {
+            if let Outcome::Response(r) = &mut out {
+                r.headers.retain(|(name, _)| *name != "Clear-Site-Data");
+            }
+        }
+        out
+    }
+
+    fn respond_inner(&self, place: &Place, req: &Req<'_>) -> Outcome {
         let (method, path) = (req.method, req.path);
         let get = method == "GET" || method == "HEAD";
         let keys = place.role == Role::Keys;
@@ -617,7 +637,9 @@ impl Delivery {
 
     fn respond_app(&self, place: &Place, req: &Req<'_>, name: &str, get: bool) -> Outcome {
         match name {
-            "" | "index.html" if get => self.app_page(place, req),
+            // `invite` is the page an invitation link opens: the shell, never the application (a link at the
+            // application's own addresses would reach its scripts with the code in the fragment).
+            "" | "index.html" | "invite" if get => self.app_page(place, req),
             "sw.js" if get => {
                 let mut headers = self.common("text/javascript; charset=utf-8", "no-store");
                 headers.push(("Service-Worker-Allowed", "/".to_string()));
@@ -632,7 +654,7 @@ impl Delivery {
                 };
                 Outcome::Response(Response { status: 200, headers, body })
             }
-            "" | "index.html" | "sw.js" => self.text(405, "ct-wrap: method not allowed\n"),
+            "" | "index.html" | "invite" | "sw.js" => self.text(405, "ct-wrap: method not allowed\n"),
             _ if get && !self.settings.kill && APP_FILES.contains(&name) => self.file(name, req, Vec::new()),
             _ => self.text(404, "ct-wrap: not found\n"),
         }
@@ -828,6 +850,9 @@ mod tests {
         let page = response(app(&d, "GET", "/.ct-wrap/", true));
         assert_eq!(page.status, 200);
         assert_eq!(page.body, b"content of index.html");
+        let invite = response(app(&d, "GET", "/.ct-wrap/invite", true));
+        assert_eq!((invite.status, invite.body.as_slice()), (200, b"content of index.html".as_slice()), "an invitation link opens the shell, never the application");
+        assert_eq!(response(keys(&d, "GET", "/.ct-wrap/invite")).status, 404, "and only on the application's host");
         let csp = page.header("content-security-policy").unwrap();
         assert!(csp.contains("script-src 'self';") && !csp.contains("unsafe-inline") && !csp.contains("wasm-unsafe-eval"), "no engine runs here: {csp}");
         assert!(csp.contains("frame-src https://app-keys.example.org;") && csp.contains("frame-ancestors 'none'"), "{csp}");
@@ -963,14 +988,14 @@ mod tests {
         let control = response(app(&d, "GET", "/.ct-wrap/control", false));
         let doc = serde_json::from_slice::<serde_json::Value>(&control.body).unwrap();
         assert_eq!((doc["kill"].clone(), doc["keysHost"].as_str()), (serde_json::json!(true), Some("app-keys.example.org")));
-        assert_eq!(control.header("clear-site-data"), Some("\"storage\""));
+        assert_eq!(control.header("clear-site-data"), None, "a worker's fetch of this document must be able to end (Firefox)");
 
         let worker = response(app(&d, "GET", "/.ct-wrap/sw.js", false));
         assert_eq!(worker.body, KILL_WORKER.as_bytes(), "the worker is replaced by the one that only leaves");
         assert!(KILL_WORKER.contains("registration.unregister()") && KILL_WORKER.contains("deleteDatabase('ct-wrap')"));
         assert!(KILL_WORKER.contains("clients.claim()"), "without claiming them it cannot reload the open pages");
         assert!(KILL_WORKER.contains("keysHost"), "and it asks the key origin for a page that carries Clear-Site-Data");
-        assert_eq!(worker.header("clear-site-data"), Some("\"storage\""));
+        assert_eq!(worker.header("clear-site-data"), None, "not on the application's host: see the module doc");
 
         let page = response(app(&d, "GET", "/anything", true));
         assert_eq!(page.status, 503);
@@ -980,7 +1005,7 @@ mod tests {
             "it frames the key origin, whose page deletes the keys in every browser"
         );
         assert!(page.header("content-security-policy").unwrap().contains("frame-src https://app-keys.example.org"));
-        assert_eq!(page.header("clear-site-data"), Some("\"storage\""));
+        assert_eq!(page.header("clear-site-data"), None, "not on the application's host: see the module doc");
         for name in ["relay.js", "shell.js"] {
             assert_eq!(response(app(&d, "GET", &format!("/.ct-wrap/{name}"), false)).status, 404, "no code is delivered: {name}");
         }
@@ -992,6 +1017,7 @@ mod tests {
         assert_eq!(response(keys(&d, "GET", "/.ct-wrap/ke.js")).body, KILL_KEYS_WORKER.as_bytes(), "the engine is replaced by one that deletes and goes");
         let kc = response(keys(&d, "GET", "/.ct-wrap/control"));
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&kc.body).unwrap()["kill"], true);
+        assert_eq!(kc.header("clear-site-data"), None);
         for (method, path) in [("GET", "/.ct-wrap/ws"), ("GET", "/.ct-wrap/channel"), ("POST", "/.ct-wrap/redeem")] {
             assert_eq!(response(keys(&d, method, path)).status, 503, "{method} {path}");
         }

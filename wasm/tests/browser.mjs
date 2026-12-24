@@ -258,12 +258,12 @@ test('an unchanged web application through the shell', async (t) => {
     await poll('the box is shown', async () => door().evaluate(() => document.visibilityState === 'visible' && window.innerWidth >= 280));
     const phrase = await door().evaluate(() => document.getElementById('so-phrase').textContent);
     assert.equal(phrase, 'sign out ' + new URL(stack.origin).host, 'the phrase names the effect and the host');
+    // A browser ignores mouse presses for a moment in a frame that has just been shown (a protection against being
+    // clicked before it was seen): the user needs longer than that to read the phrase; the test waits.
+    await new Promise((r) => setTimeout(r, 1500));
     await door().locator('#so-input').click();
     await door().locator('#so-input').pressSequentially(phrase);
     await poll('the button is on', async () => door().evaluate(() => !document.getElementById('so-go').disabled));
-    // A browser ignores mouse presses for a moment in a frame that has just been shown (a protection against being
-    // clicked before it was seen): the user needs longer than that to read and type the word; the test waits.
-    await new Promise((r) => setTimeout(r, 1500));
     await door().locator('#so-go').click();
     // The shell page learns of it from the key origin and shows the invitation form again.
     await page.waitForSelector('html[data-ct-wrap=invite]');
@@ -283,53 +283,25 @@ test('an unchanged web application through the shell', async (t) => {
   });
 
   await t.test('the provider\'s kill switch removes a running worker and the keys of the key origin', async () => {
+    // A fresh browser profile: what the earlier steps of this file left in this page's (a sign-out, a second enrolment) is
+    // not what the kill switch is about.
+    const page = await (await browser.newContext()).newPage();
+    page.on('console', (m) => m.type() === 'error' && consoleErrors.push(m.text()));
     await page.goto(stack.origin + '/#' + (await stack.invite()));
     await page.waitForURL(stack.origin + '/login');
     assert.equal(await page.evaluate(inPage.registrations), 1);
     await stack.kill();
-    if (NAME === 'firefox') {
-      // Firefox keeps the application's worker after Clear-Site-Data, and a navigation of the open tab after the key origin
-      // has carried out the kill does not complete there (measured: the page's first script, answered with
-      // Clear-Site-Data, never finishes; the same when the key origin looks every 15 s). So no navigation here: the
-      // provider answers nothing of the application, and the open key origin deletes its own database by itself.
-      assert.equal((await fetch(stack.origin + '/api/whoami')).status, 503, 'the provider answers nothing of the application');
-      // The key origin deletes its member when a page of it starts and finds the provider switched off (no navigation
-      // of the application's page needed). A page that says hello afterwards can open the database again, empty:
-      // look for the member.
-      const visit = await page.context().newPage();
-      await visit.goto(stack.keysOrigin + '/.ct-wrap/k.html');
-      await poll('the key origin deleted its member', async () =>
-        visit.evaluate(async () => {
-          if (!(await indexedDB.databases()).some((d) => d.name === 'ct-wrap')) return true;
-          const db = await new Promise((resolve, reject) => {
-            const r = indexedDB.open('ct-wrap');
-            r.onsuccess = () => resolve(r.result);
-            r.onerror = () => reject(r.error);
-          });
-          try {
-            if (!db.objectStoreNames.contains('kv')) return true;
-            return await new Promise((resolve) => {
-              const r = db.transaction('kv').objectStore('kv').get('member');
-              r.onsuccess = () => resolve(r.result === undefined);
-              r.onerror = () => resolve(false);
-            });
-          } finally {
-            db.close();
-          }
-        }),
-      );
-      await visit.close();
-      await stack.unkill();
-      return;
-    }
-    // The next navigation is enough to end the registration: the browser checks the worker
-    // script and the provider's answer clears the origin's storage.
-    await page.goto(stack.origin + '/login').catch(() => {});
-    // (The worker of the application's origin is removed by the browser's Clear-Site-Data: Chromium and WebKit do it.)
+    // The open tab needs no navigation: the key origin's engine notices within seconds, deletes the member and tells
+    // the application's worker, which unregisters itself.
+    // (The application's host answers without Clear-Site-Data: its worker leaves by itself, in every browser; see the module doc of the provider.)
     await poll('the worker is unregistered after the kill switch', async () => (await page.evaluate(inPage.registrations)) === 0);
     // What the application's address answers now comes from the provider, which answers nothing of the application.
-    assert.equal((await fetch(stack.origin + '/api/whoami')).status, 503, 'the provider answers nothing of the application');
-    assert.equal((await page.goto(stack.origin + '/')).status(), 503);
+    await poll('the provider answers nothing of the application', async () => (await fetch(stack.origin + '/api/whoami')).status === 503, 5000);
+    // (The application's worker reloads the tab when it leaves, which can interrupt a navigation: try again.)
+    let answer = null;
+    for (let i = 0; i < 4 && !answer; i++) answer = await page.goto(stack.origin + '/', { timeout: 15000 }).catch(() => null);
+    assert.ok(answer, 'the navigation of the open tab completes');
+    assert.equal(answer.status(), 503);
     assert.match(await page.content(), /switched off/);
     // The kill page frames the key origin, which deletes its own database (no Clear-Site-Data in WebKit).
     await poll('the key origin deleted its database', async () => {

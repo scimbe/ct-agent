@@ -61,8 +61,8 @@
   // The provider's control document. It is the kill switch and carries the few settings the
   // provider decides. Unreachable or unreadable means "no change": the tunnel does not
   // depend on it, and a provider that wants the worker gone can always answer.
-  async function refreshControl(wait) {
-    if (Date.now() - controlAt < CONTROL_INTERVAL_MS && controlAt) return;
+  async function refreshControl(wait, maxAge) {
+    if (Date.now() - controlAt < (maxAge === undefined ? CONTROL_INTERVAL_MS : maxAge) && controlAt) return;
     controlAt = Date.now();
     const run = (async () => {
       try {
@@ -128,7 +128,12 @@
 
   self.addEventListener('message', (event) => {
     const type = event.data && event.data.t;
-    if (type === 'ct-unenrolled' || (type === 'ct-event' && event.data.enrolled === false)) event.waitUntil(leave());
+    // The key origin saw the provider's kill switch: go too, before the next navigation. (A page that this worker
+    // still controls when the provider answers its scripts with Clear-Site-Data does not finish loading in Firefox,
+    // which waits for the registration to be released: the worker leaves first, so that the answer reaches a page
+    // that has no worker.)
+    if (type === 'ct-event' && event.data.event === 'killed') event.waitUntil(selfDestruct());
+    else if (type === 'ct-unenrolled' || (type === 'ct-event' && event.data.enrolled === false)) event.waitUntil(leave());
   });
 
   // -------------------------------------------------------------------------------------
@@ -778,7 +783,10 @@
   async function handle(event) {
     const request = event.request;
     try {
-      await refreshControl(!controlAt);
+      // A navigation looks at the control document first if the last look is older than 2 s (a kill switch is
+      // answered at the next page, not at the next quarter minute); other requests, at the usual interval.
+      if (request.mode === 'navigate') await refreshControl(true, 2000);
+      else await refreshControl(!controlAt);
       refreshControl(false);
       if (killed) return fetch(request);
       const found = await findRelay(event);
