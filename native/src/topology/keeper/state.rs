@@ -285,7 +285,7 @@ impl State {
     pub fn save(&mut self, dir: &Path) -> Result<(), StateError> {
         self.generation += 1;
         let p = Self::path(dir);
-        let bytes = serde_json::to_vec_pretty(self).expect("state serializes");
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| StateError::Damaged(Self::path(dir), e.to_string()))?;
         write_private(&p, &bytes).map_err(|e| StateError::Io(p, e))
     }
 }

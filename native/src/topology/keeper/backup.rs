@@ -59,11 +59,15 @@ pub struct Summary {
 
 fn derive(pass: &str, salt: &[u8], iters: u32) -> [u8; 32] {
     let mut key = [0u8; 32];
-    ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, NonZeroU32::new(iters).unwrap(), salt, pass.as_bytes(), &mut key);
+    ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, NonZeroU32::new(iters.max(1)).unwrap_or(NonZeroU32::MIN), salt, pass.as_bytes(), &mut key);
     key
 }
 
-fn seal_bytes(plain: &[u8], pass: &str, iters: u32) -> Vec<u8> {
+fn aead(pass: &str, salt: &[u8], iters: u32) -> Result<LessSafeKey, String> {
+    UnboundKey::new(&CHACHA20_POLY1305, &derive(pass, salt, iters)).map(LessSafeKey::new).map_err(|_| "no key".to_string())
+}
+
+fn seal_bytes(plain: &[u8], pass: &str, iters: u32) -> Result<Vec<u8>, String> {
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut salt);
@@ -74,26 +78,28 @@ fn seal_bytes(plain: &[u8], pass: &str, iters: u32) -> Vec<u8> {
     out.extend_from_slice(&iters.to_be_bytes());
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce);
-    let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &derive(pass, &salt, iters)).unwrap());
+    let key = aead(pass, &salt, iters)?;
     let mut buf = plain.to_vec();
     let aad = out.clone();
-    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf).unwrap();
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut buf).map_err(|_| "sealing failed".to_string())?;
     out.extend_from_slice(&buf);
-    out
+    Ok(out)
 }
 
 fn open_bytes(file: &[u8], pass: &str) -> Result<Vec<u8>, String> {
     if file.len() < HEADER + 16 || &file[..4] != MAGIC || file[4] != 1 {
         return Err("not a backup of this version".into());
     }
-    let iters = u32::from_be_bytes(file[5..9].try_into().unwrap());
-    if iters < MIN_ITERATIONS || iters > 10_000_000 {
+    let iters = u32::from_be_bytes([file[5], file[6], file[7], file[8]]);
+    if !(MIN_ITERATIONS..=10_000_000).contains(&iters) {
         return Err("the work factor in the header is outside what is accepted".into());
     }
     let (salt, nonce) = (&file[9..25], &file[25..37]);
-    let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &derive(pass, salt, iters)).unwrap());
+    let key = aead(pass, salt, iters)?;
     let mut buf = file[HEADER..].to_vec();
-    let plain = key.open_in_place(Nonce::assume_unique_for_key(nonce.try_into().unwrap()), Aad::from(&file[..HEADER]), &mut buf).map_err(|_| "wrong passphrase, or the file is damaged".to_string())?;
+    let mut n12 = [0u8; 12];
+    n12.copy_from_slice(nonce);
+    let plain = key.open_in_place(Nonce::assume_unique_for_key(n12), Aad::from(&file[..HEADER]), &mut buf).map_err(|_| "wrong passphrase, or the file is damaged".to_string())?;
     Ok(plain.to_vec())
 }
 
@@ -181,7 +187,8 @@ pub async fn make<P: Provider>(ctx: &Ctx<'_, P>, path: &std::path::Path, pass: &
     copy.backup_generation = Some(copy.generation);
     copy.backup_verified = true;
     let plain = gather(ctx.keys, &ctx.scope, &copy)?;
-    let file = seal_bytes(&serde_json::to_vec(&plain).unwrap(), pass, ITERATIONS);
+    let json = serde_json::to_vec(&plain).map_err(|e| KErr::Msg(e.to_string()))?;
+    let file = seal_bytes(&json, pass, ITERATIONS).map_err(KErr::Msg)?;
     write_private(path, &file).map_err(|e| KErr::Msg(format!("{}: {e}", path.display())))?;
     // Trial restore from what is on disk.
     let back = std::fs::read(path).map_err(|e| KErr::Msg(e.to_string()))?;
@@ -244,5 +251,5 @@ pub(super) fn open_for_test(file: &[u8], pass: &str) -> Vec<u8> {
 
 #[cfg(test)]
 pub(super) fn seal_for_test(plain: &[u8], pass: &str) -> Vec<u8> {
-    seal_bytes(plain, pass, 1_000)
+    seal_bytes(plain, pass, 1_000).unwrap()
 }

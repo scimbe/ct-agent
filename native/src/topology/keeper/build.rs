@@ -158,7 +158,7 @@ pub fn build(s: &State, keys: &Keys, plan: &PlanData, now: u64) -> Result<Pendin
         if !member_slots.contains(&sref) || !live(sl) {
             continue;
         }
-        let holder = decode_32(&sl.holder).unwrap();
+        let holder = decode_32(&sl.holder).ok_or_else(|| BuildError("a holder key is damaged".into()))?;
         let mut channels: Vec<ChannelEntry> = Vec::new();
         for ch in &cplan.channels {
             let side = if &ch.key.acceptor == ts {
@@ -180,7 +180,7 @@ pub fn build(s: &State, keys: &Keys, plan: &PlanData, now: u64) -> Result<Pendin
                     peers.push(PeerPin {
                         slot: slot_ref(&id, &secret, p),
                         label: label_of(ps),
-                        holder: decode_32(&ps.holder).unwrap(),
+                        holder: decode_32(&ps.holder).ok_or_else(|| BuildError("a holder key is damaged".into()))?,
                         noise: decode_32(&ps.noise).ok_or_else(|| BuildError("a noise key is damaged".into()))?,
                         mlkem: decode(&ps.mlkem).ok_or_else(|| BuildError("an ML-KEM key is damaged".into()))?,
                     });

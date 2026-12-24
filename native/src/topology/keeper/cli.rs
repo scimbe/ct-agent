@@ -181,7 +181,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
             Some("list") => {
                 let s = State::load(&dir)?;
                 for a in &s.awaiting {
-                    println!("claim {}: {} for {}#{} \"{}\" fingerprint {}{}", a.claim_id, if a.rebind { "moves" } else { "joins" }, a.node, a.index, a.label, a.fingerprint, "");
+                    println!("claim {}: {} for {}#{} \"{}\" fingerprint {}", a.claim_id, if a.rebind { "moves" } else { "joins" }, a.node, a.index, a.label, a.fingerprint);
                 }
                 if s.awaiting.is_empty() {
                     println!("no claim is waiting.");

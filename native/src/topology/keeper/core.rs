@@ -240,7 +240,7 @@ pub fn store_plan(s: &mut State, plan: PlanData, now: u64) -> KResult<(String, S
     let d = difference(s, &plan, now)?;
     let number = s.number + 1;
     let digest = encode(&plan_digest(number, &s.head, &plan));
-    let text = render(&d, number, &decode_32(&digest).unwrap());
+    let text = render(&d, number, &decode_32(&digest).unwrap_or([0; 32]));
     s.plans.retain(|p| p.digest != digest && p.number == number);
     s.plans.push(StoredPlan { digest: digest.clone(), shown: hash_of_difference(&d), number, prev: s.head.clone(), plan });
     if s.plans.len() > 16 {

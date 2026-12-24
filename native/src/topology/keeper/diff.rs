@@ -60,9 +60,11 @@ pub fn short(b: &[u8; 32]) -> String {
     encode(&b[..6])
 }
 
+type Named = (String, String, Option<String>, Vec<String>);
+
 /// Names for the opaque refs of one topology and the machines that fill it.
 struct Namer {
-    channels: BTreeMap<[u8; 32], (String, String, Option<String>, Vec<String>)>,
+    channels: BTreeMap<[u8; 32], Named>,
     slots: BTreeMap<[u8; 32], String>,
 }
 
@@ -173,7 +175,7 @@ pub fn plan_digest(number: u64, prev: &str, plan: &PlanData) -> [u8; 32] {
     h.update(number.to_le_bytes());
     h.update((prev.len() as u32).to_le_bytes());
     h.update(prev.as_bytes());
-    let j = serde_json::to_vec(plan).expect("plan serializes");
+    let j = serde_json::to_vec(plan).unwrap_or_default();
     h.update((j.len() as u32).to_le_bytes());
     h.update(&j);
     h.finalize().into()

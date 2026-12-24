@@ -555,7 +555,10 @@ async fn a_claim_whose_mac_does_not_hold_is_ignored() {
     let (sealed, _) = node(10).claim(&wrong, Via::Direct, "intruder");
     // It is sealed with a key derived from the wrong secret too: it does not even open.
     node(10).send(&fx.cp, &inv, &sealed).await;
-    // And one that opens (right seal key) but carries a MAC of another secret.
+    // And one that opens (right seal key) but carries a MAC of another secret; it needs a
+    // ticket of its own, as the first one was spent by the claim above.
+    let text = issue_code(&fx.ctx(), "b", 0, true, false).await.unwrap();
+    let inv = Invitation::from_text(&text).unwrap();
     let (_, mut c) = node(11).claim(&inv, Via::Direct, "forger");
     c.mac = claim_mac(&[9; 32], &c);
     let author = HybridSigningKey::from_secret_bytes(&claim_seal_secret(&inv.code_secret));
@@ -567,7 +570,7 @@ async fn a_claim_whose_mac_does_not_hold_is_ignored() {
     assert_eq!((rep.admitted.len(), rep.waiting), (0, 0), "{rep:?}");
     assert!(!rep.ignored.is_empty());
     assert_eq!(fx.state().number, 1);
-    assert!(!fx.state().codes[0].used, "a refused claim does not spend the code");
+    assert!(fx.state().codes.iter().all(|c| !c.used), "a refused claim does not spend the code");
 }
 
 #[tokio::test]

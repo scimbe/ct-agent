@@ -111,6 +111,10 @@ mod isolation {
                 let allowed: &[&str] = match name.as_str() {
                     "mesh_pq.rs" | "mesh_pq_tests.rs" => &["ctwrap::mesh", "ctwrap::e2e", "ctwrap::mlkem"],
                     "channel_run/session.rs" => &["ctwrap::mesh"],
+                    // Signed topologies (AP-15): the keeper signs with the hybrid keys of ct-common
+                    // and its requests carry a hybrid signature; the sealed claim key is an
+                    // ML-KEM key. The modules of the signed-topology family, no other.
+                    n if n.starts_with("topology/") || n.starts_with("topology\\") => &["ctwrap::hybrid_sig", "ctwrap::mlkem", "ctwrap::request"],
                     _ => &[],
                 };
                 let rest = allowed.iter().fold(text.clone(), |t, module| t.replace(module, ""));

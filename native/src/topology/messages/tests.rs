@@ -27,7 +27,7 @@ fn channel(n: u8, side: Side) -> ChannelEntry {
         channel_key: [n + 100; 32],
         side,
         builders: if side == Side::Accept { 3 } else { 1 },
-        relay_only: n % 2 == 0,
+        relay_only: n.is_multiple_of(2),
         services: vec![ServiceEntry { name: "db".into(), host: "127.0.0.1".into(), port: 5432 }, ServiceEntry { name: "web".into(), host: "web.local".into(), port: 80 }],
         peers: vec![peer(1), peer(2)],
         grant: GrantDelivery { grant: vec![n; GRANT_LEN], expires_at: 1_800_000_000 },

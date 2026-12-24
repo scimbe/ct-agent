@@ -112,8 +112,11 @@ impl Http {
         rand::rngs::OsRng.fill_bytes(&mut rnd);
         let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let body = req.body.clone().unwrap_or_default();
-        let auth = RequestAuth::sign(key, Purpose::Request, method, &req.path, &body, ts, nonce, rnd).expect("hybrid signing");
-        req.header(AUTH_HEADER, &auth.to_header())
+        match RequestAuth::sign(key, Purpose::Request, method, &req.path, &body, ts, nonce, rnd) {
+            Ok(auth) => req.header(AUTH_HEADER, &auth.to_header()),
+            // Unsigned: the provider refuses it; nothing is sent in the key's name.
+            Err(_) => req,
+        }
     }
 }
 
