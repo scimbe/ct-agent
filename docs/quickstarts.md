@@ -12,11 +12,19 @@ comparison table in the [README](../README.md#tunnel-or-channel) first.
 | 3 | `ssh <hostname>` to a machine behind NAT, through a tunnel | [SSH over a tunnel](#3-ssh-over-a-tunnel) |
 | 4 | `ssh` to a machine behind NAT, through a channel | [SSH over a channel](#4-ssh-over-a-channel) |
 
+**Guided scripts.** Each path has a short path in the script that automates it: `scripts/quickstart.sh`
+on Linux and macOS, `scripts/quickstart.ps1` on Windows (Windows PowerShell 5.1 or PowerShell 7). They
+take the same four commands and the same variables; the switches are spelled the PowerShell way
+(`-Yes`, `-Docker`, `-Role operator`, `-EnableForward`, `-AllowSshKeyOverwrite`, `-AppendSshConfig`,
+`-Clean`). Where a section below says `scripts/quickstart.sh <command> --flag`, run
+`.\scripts\quickstart.ps1 <command> -Flag` on Windows. `.\scripts\quickstart.ps1 -Help` lists everything.
+The Windows script installs the CLI through `scripts/setup.ps1`, so the download is verified the same way.
+
 Placeholders are written in angle brackets (`<name>.example.org`, `<edge-host>`). `<control-plane>` is
 the base URL of your CADS-Tunnel control plane, the value you give `ct-agent` as `CT_AGENT_CP_URL`
 (`https://bunsenbrenner.org` for the hosted deployment). In these steps secrets come from the environment
-or a `0600` file instead of a typed argument; `scripts/quickstart.sh` also keeps them off the command
-lines it builds. That promise covers only the script itself. The agent writes the ssh owner key to
+or a `0600` file instead of a typed argument; `scripts/quickstart.sh` and `scripts/quickstart.ps1` also keep them off the
+command lines they build. That promise covers only the script itself. The agent writes the ssh owner key to
 `ct-agent.log` on its first terminate-mode start, so treat that log as secret.
 
 A note on QUIC: `ct-agent` speaks QUIC (UDP) where it can and falls back to TLS over TCP `:443`
