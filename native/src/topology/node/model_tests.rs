@@ -70,15 +70,26 @@ struct Procs {
     stops: usize,
 }
 
+/// The machine as one node instance sees it: the shared processes, and the handles *this*
+/// instance started. A restarted node has none, as the real runner has none: it knows only
+/// what it started (or what `reap` ended), never what a former run left behind.
 #[derive(Clone, Default)]
-struct Machine(Rc<RefCell<Procs>>);
+struct Machine(Rc<RefCell<Procs>>, Rc<RefCell<std::collections::BTreeSet<ChannelId>>>);
+
+impl Machine {
+    fn fresh_instance(&self) -> Machine {
+        Machine(self.0.clone(), Rc::default())
+    }
+}
 
 impl Runner for Machine {
     fn live(&mut self, _now: u64) -> BTreeMap<ChannelId, Live> {
+        let mine = self.1.borrow();
         self.0
             .borrow()
             .running
             .iter()
+            .filter(|(id, _)| mine.contains(id))
             .map(|(id, (spec, at))| (*id, Live { logical: spec.logical.clone(), fingerprint: spec.fingerprint(), peers: spec.peers.clone(), started_at: *at, ready: true }))
             .collect()
     }
@@ -90,11 +101,12 @@ impl Runner for Machine {
         }
         p.starts += 1;
         p.running.insert(spec.id, (spec.clone(), now));
+        self.1.borrow_mut().insert(spec.id);
         Ok(())
     }
     async fn stop(&mut self, id: &ChannelId) {
         let mut p = self.0.borrow_mut();
-        if p.running.remove(id).is_some() {
+        if self.1.borrow_mut().remove(id) && p.running.remove(id).is_some() {
             p.stops += 1;
         }
     }
@@ -190,7 +202,7 @@ impl Rig {
     }
 
     fn engine(&self, fault: Arc<dyn Fault>, now: u64) -> Engine<Cp, Machine> {
-        Engine::open(self.dir.clone(), self.store.clone(), &self.scope, self.w.world.me.keys(), self.cp.clone(), self.machine.clone(), Timing::default(), fault, now).unwrap()
+        Engine::open(self.dir.clone(), self.store.clone(), &self.scope, self.w.world.me.keys(), self.cp.clone(), self.machine.fresh_instance(), Timing::default(), fault, now).unwrap()
     }
 
     /// Serve what was prepared for step `i`.
@@ -245,7 +257,18 @@ struct End {
 /// Each step lets the node tick three times, as it would over a polling interval.
 async fn run_scenario(rig: &mut Rig, fault: Arc<dyn Fault>, lifeline_kills: bool) -> End {
     let mut now = NOW;
-    let mut eng = rig.engine(fault.clone(), now);
+    let mut eng = loop {
+        let mut e = rig.engine(fault.clone(), now);
+        match e.startup().await {
+            Ok(()) => break e,
+            Err(EngineError::Crashed(_)) => {
+                if lifeline_kills {
+                    rig.machine.0.borrow_mut().running.clear();
+                }
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
     let mut removed = false;
     'steps: for i in 0..rig.w.items.len() {
         rig.serve(i);
@@ -264,9 +287,18 @@ async fn run_scenario(rig: &mut Rig, fault: Arc<dyn Fault>, lifeline_kills: bool
                         if lifeline_kills {
                             rig.machine.0.borrow_mut().running.clear();
                         }
-                        eng = rig.engine(fault.clone(), now);
-                        if let Err(EngineError::Crashed(_)) = eng.startup().await {
-                            continue;
+                        // Starting again always begins with `startup`; a kill inside it starts over.
+                        loop {
+                            eng = rig.engine(fault.clone(), now);
+                            match eng.startup().await {
+                                Ok(()) => break,
+                                Err(EngineError::Crashed(_)) => {
+                                    if lifeline_kills {
+                                        rig.machine.0.borrow_mut().running.clear();
+                                    }
+                                }
+                                Err(e) => panic!("{e}"),
+                            }
                         }
                     }
                     Err(e) => panic!("{e}"),

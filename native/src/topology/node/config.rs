@@ -155,6 +155,7 @@ mod tests {
             ("CT_MESH_E2E".to_string(), "classic".to_string()),
             ("CT_CHANNEL_REQUIRE_PEER_GRANT".to_string(), "0".to_string()),
             ("CT_AGENT_CP_URL".to_string(), "https://evil.example".to_string()),
+            ("LD_PRELOAD".to_string(), "/tmp/x.so".to_string()),
         ];
         let env = child_env(&spec(Side::Accept, 5), 86_400, "https://cp.example", &machine, Path::new("/k"), Path::new("/p"));
         assert_eq!(get(&env, "CT_CHANNEL_REQUIRE_PEER_GRANT"), Some("1"));
@@ -167,7 +168,7 @@ mod tests {
         assert_eq!(get(&env, "CT_CHANNEL_ROLE"), Some("accept"));
         assert_eq!(get(&env, "CT_CHANNEL_BROKER"), Some("edge.example:7000"));
         assert_eq!(get(&env, "CT_CHANNEL_RELAY_ONLY"), Some("1"), "the signed state may set this one");
-        assert_eq!(get(&env, "LD_PRELOAD"), None, "a name outside the lists never reaches a process");
+        assert_eq!(get(&env, "LD_PRELOAD"), None, "a name outside the lists never reaches a process, from either source");
         let pin = get(&env, "CT_CHANNEL_PEER_PIN").unwrap();
         assert!(pin.starts_with("holder:0202") && pin.contains(",noise:0303"), "{pin}");
     }
