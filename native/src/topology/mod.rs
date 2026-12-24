@@ -43,6 +43,7 @@ pub mod consent;
 pub mod keeper;
 pub mod keys;
 pub mod leave;
+pub mod messages;
 pub mod node;
 pub mod observe;
 pub mod report;
