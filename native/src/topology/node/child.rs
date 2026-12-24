@@ -105,16 +105,50 @@ pub async fn run_child(job: ChildJob, lifeline: Arc<Lifeline>, mut stop: watch::
             eprintln!("ct-agent node: a channel process's own grant ended; waiting for a new one");
             return ChildEnd::GrantEnded;
         }
-        let limit = matches!(reason, CrashReason::CleanExit(code) if code == crate::mesh_pq::REKEY_EXIT);
-        if uptime >= job.pace.healthy || limit {
-            backoff.reset();
-        }
-        let delay = if limit { job.pace.base } else { backoff.next_delay().unwrap_or(job.pace.max) };
+        let delay = restart_delay(&mut backoff, &job.pace, &reason, uptime);
         eprintln!("ct-agent node: a channel process ended ({reason}); starting it again in {delay:?}");
+        if let Some(why) = explain_end(&reason, uptime, &job.env) {
+            eprintln!("ct-agent node: {why}");
+        }
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             _ = wait_stop(&mut stop) => return ChildEnd::Stopped,
         }
+    }
+}
+
+/// What a person should look at when a connection did not stay up, from what the node can see:
+/// how long it lived and the addresses it was given. `None` for a session limit (not a fault).
+pub fn explain_end(reason: &CrashReason, uptime: Duration, env: &[(String, String)]) -> Option<String> {
+    if matches!(reason, CrashReason::CleanExit(code) if *code == crate::mesh_pq::REKEY_EXIT) {
+        return None;
+    }
+    let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let (broker, relay) = (get("CT_CHANNEL_BROKER").unwrap_or("?"), get("CT_CHANNEL_RELAY").unwrap_or("?"));
+    let mut lines = Vec::new();
+    if broker == relay {
+        lines.push(format!("the relay address ({relay}) is the broker's; the edge's relay is another port (name it with --relay)"));
+    }
+    if uptime < Duration::from_secs(15) {
+        lines.push(format!("it ended before a session was up: the other machine may not be running yet, not yet approved or enrolled, or the edge ({broker}, relay {relay}) cannot be reached or is not the one that machine uses"));
+    } else {
+        lines.push(format!("a session that ran for {}s was cut: the other machine stopped, the network dropped, or a grant ended", uptime.as_secs()));
+    }
+    Some(format!("the connection did not stay up. Likely: {}.", lines.join("; also ")))
+}
+
+/// How long to wait before the next start: the base delay after a session-limit exit (not a
+/// crash), else the growing backoff, which a long healthy run resets. Pure, so a test gives it
+/// the clock (`uptime`) instead of waiting for one.
+pub fn restart_delay(backoff: &mut Backoff, pace: &Pace, reason: &CrashReason, uptime: Duration) -> Duration {
+    let limit = matches!(reason, CrashReason::CleanExit(code) if *code == crate::mesh_pq::REKEY_EXIT);
+    if uptime >= pace.healthy || limit {
+        backoff.reset();
+    }
+    if limit {
+        pace.base
+    } else {
+        backoff.next_delay().unwrap_or(pace.max)
     }
 }
 
@@ -286,7 +320,6 @@ impl Runner for ProcRunner {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn job(script: &str, secrets: Vec<(&'static str, &str)>, pace: Pace) -> ChildJob {
         ChildJob {
@@ -372,14 +405,71 @@ mod tests {
         assert!(!env.contains("canary-in-the-parents-environment"), "the parent's environment is not handed on");
     }
 
+    fn crash() -> CrashReason {
+        CrashReason::CleanExit(1)
+    }
+
+    /// The delays the pace computes, with the clock given: no real time passes.
+    #[test]
+    fn a_crash_loop_backs_off_to_its_cap() {
+        let p = Pace { base: Duration::from_millis(20), max: Duration::from_millis(160), healthy: Duration::from_secs(30) };
+        let mut b = Backoff::new(p.base, p.max, u32::MAX);
+        let delays: Vec<_> = (0..8).map(|_| restart_delay(&mut b, &p, &crash(), Duration::from_millis(5))).collect();
+        assert!(delays.windows(2).all(|w| w[1] >= w[0]), "it never shrinks: {delays:?}");
+        assert!(delays[0] < delays[3] && delays.iter().all(|d| *d <= Duration::from_millis(160)), "it grows and stops at the cap: {delays:?}");
+        assert_eq!(*delays.last().unwrap(), Duration::from_millis(160));
+    }
+
+    #[test]
+    fn exit_75_comes_back_after_the_base_delay_without_growing() {
+        let p = Pace { base: Duration::from_millis(20), max: Duration::from_millis(160), healthy: Duration::from_secs(30) };
+        let mut b = Backoff::new(p.base, p.max, u32::MAX);
+        let limit = CrashReason::CleanExit(crate::mesh_pq::REKEY_EXIT);
+        for _ in 0..20 {
+            assert_eq!(restart_delay(&mut b, &p, &limit, Duration::from_millis(5)), p.base, "a session limit is not a crash");
+        }
+        // And it leaves the backoff at its start: a crash right after begins small.
+        assert!(restart_delay(&mut b, &p, &crash(), Duration::from_millis(5)) < Duration::from_millis(80));
+    }
+
+    #[test]
+    fn a_long_healthy_run_resets_the_backoff() {
+        let p = Pace { base: Duration::from_millis(20), max: Duration::from_millis(640), healthy: Duration::from_millis(150) };
+        let mut b = Backoff::new(p.base, p.max, u32::MAX);
+        for _ in 0..6 {
+            restart_delay(&mut b, &p, &crash(), Duration::from_millis(1));
+        }
+        let grown = restart_delay(&mut b, &p, &crash(), Duration::from_millis(1));
+        let after_healthy = restart_delay(&mut b, &p, &crash(), Duration::from_millis(300));
+        assert!(after_healthy < grown, "{after_healthy:?} < {grown:?}");
+        assert!(after_healthy <= Duration::from_millis(40), "back to the start: {after_healthy:?}");
+    }
+
+    #[test]
+    fn a_connection_that_does_not_come_up_is_explained_in_words() {
+        let env = |relay: &str| vec![("CT_CHANNEL_BROKER".to_string(), "edge.example:4440".to_string()), ("CT_CHANNEL_RELAY".to_string(), relay.to_string())];
+        let crash = CrashReason::CleanExit(1);
+        let same = explain_end(&crash, Duration::from_secs(3), &env("edge.example:4440")).unwrap();
+        assert!(same.contains("relay address") && same.contains("--relay") && same.contains("running yet") && same.contains("not yet approved"), "{same}");
+        let other = explain_end(&crash, Duration::from_secs(3), &env("edge.example:4441")).unwrap();
+        assert!(!other.contains("--relay") && other.contains("not yet approved or enrolled"), "{other}");
+        let late = explain_end(&crash, Duration::from_secs(90), &env("edge.example:4441")).unwrap();
+        assert!(late.contains("ran for 90s was cut"), "{late}");
+        assert!(explain_end(&CrashReason::CleanExit(crate::mesh_pq::REKEY_EXIT), Duration::from_secs(1), &env("x:1")).is_none(), "a session limit is not a fault");
+    }
+
+    /// A real process, no timing: wait for the third start (an event), whatever the load.
     #[tokio::test]
-    async fn a_crash_loop_backs_off_to_its_cap() {
-        let (_end, at) = observe(job("exit 1", vec![], fast()), 1500).await;
-        // Delays 20, 40, 80, 160, 160, ... : in 1.5 s about 10 starts, never hundreds.
-        assert!(at.len() >= 5 && at.len() <= 16, "{} starts in 1.5 s", at.len());
-        let gaps: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
-        assert!(gaps.last().unwrap() >= &Duration::from_millis(120), "the delay reached its cap: {gaps:?}");
-        assert!(gaps[0] < gaps[3], "and it grew: {gaps:?}");
+    async fn a_process_that_exits_is_started_again() {
+        let life = Arc::new(Lifeline::new().unwrap());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut task = tokio::spawn(run_child(job("exit 1", vec![], fast()), life, stop_rx, Some(tx)));
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.expect("started again in time").unwrap();
+        }
+        stop_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), &mut task).await;
     }
 
     #[tokio::test]
@@ -387,26 +477,6 @@ mod tests {
         let (end, at) = observe(job("exit 77", vec![], fast()), 3000).await;
         assert_eq!(end, Some(ChildEnd::GrantEnded));
         assert_eq!(at.len(), 1, "not started again with the same grant");
-    }
-
-    #[tokio::test]
-    async fn exit_75_comes_back_after_the_base_delay_without_growing() {
-        let (_end, at) = observe(job("exit 75", vec![], fast()), 900).await;
-        let gaps: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
-        assert!(gaps.len() >= 6, "{gaps:?}");
-        assert!(gaps.iter().all(|g| *g < Duration::from_millis(100)), "a session limit is not a crash: {gaps:?}");
-    }
-
-    #[tokio::test]
-    async fn a_long_healthy_run_resets_the_backoff() {
-        let p = Pace { base: Duration::from_millis(20), max: Duration::from_millis(640), healthy: Duration::from_millis(150) };
-        // Healthy (sleeps past the threshold), then dies: the delay after it is the base again.
-        let n = Arc::new(AtomicUsize::new(0));
-        let _ = n.fetch_add(1, Ordering::SeqCst);
-        let (_e, at) = observe(job("sleep 0.3; exit 1", vec![], p), 1500).await;
-        let gaps: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
-        assert!(gaps.len() >= 2);
-        assert!(gaps.iter().all(|g| *g < Duration::from_millis(500)), "{gaps:?}");
     }
 
     #[tokio::test]
