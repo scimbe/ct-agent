@@ -174,6 +174,8 @@ pub struct Engine<S: ChainSource, R: Runner> {
     next_enrol: u64,
     last_said: String,
     last_refusal: String,
+    /// The verified state gives this machine no connection (or no proof is left): ask slowly.
+    no_connection: bool,
     /// Lines for the operator; kept short and free of secrets.
     pub log: Vec<String>,
 }
@@ -193,7 +195,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
                 log.push(format!("replay: {e}"));
             }
         }
-        Ok(Engine { follower, dir, store, scope: scope.to_string(), source, runner, timing, fault, backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300), u32::MAX), last_fetch_ok: true, enrolled: BTreeMap::new(), print: false, next_enrol: 0, last_said: String::new(), last_refusal: String::new(), log })
+        Ok(Engine { follower, dir, store, scope: scope.to_string(), source, runner, timing, fault, backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300), u32::MAX), last_fetch_ok: true, enrolled: BTreeMap::new(), print: false, next_enrol: 0, last_said: String::new(), last_refusal: String::new(), no_connection: false, log })
     }
 
     /// The hosts this machine agrees to dial besides itself (see `--allow-target`).
@@ -328,8 +330,15 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
 
     async fn apply(&mut self, now: u64) -> Result<(), EngineError> {
         let desired = self.follower.desired(now);
-        if desired.is_none() && self.follower.proof_until() != 0 && now >= self.follower.proof_until() {
-            self.say("nothing proves any longer that this machine belongs to the topology (it was removed, or the owner's keeper has not renewed the proof and the control plane has nothing newer): no connection runs. Asking again, at longer and longer intervals; ask the owner if this is not expected".to_string());
+        let proof_over = desired.is_none() && self.follower.proof_until() != 0 && now >= self.follower.proof_until();
+        let no_connection = desired.as_ref().is_some_and(|d| d.channels.is_empty());
+        self.no_connection = proof_over || no_connection;
+        if self.no_connection {
+            self.say(format!(
+                "This topology currently gives this machine no connection{}; the owner may have removed it. Its keys are kept. Ask the owner, or leave with `ct-agent node leave --scope {}` (not available yet in this preview: until then remove the folder of this scope). This machine asks again every few minutes.",
+                if proof_over { " and nothing proves any longer that it belongs to it" } else { "" },
+                self.scope
+            ));
         }
         if desired.is_some() && self.follower.slice_pending() {
             self.say(format!("revision {} is verified but its slice for this machine has not come; the connections of the earlier slice run no longer than the proof of the earlier revision allows (until {})", self.follower.number(), self.follower.slice_until_for_say()));
@@ -446,6 +455,20 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
         Ok(Exit::Removed(report))
     }
 
+    /// Seconds to the next fetch. Normally `poll`; after a failed fetch the growing backoff; a
+    /// machine the topology gives nothing to asks every two to five minutes, jittered (`rand01`
+    /// in [0, 1)), so a removed machine does not hammer the control plane.
+    pub fn next_wait(&mut self, rand01: f64) -> u64 {
+        if self.no_connection {
+            return 120 + (rand01.clamp(0.0, 0.999) * 180.0) as u64;
+        }
+        if self.last_fetch_ok {
+            self.timing.poll
+        } else {
+            self.backoff.next_delay().map(|d| d.as_secs()).unwrap_or(300)
+        }
+    }
+
     /// One round of fetching, bounded as a whole and by the end of the proof: whichever comes
     /// first ends it, and what is then due (the stop at the end of a lease) is done at once with
     /// the time as it is then. A provider that answers a byte at a time cannot delay it.
@@ -481,7 +504,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
             let exit = if now >= next_fetch {
                 let e = self.bounded_tick(clock, now).await?;
                 // A failed fetch waits longer, up to five minutes; a good one waits `poll`.
-                let wait = if self.last_fetch_ok { self.timing.poll } else { self.backoff.next_delay().map(|d| d.as_secs()).unwrap_or(300) };
+                let wait = self.next_wait(rand::random::<f64>());
                 next_fetch = clock.now() + wait.max(1);
                 e
             } else {
