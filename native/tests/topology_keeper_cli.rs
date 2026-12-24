@@ -306,3 +306,129 @@ async fn a_stored_login_from_ct_agent_login_is_what_the_keeper_uses_fresh_expire
     assert!(!keys.join("s").exists());
     cp.task.abort();
 }
+
+// ---- Claims through the binary: an equal label waits, a refusal is said, nothing needs a keeper run ----
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// What a machine's `join` sends: a claim sealed for the keeper, and the ticket.
+async fn send_claim(cp: &str, code_text: &str, n: u8, label: &str, forge_mac: bool) -> String {
+    use ct_agent::topology::messages::{claim_mac, claim_seal_secret, ticket_tag, Claim, Invitation, Via};
+    use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
+    use ct_common::ctwrap::mlkem::{MlKemKeypair, MlKemPublicKey};
+    use ct_common::hex::encode;
+    use ct_topology::codec::Meta;
+    use ct_topology::seal::{seal, Context, Kind, RecipientPublic};
+    let inv = Invitation::from_text(code_text).expect("invitation");
+    let holder = ed25519_dalek::SigningKey::from_bytes(&[n; 32]);
+    let noise = [n.wrapping_add(1); 32];
+    let seed = [n.wrapping_add(2); 64];
+    let author = HybridSigningKey::from_secret_bytes(&[n.wrapping_add(3); 64]);
+    let mut c = Claim {
+        meta: Meta::current(),
+        topology: inv.topology,
+        mac: [0; 32],
+        via: Via::Direct,
+        label: label.to_string(),
+        holder: holder.verifying_key().to_bytes(),
+        noise: *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(noise)).as_bytes(),
+        mlkem: MlKemKeypair::from_seed(&seed).public().as_bytes().to_vec(),
+        author: author.public().encode(),
+        agent_version: "test".into(),
+        created_at: now_s(),
+        consent: vec![],
+    };
+    c.mac = claim_mac(&inv.code_secret, &c);
+    if forge_mac {
+        c.mac[0] ^= 1;
+    }
+    let seal_author = HybridSigningKey::from_secret_bytes(&claim_seal_secret(&inv.code_secret));
+    let to = RecipientPublic { x25519: inv.keeper_x25519, mlkem: MlKemPublicKey::from_bytes(&inv.keeper_mlkem).unwrap() };
+    let ctx = Context { topology: inv.topology, kind: Kind::Claim, object: ticket_tag(&inv.topology, &inv.ticket), epoch: 0, serial: 0 };
+    let sealed = seal(&seal_author, &[to], &ctx, &c.encode(), &mut rand::rngs::OsRng).unwrap();
+    let st = reqwest::Client::new()
+        .post(format!("{cp}/topology/v2/{}/claims", encode(&inv.topology)))
+        .json(&serde_json::json!({"claim": encode(&sealed), "ticket": encode(&inv.ticket)}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(st.is_success(), "claim accepted: {st}");
+    c.fingerprint()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_equal_label_waits_with_its_reason_a_refusal_is_said_and_codes_need_no_keeper_run() {
+    let cp = start_cp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let keys = dir.path().join("keys");
+    let f1 = dir.path().join("t1.json");
+    std::fs::write(&f1, TOPO).unwrap();
+    let token_file = dir.path().join("token");
+    std::fs::write(&token_file, jwt()).unwrap();
+    let tf = token_file.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut v: Vec<&str> = args.to_vec();
+        let k = keys.to_str().unwrap();
+        v.extend(["--scope", "s", "--keys-dir", k]);
+        agent(&home, &v, &[("CT_OIDC_TOKEN_FILE", tf)], None)
+    };
+    let r = run(&["topology", "init", "--url", &cp.url, "--file", f1.to_str().unwrap()]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let id = r.out.split_whitespace().nth(1).unwrap().to_string();
+    let digest = line_after(&r.out, "first plan:").to_string();
+    let bak = dir.path().join("k.ctbk");
+    assert_eq!(run(&["topology", "backup", "--file", bak.to_str().unwrap()]).code, 0);
+    assert_eq!(run(&["topology", "approve", &digest, "--confirm", &digest]).code, 0);
+    assert_eq!(head_number(&cp.url, &id).await, Some(1));
+
+    // Two machines join with the same name; a third claim does not hold.
+    let code_a = line_after(&run(&["topology", "codes", "a", "--direct"]).out, "").to_string();
+    let code_b = line_after(&run(&["topology", "codes", "b", "--direct"]).out, "").to_string();
+    send_claim(&cp.url, &code_a, 10, "this machine", false).await;
+    let fp_b = send_claim(&cp.url, &code_b, 20, "This Machine", false).await;
+    let code_a2 = line_after(&run(&["topology", "codes", "a", "1"]).out, "").to_string();
+    send_claim(&cp.url, &code_a2, 30, "forged", true).await;
+
+    // `codes list` fetches the claims itself: the first is admitted, the second waits with its
+    // reason, the third is refused and said so.
+    let r = run(&["topology", "codes", "list"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("a machine was admitted"), "{}", r.out);
+    assert!(r.out.contains("claim 2:") && r.out.contains("waits for you") && r.out.contains("already carries the label"), "{}", r.out);
+    assert!(r.out.contains("claim 3 refused:") && r.out.contains("MAC"), "{}", r.out);
+    assert!(r.out.contains("--label"), "{}", r.out);
+    assert_eq!(head_number(&cp.url, &id).await, Some(2), "only the first machine was admitted");
+    // The refusal is also in the keeper's own output, and stays in the list.
+    assert!(run(&["topology", "codes", "list"]).out.contains("claim 3 refused:"));
+
+    // The owner names the machine when confirming. The same name again, a bad name and a wrong
+    // fingerprint admit nothing.
+    let id_b = "2";
+    for (label, fp, why) in [("this machine", fp_b.as_str(), "another machine already carries"), ("bad\u{202e}name", fp_b.as_str(), "characters a person cannot read"), ("server 2", "aaaaa-bbbbb-ccccc-ddddd", "fingerprint")] {
+        let r = run(&["topology", "codes", "confirm", id_b, fp, "--label", label]);
+        assert_eq!(r.code, 1, "{label}: {}", r.out);
+        assert!(r.err.contains(why), "{label}: {}", r.err);
+    }
+    let r = run(&["topology", "codes", "confirm", id_b, &fp_b]);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("--label"), "{}", r.err);
+    assert_eq!(head_number(&cp.url, &id).await, Some(2));
+    let r = run(&["topology", "codes", "confirm", id_b, &fp_b, "--label", "server 2"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("admitted"), "{}", r.out);
+    assert_eq!(head_number(&cp.url, &id).await, Some(3));
+    // The refused claim did not spend the place: a new code for it works.
+    assert!(run(&["topology", "codes", "a", "1"]).out.contains("ct-join-1."));
+
+    // The help names the options and gives an example.
+    for cmd in ["init", "plan", "approve", "codes", "rebind", "rollback", "retire", "backup", "keeper"] {
+        let r = agent(&home, &["topology", cmd, "--help"], &[], None);
+        assert_eq!(r.code, 0);
+        assert!(r.out.contains("OPTIONS:") && r.out.contains("EXAMPLE:") && r.out.contains("--scope"), "{cmd}: {}", r.out);
+    }
+}

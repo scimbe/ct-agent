@@ -821,16 +821,34 @@ async fn two_machines_with_one_label_are_refused_after_case_folding_and_an_exist
     let rep = claim_labelled(&fx, &node(10), "a", "B\u{fc}ro-Rechner").await;
     assert_eq!(rep.admitted.len(), 1, "{rep:?}");
     let number = fx.state().number;
-    // The same label in another case, with other spacing, and the German sharp s against "ss".
-    for twin in ["B\u{dc}RO-RECHNER", "b\u{fc}ro-rechner", "B\u{fc}ro-Rechner ", " B\u{fc}ro-Rechner"] {
-        let rep = claim_labelled(&fx, &node(20), "b", twin).await;
-        assert!(rep.admitted.is_empty(), "{twin:?}: {rep:?}");
-        assert!(rep.ignored.iter().any(|(_, why)| why.contains("already carries the label")), "{twin:?}: {rep:?}");
+    // The same label in another case or spacing is not dropped: the claim waits with the reason
+    // and the one-time code stays good.
+    for (i, twin) in ["B\u{dc}RO-RECHNER", "b\u{fc}ro-rechner", "B\u{fc}ro-Rechner ", " B\u{fc}ro-Rechner"].into_iter().enumerate() {
+        let rep = claim_labelled(&fx, &node(20 + i as u8), "b", twin).await;
+        assert!(rep.admitted.is_empty() && rep.waiting == 1 && rep.ignored.is_empty(), "{twin:?}: {rep:?}");
         assert_eq!(fx.state().number, number, "{twin:?}: nothing was signed");
+        let s = fx.state();
+        let aw = s.awaiting.last().unwrap();
+        assert!(aw.hold.as_deref().unwrap().contains("already carries the label"), "{aw:?}");
+        // Without a new name the owner cannot admit it, even with the right fingerprint; with the
+        // same name again, a damaged name or the wrong fingerprint neither.
+        let (id, fp) = (aw.claim_id, aw.fingerprint.clone());
+        for (l, f) in [(None, fp.as_str()), (Some(twin), fp.as_str()), (Some("x\u{202e}y"), fp.as_str()), (Some("Server 2"), "aaaaa-bbbbb-ccccc-ddddd")] {
+            assert!(confirm_as(&fx.ctx(), id, f, l).await.is_err(), "{twin:?} {l:?}");
+        }
+        assert_eq!(fx.state().number, number);
+        // The owner names it; the place is the claim's, the name in the topology is the owner's.
+        if i == 0 {
+            match confirm_as(&fx.ctx(), id, &fp, Some("Server 2")).await.unwrap() {
+                ConfirmOutcome::Admitted(n) => assert_eq!(n, number + 1),
+                o => panic!("{o:?}"),
+            }
+            assert_eq!(fx.state().slots.iter().find(|x| x.node == "b").unwrap().label, "Server 2");
+            // The place is filled now: the other claims for it cannot be admitted any more.
+            break;
+        }
     }
-    // A different label is fine; the sharp s folds to ss.
-    let rep = claim_labelled(&fx, &node(20), "b", "Server").await;
-    assert_eq!(rep.admitted.len(), 1, "{rep:?}");
+    // The sharp s folds to ss.
     assert_eq!(super::diff::fold("Stra\u{df}e"), super::diff::fold("STRASSE"));
     assert_eq!(super::diff::fold("my   Laptop"), super::diff::fold("MY laptop"));
 
@@ -914,7 +932,9 @@ async fn unattended_admission_refuses_when_it_would_do_more_than_add_the_machine
     let (_i, _c) = claim_one(&fx, &node(10), "a", true, Via::Direct).await;
     let rep = process_claims(&fx.ctx()).await.unwrap();
     assert!(rep.admitted.is_empty(), "{rep:?}");
-    assert!(rep.ignored.iter().any(|(_, why)| why.contains("more than its own lines")), "{rep:?}");
+    // The claim is not lost with its one-time code: it waits for the owner, with the reason.
+    assert_eq!(rep.waiting, 1, "{rep:?}");
+    assert!(fx.state().awaiting[0].hold.as_deref().unwrap().contains("more than its own lines"), "{:?}", fx.state().awaiting);
     assert_eq!(fx.state().number, 1);
 }
 

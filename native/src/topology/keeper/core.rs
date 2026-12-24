@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 use super::build::{self, chain_state, topology_id, Keys};
 use super::diff::{difference, old_lines, plan_digest, render, signed_matches_shown, Difference};
 use super::provider::{PErr, Provider};
-use super::state::{key_of, now_secs, take_lock, Awaiting, Code, Hist, Pending, PlanData, PlanKind, Repair, Slot, State, StateError, StoredPlan};
+use super::state::{key_of, now_secs, take_lock, Awaiting, Code, Hist, Pending, PlanData, PlanKind, Refused, Repair, Slot, State, StateError, StoredPlan};
 use crate::topology::keys::{KeyError, Role, Store};
 use crate::topology::messages::{claim_mac, claim_seal_secret, key_fingerprint, ticket_tag, Claim, Invitation, Via};
 
@@ -600,12 +600,14 @@ pub async fn process_claims<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<ClaimRepor
                     author: encode(&claim.author),
                     seen: ctx.now,
                     rebind: code.rebind,
+                    hold: None,
                 };
-                if let Err(e) = refuse_equal_label(&s, &aw) {
-                    rep.ignored.push((cid, e.to_string()));
-                    continue;
-                }
-                if needs {
+                // An equal label never costs the invitation: the claim waits, with the reason, and
+                // the owner names the machine when confirming.
+                let mut aw = aw;
+                let clash = refuse_equal_label(&s, &aw).err().map(|e| e.to_string());
+                aw.hold = clash.clone();
+                if needs || clash.is_some() {
                     s.awaiting.retain(|a| a.claim_id != cid);
                     s.awaiting.push(aw);
                     rep.waiting += 1;
@@ -613,20 +615,33 @@ pub async fn process_claims<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<ClaimRepor
                     admit.push(aw);
                 }
             }
-            Err(why) => rep.ignored.push((cid, why)),
+            Err(why) => {
+                s.refused.push(Refused { claim_id: cid, reason: why.clone(), seen: ctx.now });
+                rep.ignored.push((cid, why));
+            }
         }
     }
+    let excess = s.refused.len().saturating_sub(32);
+    s.refused.drain(..excess);
     s.claim_cursor = top;
     s.save(&dir)?;
     // Only now is the cursor safe to acknowledge: a repeat of a claim finds its code used.
     if top > 0 {
         ctx.p.ack_claims(&id, top, &issuer).await?;
     }
-    for aw in admit {
+    for mut aw in admit {
         match admit_claim(ctx, &mut s, &aw, false).await {
             Ok(n) => rep.admitted.push(n),
             Err(KErr::Crash) => return Err(KErr::Crash),
-            Err(e) => rep.ignored.push((aw.claim_id, e.to_string())),
+            Err(e) => {
+                // Not admitted unattended: the claim waits for the owner instead of being lost
+                // with its one-time code.
+                aw.hold = Some(e.to_string());
+                s.awaiting.retain(|a| a.claim_id != aw.claim_id);
+                s.awaiting.push(aw);
+                rep.waiting += 1;
+                s.save(&dir)?;
+            }
         }
     }
     Ok(rep)
@@ -666,13 +681,29 @@ fn read_claim(s: &State, me: &RecipientSecret, id: &[u8; 32], bytes: &[u8], now:
 
 /// A person types the fingerprint they read on the machine. Only an equal one admits.
 pub async fn confirm<P: Provider>(ctx: &Ctx<'_, P>, claim_id: i64, typed: &str) -> KResult<ConfirmOutcome> {
+    confirm_as(ctx, claim_id, typed, None).await
+}
+
+/// As [`confirm`]; `label` names the machine in the topology instead of the one it claimed with
+/// (the owner's decision: it is needed when another machine carries that label already).
+pub async fn confirm_as<P: Provider>(ctx: &Ctx<'_, P>, claim_id: i64, typed: &str, label: Option<&str>) -> KResult<ConfirmOutcome> {
     let _l = ctx.lock()?;
     let mut s = State::load(&ctx.dir())?;
     guard_recovered(&s)?;
     need_backup(&s)?;
-    let aw = s.awaiting.iter().find(|a| a.claim_id == claim_id).cloned().ok_or_else(|| KErr::Msg("no waiting claim with this id".into()))?;
+    let mut aw = s.awaiting.iter().find(|a| a.claim_id == claim_id).cloned().ok_or_else(|| KErr::Msg("no waiting claim with this id".into()))?;
     if normalized(typed) != normalized(&aw.fingerprint) {
         return msg("the fingerprint is not the one of this claim: nothing was admitted");
+    }
+    if let Some(l) = label {
+        let l = l.trim();
+        if !crate::topology::messages::label_ok(l) {
+            return msg("that name has characters a person cannot read safely (letters, digits, space and - _ . ' ( ) # @ + : , are fine): nothing was admitted");
+        }
+        aw.label = l.to_string();
+    }
+    if let Err(e) = refuse_equal_label(&s, &aw) {
+        return msg(format!("{e}; name this machine another way with --label \"<name>\": nothing was admitted"));
     }
     if aw.rebind {
         // Moving a place is an owner step: store the plan, shown and approved like any other.
@@ -702,7 +733,7 @@ pub enum ConfirmOutcome {
 fn refuse_equal_label(s: &State, aw: &Awaiting) -> KResult<()> {
     let f = super::diff::fold(&aw.label);
     if s.slots.iter().any(|x| super::diff::fold(&x.label) == f && !(x.node == aw.node && x.index == aw.index)) {
-        return msg(format!("another machine already carries the label \"{}\" (compared without regard to case): ask for the claim again under another label", aw.label));
+        return msg(format!("another machine already carries the label \"{}\" (compared without regard to case)", aw.label));
     }
     Ok(())
 }

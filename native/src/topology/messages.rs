@@ -103,6 +103,27 @@ pub fn is_label_letter(c: char) -> bool {
     matches!(c, '\u{c0}'..='\u{17e}') && c.is_alphabetic() && !matches!(c, '\u{d7}' | '\u{f7}' | '\u{131}' | '\u{138}' | '\u{149}')
 }
 
+/// Whether `s` is a name that may be signed and shown: non-empty after trimming, short enough,
+/// and made of the characters a label may hold.
+pub fn label_ok(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= MAX_LABEL && s.chars().all(|c| c.is_ascii_alphanumeric() || " -_.'()#@+:,".contains(c) || is_label_letter(c))
+}
+
+/// A label made of a host name: the characters a label may hold are kept, everything else
+/// becomes a hyphen, the ends are trimmed; `machine` when nothing is left.
+pub fn label_from_host(host: &str) -> String {
+    let mapped: String = host.trim().chars().map(|c| if c.is_ascii_alphanumeric() || is_label_letter(c) || "-_.".contains(c) { c } else { '-' }).collect();
+    let mut out = mapped.trim_matches(|c| c == '-' || c == '.' || c == '_').to_string();
+    while out.len() > MAX_LABEL {
+        out.pop();
+    }
+    if out.is_empty() {
+        "machine".into()
+    } else {
+        out
+    }
+}
+
 fn label(d: &mut Dec, max: usize) -> Result<String, DecodeError> {
     let s = d.str(max)?;
     // Shown to a person who approves by reading it: ASCII and precomposed Latin letters only, so

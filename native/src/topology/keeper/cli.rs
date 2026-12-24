@@ -22,18 +22,20 @@ struct Opts {
     file: Option<PathBuf>,
     keys: Option<PathBuf>,
     confirm: Option<String>,
+    label: Option<String>,
     flags: Vec<String>,
     rest: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, confirm: None, flags: vec![], rest: vec![] };
+    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, confirm: None, label: None, flags: vec![], rest: vec![] };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--scope" => o.scope = it.next().ok_or("--scope needs a value")?.clone(),
             "--url" => o.url = Some(it.next().ok_or("--url needs a value")?.clone()),
             "--file" => o.file = Some(it.next().ok_or("--file needs a value")?.into()),
+            "--label" => o.label = Some(it.next().ok_or("--label needs a value")?.clone()),
             "--confirm" => o.confirm = Some(it.next().ok_or("--confirm needs a value")?.clone()),
             "--keys-dir" => o.keys = Some(it.next().ok_or("--keys-dir needs a value")?.into()),
             f if f.starts_with("--") => o.flags.push(f.to_string()),
@@ -194,9 +196,10 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
         }
         "codes" => match word {
             Some("confirm") => {
-                let id: i64 = o.rest.get(1).and_then(|w| w.parse().ok()).ok_or_else(|| Fail::Usage("codes confirm <claim id> <fingerprint>".into()))?;
-                let fp = o.rest.get(2).cloned().ok_or_else(|| Fail::Usage("codes confirm <claim id> <fingerprint>".into()))?;
-                match confirm(&ctx, id, &fp).await? {
+                let id: i64 = o.rest.get(1).and_then(|w| w.parse().ok()).ok_or_else(|| Fail::Usage("codes confirm <claim id> <fingerprint> [--label <name>]".into()))?;
+                let fp = o.rest.get(2).cloned().ok_or_else(|| Fail::Usage("codes confirm <claim id> <fingerprint> [--label <name>]".into()))?;
+                fetch_claims(&keys, o, &http).await;
+                match confirm_as(&ctx, id, &fp, o.label.as_deref()).await? {
                     ConfirmOutcome::Admitted(n) => println!("admitted; revision {n} signed and published."),
                     ConfirmOutcome::PlanStored { digest, text } => {
                         print!("{text}");
@@ -205,12 +208,22 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
                 }
             }
             Some("list") => {
+                fetch_claims(&keys, o, &http).await;
                 let s = State::load(&dir)?;
                 for a in &s.awaiting {
-                    println!("claim {}: {} for {}#{} \"{}\" fingerprint {}", a.claim_id, if a.rebind { "moves" } else { "joins" }, a.node, a.index, a.label, a.fingerprint);
+                    println!("claim {}: {} for {}#{} \"{}\" fingerprint {}", a.claim_id, if a.rebind { "moves" } else { "joins" }, a.node, a.index, crate::topology::keeper::diff::safe(&a.label), a.fingerprint);
+                    if let Some(h) = &a.hold {
+                        println!("    waits for you: {}", crate::topology::keeper::diff::safe(h));
+                        println!("    to admit it under another name: topology codes confirm {} <fingerprint> --label \"<name>\"", a.claim_id);
+                    }
                 }
-                if s.awaiting.is_empty() {
+                for r in &s.refused {
+                    println!("claim {} refused: {}", r.claim_id, crate::topology::keeper::diff::safe(&r.reason));
+                }
+                if s.awaiting.is_empty() && s.refused.is_empty() {
                     println!("no claim is waiting.");
+                } else if !s.refused.is_empty() {
+                    println!("A refused claim leaves its place open: issue a new code with `topology codes <node> [index]`.");
                 }
             }
             _ => {
@@ -277,9 +290,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
                             for a in &r.alerts {
                                 eprintln!("ALERT: {a}");
                             }
-                            if r.claims.waiting > 0 {
-                                println!("{} claim(s) wait for a typed fingerprint: `topology codes list`.", r.claims.waiting);
-                            }
+                            print_claims(&r.claims);
                         }
                         Err(e) => eprintln!("keeper: {e}"),
                     }
@@ -295,6 +306,30 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
     Ok(())
 }
 
+/// What a pass over the claims did, said in full: nothing is dropped without a line here.
+fn print_claims(c: &ClaimReport) {
+    for n in &c.admitted {
+        println!("a machine was admitted; revision {n} signed and published.");
+    }
+    if c.waiting > 0 {
+        println!("{} claim(s) wait for you: `topology codes list`.", c.waiting);
+    }
+    for (id, why) in &c.ignored {
+        println!("claim {id} refused: {}", crate::topology::keeper::diff::safe(why));
+    }
+}
+
+/// Fetch the waiting claims now, so that `codes list` and `codes confirm` need no keeper run
+/// before them. A failure is said and does not stop the command: what is stored is still shown.
+async fn fetch_claims(keys: &Store, o: &Opts, http: &Http) {
+    let mut c = Ctx::new(keys, &o.scope, http);
+    c.now = crate::topology::keeper::state::now_secs();
+    match process_claims(&c).await {
+        Ok(r) => print_claims(&r),
+        Err(e) => eprintln!("could not fetch new claims ({e}); showing what is stored."),
+    }
+}
+
 fn place(rest: &[String]) -> Result<(String, u16), Fail> {
     let node = rest.first().cloned().ok_or_else(|| Fail::Usage("name the place: <node> [index]".into()))?;
     let index = match rest.get(1) {
@@ -302,4 +337,42 @@ fn place(rest: &[String]) -> Result<(String, u16), Fail> {
         None => 0,
     };
     Ok((node, index))
+}
+
+const COMMON: &str = "  --scope <name>      which topology of this machine (default: default)\n  --keys-dir <dir>    where the keeper keeps its files (default: the agent's own place)\n";
+
+/// Options and an example for each command this module answers for; the one-line summary comes
+/// from the table. Nothing in it says what any other party can or cannot see.
+pub fn help_text(group: Group, name: &str) -> Option<String> {
+    if group != Group::Topology {
+        return None;
+    }
+    let (opts, example): (&str, &str) = match name {
+        "init" => (
+            "  --url <address>     the control plane to register the topology at (required)\n  --file <file>       the topology to start with (required)\nThe login comes from `ct-agent login`, or CT_OIDC_TOKEN / CT_OIDC_TOKEN_FILE.\n",
+            "ct-agent topology init --url https://cp.example.org --file lab.json",
+        ),
+        "plan" => ("  --file <file>       the changed topology to look at (required)\nNothing is signed; the screen shows who gains and who loses access.\n", "ct-agent topology plan --file lab.json"),
+        "approve" => (
+            "  <digest>            the plan to sign, as `plan` printed it\n  --confirm <digest>  the full digest, when there is no terminal to type the first 8 characters on\n",
+            "ct-agent topology approve 3fa9c1d2...",
+        ),
+        "codes" => (
+            "  <node> [index]      issue a one-time join code for that place\n  --direct            the machine needs no typed fingerprint (carry the code there yourself)\n  list                show the waiting claims and the refused ones; fetches new claims first\n  confirm <id> <fingerprint>\n                      admit a waiting claim with the fingerprint the machine shows\n  --label <name>      with confirm: the name this machine gets in the topology. Needed when another\n                      machine has that name; the label a machine joins with is its host name unless\n                      it is given another, and it is the owner's to change.\n",
+            "ct-agent topology codes web 0\nct-agent topology codes confirm 4 abcde-fghij-klmno-pqrst --label \"server 2\"",
+        ),
+        "rebind" => ("  <node> [index]      the place to move to another machine\n  --direct            no typed fingerprint\n", "ct-agent topology rebind web 0"),
+        "rollback" => ("  <revision>          the earlier revision whose content becomes a new revision\n", "ct-agent topology rollback 3"),
+        "retire" => ("  erase               after the retirement was approved: remove the topology at the control plane\n", "ct-agent topology retire\nct-agent topology retire erase"),
+        "backup" => (
+            "  --file <file>       where to write the backup (required)\n  --own-passphrase    use a passphrase of your own instead of a generated recovery code\n  check --file <f>    try a backup without restoring it\n  --restore --file <f> restore it on an empty machine\n",
+            "ct-agent topology backup --file /media/usb/keeper.ctbk",
+        ),
+        "keeper" => (
+            "  --once              one pass, then stop (default: repeat every minute)\n  status              one line about the state\n  recover             finish a restore: raise the epoch with the owner key\n  keep                call off a scheduled deletion\n",
+            "ct-agent topology keeper --once",
+        ),
+        _ => return None,
+    };
+    Some(format!("\nOPTIONS:\n{opts}{COMMON}\nEXAMPLE:\n{}\n", example.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")))
 }

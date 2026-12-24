@@ -70,6 +70,19 @@ pub struct Awaiting {
     pub author: String,
     pub seen: u64,
     pub rebind: bool,
+    /// Why this claim waits for the owner beyond the typed fingerprint (an equal label, or an
+    /// admission that could not be done unattended). The owner decides when confirming.
+    #[serde(default)]
+    pub hold: Option<String>,
+}
+
+/// A claim that was really refused (it does not open, its MAC does not hold, its code is used or
+/// unknown), kept for a while so that `codes list` can say so.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub claim_id: i64,
+    pub reason: String,
+    pub seen: u64,
 }
 
 /// What a person was shown, and what the keeper will sign if the person says yes.
@@ -183,6 +196,8 @@ pub struct State {
     pub codes: Vec<Code>,
     pub claim_cursor: i64,
     pub awaiting: Vec<Awaiting>,
+    #[serde(default)]
+    pub refused: Vec<Refused>,
     pub plans: Vec<StoredPlan>,
     /// Counts durable changes; a backup records the value it was made at.
     pub generation: u64,

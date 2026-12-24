@@ -163,6 +163,11 @@ fn command_help(spec: &Spec) -> String {
     if !spec.available {
         out.push_str("\nNot available yet: this command is reserved and does nothing.\n");
     }
+    if spec.available {
+        if let Some(extra) = keeper::cli::help_text(spec.group, spec.name) {
+            out.push_str(&extra);
+        }
+    }
     out
 }
 
