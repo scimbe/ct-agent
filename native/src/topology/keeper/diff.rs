@@ -45,6 +45,8 @@ pub struct Difference {
     pub losses: Vec<Line>,
     /// Keys revoked by this revision.
     pub newly_revoked: Vec<String>,
+    /// For each of those keys, the machine it belongs to: name and place.
+    pub revoked_who: Vec<String>,
     /// Changes of the topology text itself.
     pub changes: Vec<Change>,
     /// The raw sets the revision commits to: what the signed lines are checked against.
@@ -150,7 +152,12 @@ pub fn difference_of(s: &State, plan: &PlanData, old: &[AdmissionRecord], new: &
     let old_rev: BTreeSet<&String> = s.revoked.iter().collect();
     let mut newly: Vec<String> = plan.revoked.iter().filter(|r| !old_rev.contains(r)).cloned().collect();
     newly.sort();
+    let revoked_who: Vec<String> = newly
+        .iter()
+        .map(|r| s.slots.iter().find(|x| &x.holder == r).map(|x| format!("{} (place {} {})", x.label, x.node, x.index)).unwrap_or_else(|| "a machine that is not in the list".to_string()))
+        .collect();
     Ok(Difference {
+        revoked_who,
         gains: gained.iter().map(|k| line(&new_namer, k)).collect(),
         losses: lost.iter().map(|k| line(&old_namer, k)).collect(),
         newly_revoked: newly,
@@ -308,8 +315,8 @@ pub fn render(d: &Difference, number: u64, digest: &[u8; 32], timing: Timing) ->
     } else {
         out.push_str(&format!("LOSES ACCESS ({} permission{}, {} keys revoked for good):\n", l.len(), if l.len() == 1 { "" } else { "s" }, d.newly_revoked.len()));
         l.iter().for_each(|x| out.push_str(&format!("  - {x}\n")));
-        for r in &d.newly_revoked {
-            out.push_str(&format!("  - key {} is revoked\n", safe(&r[..12.min(r.len())])));
+        for (r, who) in d.newly_revoked.iter().zip(d.revoked_who.iter()) {
+            out.push_str(&format!("  - machine \"{}\": key {} is revoked for good\n", safe(who), safe(&r[..12.min(r.len())])));
         }
     }
     if !d.changes.is_empty() {
@@ -331,7 +338,7 @@ pub fn render(d: &Difference, number: u64, digest: &[u8; 32], timing: Timing) ->
         }
     }
     if !d.newly_revoked.is_empty() {
-        out.push_str("\nCANNOT BE UNDONE:\n  * A revoked key is never admitted again, in this or any later plan. A machine that lost its\n    key must be admitted anew with a new code.\n");
+        out.push_str("\nCANNOT BE UNDONE:\n  * A revoked key is never admitted again, in this or any later plan. A machine that lost its\n    key must be admitted anew with a new code.\n  * A revoked machine keeps what it already received (earlier revisions, names, anything it fetched),\n    and it keeps working until the times above. It gets no new grants, and a claim with its key is refused.\n");
     }
     out.push_str("  * A signed revision cannot be taken back; it can only be followed by another one.\n");
     out

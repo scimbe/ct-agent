@@ -486,3 +486,70 @@ async fn a_missing_login_names_ct_agent_login() {
     let h = agent(&home, &["topology", "retire", "--help"], &[], None);
     assert!(h.out.contains("ct-agent login"), "{}", h.out);
 }
+
+const TOPO_ONLY_A: &str = r#"{"format":"ct-topology/2","name":"demo","nodes":{"a":{"kind":"single"}}}"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_lost_machine_is_revoked_for_good_a_no_longer_needed_one_is_not_and_nothing_is_assumed() {
+    let cp = start_cp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let keys = dir.path().join("keys");
+    let f1 = dir.path().join("t1.json");
+    std::fs::write(&f1, TOPO).unwrap();
+    let f2 = dir.path().join("t2.json");
+    std::fs::write(&f2, TOPO_ONLY_A).unwrap();
+    let token_file = dir.path().join("token");
+    std::fs::write(&token_file, jwt()).unwrap();
+    let tf = token_file.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut v: Vec<&str> = args.to_vec();
+        let k = keys.to_str().unwrap();
+        v.extend(["--scope", "s", "--keys-dir", k]);
+        agent(&home, &v, &[("CT_OIDC_TOKEN_FILE", tf)], None)
+    };
+    let r = run(&["topology", "init", "--url", &cp.url, "--file", f1.to_str().unwrap()]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let id = r.out.split_whitespace().nth(1).unwrap().to_string();
+    let digest = line_after(&r.out, "first plan:").to_string();
+    let bak = dir.path().join("k.ctbk");
+    assert_eq!(run(&["topology", "backup", "--file", bak.to_str().unwrap(), "--show-code"]).code, 0);
+    assert_eq!(run(&["topology", "approve", &digest, "--confirm", &digest]).code, 0);
+    let code_a = line_after(&run(&["topology", "codes", "a", "--direct"]).out, "").to_string();
+    let code_b = line_after(&run(&["topology", "codes", "b", "--direct"]).out, "").to_string();
+    send_claim(&cp.url, &code_a, 10, "laptop a", false).await;
+    send_claim(&cp.url, &code_b, 20, "laptop b", false).await;
+    let r = run(&["topology", "codes", "list"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(head_number(&cp.url, &id).await, Some(3), "both machines were admitted: {}", r.out);
+
+    // Without a terminal and without the owner's word nothing is planned and nothing is assumed.
+    let r = run(&["topology", "plan", "--file", f2.to_str().unwrap()]);
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.err.contains("--lost") && r.err.contains("--no-longer-needed") && r.err.contains("laptop b"), "{}", r.err);
+    // "No longer needed": the key stays usable, nothing cannot-be-undone is shown.
+    let r = run(&["topology", "plan", "--file", f2.to_str().unwrap(), "--no-longer-needed", "b"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(!r.out.contains("CANNOT BE UNDONE"), "{}", r.out);
+    // "Lost": name and key are on the screen under CANNOT BE UNDONE, and what a stolen machine keeps.
+    let r = run(&["topology", "plan", "--file", f2.to_str().unwrap(), "--lost", "b"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("CANNOT BE UNDONE") && r.out.contains("laptop b") && r.out.contains("is revoked for good"), "{}", r.out);
+    assert!(r.out.contains("keeps what it already received") && r.out.contains("WHEN A REMOVAL TAKES EFFECT"), "{}", r.out);
+    let lost_digest = line_after(&r.out, "Approve with: topology approve").to_string();
+    assert_eq!(run(&["topology", "approve", &lost_digest, "--confirm", &lost_digest]).code, 0);
+    assert_eq!(head_number(&cp.url, &id).await, Some(4));
+
+    // The same key claims a place again with a new code: refused, said so, nothing admitted.
+    let r = run(&["topology", "plan", "--file", f1.to_str().unwrap()]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    let back = line_after(&r.out, "Approve with: topology approve").to_string();
+    assert_eq!(run(&["topology", "approve", &back, "--confirm", &back]).code, 0);
+    let code_b2 = line_after(&run(&["topology", "codes", "b", "--direct"]).out, "").to_string();
+    send_claim(&cp.url, &code_b2, 20, "laptop b", false).await;
+    let n = head_number(&cp.url, &id).await;
+    let r = run(&["topology", "codes", "list"]);
+    assert!(r.out.contains("refused") && r.out.contains("revoked for good"), "{}", r.out);
+    assert_eq!(head_number(&cp.url, &id).await, n, "the revoked key was not admitted");
+}

@@ -27,6 +27,7 @@ use crate::topology::messages::{claim_mac, claim_seal_secret, ticket_tag, Claim,
 
 const TOPO: &str = r#"{"format":"ct-topology/2","name":"demo","nodes":{"a":{"kind":"single"},"b":{"kind":"single","services":{"web":"127.0.0.1:8080"}}},"connections":{"c":{"from":"a","to":"b","use":["web"]}}}"#;
 const TOPO_NO_CONN: &str = r#"{"format":"ct-topology/2","name":"demo","nodes":{"a":{"kind":"single"},"b":{"kind":"single","services":{"web":"127.0.0.1:8080"}}}}"#;
+const TOPO_ONLY_A: &str = r#"{"format":"ct-topology/2","name":"demo","nodes":{"a":{"kind":"single"}}}"#;
 const PASS: &str = "correct horse battery staple";
 
 static ENV: Once = Once::new();
@@ -1489,4 +1490,82 @@ async fn the_codes_carry_the_owners_route_and_keep_it() {
     // Kept in the state file, and the earlier code is as it was.
     assert_eq!(fx.state().route_edge, "edge.example:4433");
     assert_eq!(Invitation::from_text(&t0).unwrap().route, Route::default());
+}
+
+async fn two_machines(fx: &Fx) -> String {
+    fx.first_revision().await;
+    admit_direct(fx, &node(10), "a").await;
+    admit_direct(fx, &node(20), "b").await;
+    fx.state().slots.iter().find(|x| x.node == "b").unwrap().holder.clone()
+}
+
+#[tokio::test]
+async fn a_removed_place_needs_the_owners_word_and_nothing_is_assumed() {
+    let fx = Fx::init().await;
+    two_machines(&fx).await;
+    let before = fx.state().plans.len();
+    let e = plan_topology(&fx.ctx(), TOPO_ONLY_A).await.unwrap_err().to_string();
+    assert!(e.contains("--lost") && e.contains("--no-longer-needed") && e.contains("nothing was planned"), "{e}");
+    assert_eq!(fx.state().plans.len(), before, "no plan was stored");
+    let said = Removals { lost: vec!["b".into()], no_longer_needed: vec!["b".into()] };
+    let e = plan_topology_removing(&fx.ctx(), TOPO_ONLY_A, None, None, &said).await.unwrap_err().to_string();
+    assert!(e.contains("lost and as no longer needed"), "{e}");
+    let said = Removals { lost: vec!["zzz".into()], no_longer_needed: vec![] };
+    let e = plan_topology_removing(&fx.ctx(), TOPO_ONLY_A, None, None, &said).await.unwrap_err().to_string();
+    assert!(e.contains("no machine holds the place"), "{e}");
+}
+
+#[tokio::test]
+async fn no_longer_needed_keeps_the_key_usable() {
+    let fx = Fx::init().await;
+    let holder_b = two_machines(&fx).await;
+    let said = Removals { lost: vec![], no_longer_needed: vec!["b".into()] };
+    let (digest, text) = plan_topology_removing(&fx.ctx(), TOPO_ONLY_A, None, None, &said).await.unwrap();
+    assert!(!text.contains("CANNOT BE UNDONE"), "{text}");
+    assert_eq!(approve(&fx.ctx(), &digest).await.unwrap(), 4, "revisions: first, a, b, then this one");
+    assert!(!fx.state().revoked.contains(&holder_b));
+}
+
+#[tokio::test]
+async fn lost_revokes_every_key_of_the_machine_and_shows_name_and_key() {
+    let fx = Fx::init().await;
+    let holder_b = two_machines(&fx).await;
+    let said = Removals { lost: vec!["b".into()], no_longer_needed: vec![] };
+    let (digest, text) = plan_topology_removing(&fx.ctx(), TOPO_ONLY_A, None, None, &said).await.unwrap();
+    assert!(text.contains("CANNOT BE UNDONE") && text.contains("1 keys revoked for good"), "{text}");
+    assert!(text.contains(&format!("key {} is revoked for good", &holder_b[..12])) && text.contains("(place b 0)"), "{text}");
+    assert!(text.contains("keeps what it already received"), "{text}");
+    assert_eq!(approve(&fx.ctx(), &digest).await.unwrap(), 4, "revisions: first, a, b, then this one");
+    let s = fx.state();
+    assert!(s.revoked.contains(&holder_b), "the lost machine's key is revoked in the signed state");
+    assert!(s.slots.iter().all(|x| x.node != "b"), "its place is empty");
+    assert!(s.slots.iter().any(|x| x.node == "a"), "the other machine keeps its place");
+}
+
+#[tokio::test]
+async fn lost_also_works_for_a_place_that_stays_in_the_file() {
+    let fx = Fx::init().await;
+    let holder_b = two_machines(&fx).await;
+    let said = Removals { lost: vec!["b".into()], no_longer_needed: vec![] };
+    let (digest, _) = plan_topology_removing(&fx.ctx(), TOPO, None, None, &said).await.unwrap();
+    assert_eq!(approve(&fx.ctx(), &digest).await.unwrap(), 4, "revisions: first, a, b, then this one");
+    let s = fx.state();
+    assert!(s.revoked.contains(&holder_b) && s.slots.iter().all(|x| x.node != "b"));
+}
+
+#[tokio::test]
+async fn a_revoked_key_is_not_admitted_again() {
+    let fx = Fx::init().await;
+    let holder_b = two_machines(&fx).await;
+    let said = Removals { lost: vec!["b".into()], no_longer_needed: vec![] };
+    let (digest, _) = plan_topology_removing(&fx.ctx(), TOPO, None, None, &said).await.unwrap();
+    approve(&fx.ctx(), &digest).await.unwrap();
+    // The same machine (same key) claims its place again with a fresh direct code: refused.
+    let (_inv, c) = claim_one(&fx, &node(20), "b", true, Via::Direct).await;
+    assert_eq!(encode(&c.holder), holder_b, "the test machine presents the same key");
+    let rep = process_claims(&fx.ctx()).await.unwrap();
+    assert!(rep.admitted.is_empty() && rep.waiting == 0, "{rep:?}");
+    assert!(rep.ignored.iter().any(|(_, why)| why.contains("revoked for good")), "{rep:?}");
+    let s = fx.state();
+    assert!(s.slots.iter().all(|x| x.holder != holder_b) && s.awaiting.is_empty());
 }

@@ -361,6 +361,37 @@ pub async fn plan_topology_with<P: Provider>(ctx: &Ctx<'_, P>, topology_json: &s
 
 /// As [`plan_topology_with`]; `grant_secs` sets the grant lifetime from this revision on.
 pub async fn plan_topology_full<P: Provider>(ctx: &Ctx<'_, P>, topology_json: &str, lease_secs: Option<u64>, grant_secs: Option<u64>) -> KResult<(String, String)> {
+    plan_topology_removing(ctx, topology_json, lease_secs, grant_secs, &Removals::default()).await
+}
+
+/// What the owner says about the machines of the places a plan removes (or lowers): for each
+/// place either "lost, stolen or not trusted" (every key of the machine is revoked for good and
+/// its place is empty) or "no longer needed" (the key stays usable, the machine can be admitted
+/// again). There is no default: a removed place that is in neither list stops the plan.
+#[derive(Default, Clone, Debug)]
+pub struct Removals {
+    pub lost: Vec<String>,
+    pub no_longer_needed: Vec<String>,
+}
+
+/// The places that hold a machine and are gone from `topology_json`, with the machine's name:
+/// those the owner still has to say a case for.
+pub fn removed_places(dir: &std::path::Path, topology_json: &str, said: &Removals) -> KResult<Vec<(String, String)>> {
+    let s = State::load(dir)?;
+    let t = ct_topology::file::parse_json(topology_json).map_err(|e| KErr::Msg(format!("the topology does not parse: {e}")))?;
+    let mut v: Vec<(String, String)> = vec![];
+    for x in &s.slots {
+        let gone = !t.nodes.keys().any(|n| n.as_str() == x.node);
+        let said_it = said.lost.contains(&x.node) || said.no_longer_needed.contains(&x.node);
+        if gone && !said_it && !v.iter().any(|(n, _)| *n == x.node) {
+            v.push((x.node.clone(), x.label.clone()));
+        }
+    }
+    Ok(v)
+}
+
+/// As [`plan_topology_full`], with the owner's word on each machine that is removed or distrusted.
+pub async fn plan_topology_removing<P: Provider>(ctx: &Ctx<'_, P>, topology_json: &str, lease_secs: Option<u64>, grant_secs: Option<u64>, said: &Removals) -> KResult<(String, String)> {
     let _l = ctx.lock()?;
     let mut s = State::load(&ctx.dir())?;
     let mut plan = base_plan(&s, PlanKind::Edit);
@@ -372,6 +403,28 @@ pub async fn plan_topology_full<P: Provider>(ctx: &Ctx<'_, P>, topology_json: &s
     }
     plan.topology_json = topology_json.to_string();
     ct_topology::file::parse_json(topology_json).map_err(|e| KErr::Msg(format!("the topology does not parse: {e}")))?;
+    for n in said.lost.iter().chain(said.no_longer_needed.iter()) {
+        if !s.slots.iter().any(|x| &x.node == n) {
+            return msg(format!("no machine holds the place {}: nothing was planned", super::diff::safe(n)));
+        }
+    }
+    if let Some(n) = said.lost.iter().find(|n| said.no_longer_needed.contains(n)) {
+        return msg(format!("the place {} is named as lost and as no longer needed: nothing was planned", super::diff::safe(n)));
+    }
+    let open = removed_places(&ctx.dir(), topology_json, said)?;
+    if !open.is_empty() {
+        let names: Vec<String> = open.iter().map(|(n, l)| format!("{} (machine \"{}\")", super::diff::safe(n), super::diff::safe(l))).collect();
+        return msg(format!("the plan removes the place(s) {}: say for each whether the machine is LOST (`--lost <place,...>`: lost, stolen or not trusted; its key is revoked for good) or NO LONGER NEEDED (`--no-longer-needed <place,...>`: its key stays usable and it can be admitted again): nothing was planned", names.join(", ")));
+    }
+    // Lost: every key of that machine is revoked and every place it holds is emptied, whatever
+    // the other places say. Its grants are not renewed (no line is built for a revoked key).
+    let lost_holders: std::collections::BTreeSet<String> = s.slots.iter().filter(|x| said.lost.contains(&x.node)).map(|x| x.holder.clone()).collect();
+    if !lost_holders.is_empty() {
+        plan.slots.retain(|x| !lost_holders.contains(&x.holder));
+        plan.revoked.extend(lost_holders.iter().cloned());
+        plan.revoked.sort();
+        plan.revoked.dedup();
+    }
     let warn = outdated_warning(ctx, &s).await;
     let mut r = store_plan(&mut s, plan, ctx.now)?;
     r.1 = format!("{warn}{}", r.1);
@@ -748,6 +801,11 @@ pub async fn process_claims<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<ClaimRepor
     for (cid, bytes) in got {
         top = top.max(cid);
         match read_claim(&s, &me, &id, &bytes, ctx.now) {
+            Ok((_, claim)) if s.revoked.contains(&encode(&claim.holder)) => {
+                let why = "the key of this machine was revoked for good; it is not admitted again (a machine needs a new key and a new code)".to_string();
+                s.refused.push(Refused { claim_id: cid, reason: why.clone(), seen: ctx.now });
+                rep.ignored.push((cid, why));
+            }
             Ok((code_idx, claim)) => {
                 let code = s.codes[code_idx].clone();
                 let needs = code.needs_fingerprint || claim.via != Via::Direct || code.rebind;
@@ -931,6 +989,9 @@ async fn admit_claim<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State, aw: &Awaiting
     }
     if s.slots.iter().any(|x| x.node == aw.node && x.index == aw.index) {
         return msg("the place is filled already");
+    }
+    if s.revoked.contains(&aw.holder) {
+        return msg("the key of this machine was revoked for good; it is not admitted again");
     }
     refuse_equal_label(s, aw)?;
     let mut plan = base_plan(s, PlanKind::Admit);

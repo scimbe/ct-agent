@@ -28,6 +28,8 @@ struct Opts {
     edge_cert: Option<PathBuf>,
     lease_secs: Option<u64>,
     grant_secs: Option<u64>,
+    lost: Vec<String>,
+    no_longer_needed: Vec<String>,
     to: Option<PathBuf>,
     owner_keys: Option<PathBuf>,
     flags: Vec<String>,
@@ -35,7 +37,7 @@ struct Opts {
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, confirm: None, label: None, edge: None, relay: None, edge_cert: None, lease_secs: None, grant_secs: None, to: None, owner_keys: std::env::var_os("CT_TOPOLOGY_OWNER_KEYS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from), flags: vec![], rest: vec![] };
+    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, confirm: None, label: None, edge: None, relay: None, edge_cert: None, lease_secs: None, grant_secs: None, lost: vec![], no_longer_needed: vec![], to: None, owner_keys: std::env::var_os("CT_TOPOLOGY_OWNER_KEYS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from), flags: vec![], rest: vec![] };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -44,6 +46,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--file" => o.file = Some(it.next().ok_or("--file needs a value")?.into()),
             "--lease-secs" => o.lease_secs = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--lease-secs needs a number of seconds")?),
             "--grant-secs" => o.grant_secs = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--grant-secs needs a number of seconds")?),
+            "--lost" => o.lost.extend(it.next().ok_or("--lost needs place names, separated by commas")?.split(',').filter(|x| !x.is_empty()).map(str::to_string)),
+            "--no-longer-needed" => o.no_longer_needed.extend(it.next().ok_or("--no-longer-needed needs place names, separated by commas")?.split(',').filter(|x| !x.is_empty()).map(str::to_string)),
             "--to" => o.to = Some(it.next().ok_or("--to needs a value")?.into()),
             "--owner-keys-dir" => o.owner_keys = Some(it.next().ok_or("--owner-keys-dir needs a value")?.into()),
             "--edge" => o.edge = Some(it.next().ok_or("--edge needs host:port")?.clone()),
@@ -247,7 +251,27 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
         "plan" => {
             let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <topology file> is needed".into()))?;
             let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            let (digest, shown) = plan_topology_full(&ctx, &text, o.lease_secs, o.grant_secs).await?;
+            let mut said = Removals { lost: o.lost.clone(), no_longer_needed: o.no_longer_needed.clone() };
+            // A removed place needs the owner's word. On a terminal it is asked; without one the
+            // options are required and nothing is assumed.
+            if std::io::stdin().is_terminal() {
+                for (place, label) in removed_places(&ctx.dir(), &text, &said)? {
+                    println!("The plan removes the place \"{place}\", held by the machine \"{label}\".");
+                    println!("  1) no longer needed: its key stays usable, it can be admitted again");
+                    println!("  2) lost, stolen or not trusted: its key is revoked for good");
+                    print!("Which case? [1/2] ");
+                    use std::io::Write;
+                    std::io::stdout().flush().ok();
+                    let mut a = String::new();
+                    std::io::stdin().lock().read_line(&mut a).map_err(|e| e.to_string())?;
+                    match a.trim() {
+                        "1" => said.no_longer_needed.push(place),
+                        "2" => said.lost.push(place),
+                        _ => return Err(Fail::Usage("answer 1 or 2: nothing was planned".into())),
+                    }
+                }
+            }
+            let (digest, shown) = plan_topology_removing(&ctx, &text, o.lease_secs, o.grant_secs, &said).await?;
             print!("{shown}");
             println!("Approve with: topology approve {digest}");
         }
@@ -496,7 +520,7 @@ pub fn help_text(group: Group, name: &str) -> Option<String> {
             "  --url <address>     the control plane to register the topology at (required)\n  --file <file>       the topology to start with (required)\nThe login comes from `ct-agent login`, or CT_OIDC_TOKEN / CT_OIDC_TOKEN_FILE.\n",
             "ct-agent topology init --url https://cp.example.org --file lab.json",
         ),
-        "plan" => ("  --file <file>       the changed topology to look at (required)\n  --lease-secs <n>    change the freshness lease from this revision on (1 to 604800)\n  --grant-secs <n>    change the grant lifetime from this revision on (60 to 31536000)\nNothing is signed; the screen shows who gains and who loses access.\n", "ct-agent topology plan --file lab.json"),
+        "plan" => ("  --file <file>       the changed topology to look at (required)\n  --lease-secs <n>    change the freshness lease from this revision on (1 to 604800)\n  --grant-secs <n>    change the grant lifetime from this revision on (60 to 31536000)\n  --lost <place,...>  the machines of these places are lost, stolen or not trusted: every key of the machine is revoked for good\n                      (also for a place that stays in the file: its machine is out and the place is empty)\n  --no-longer-needed <place,...>\n                      the machines of removed places are not needed any more: their keys stay usable, they can be admitted again\n                      A removed place that is in neither list stops the plan (on a terminal you are asked).\nNothing is signed; the screen shows who gains and who loses access.\n", "ct-agent topology plan --file lab.json"),
         "approve" => (
             "  <digest>            the plan to sign, as `plan` printed it\n  --confirm <digest>  the full digest, when there is no terminal to type the first 8 characters on\n",
             "ct-agent topology approve 3fa9c1d2...",
