@@ -327,7 +327,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
         if let Some(d) = desired.as_ref() {
             for (id, l) in &live {
                 if l.ended && d.channels.get(id).is_some_and(|s| s.grant_digest() == l.grant) {
-                    self.say(format!("connection {}: its grant has ended; waiting for the keeper to renew it (the keeper has to be running)", short(id)));
+                    self.say(format!("connection {}: its grant has ended and no new one has come. Either the owner's machine (the keeper) is not running, or the control plane holds the renewal back; the connection starts again by itself when a new grant is there", short(id)));
                 }
             }
         }
@@ -349,6 +349,11 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn bounded_tick_for_tests(&mut self, clock: &dyn Clock, now: u64) -> Result<Option<Exit>, EngineError> {
+        self.bounded_tick(clock, now).await
     }
 
     #[cfg(test)]

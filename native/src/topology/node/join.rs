@@ -99,7 +99,7 @@ fn normalized(s: &str) -> String {
 fn consent(inv: &Invitation, topology_hex: &str, expect: Option<&str>, ask: impl FnOnce(&str) -> Option<String>) -> Result<(), String> {
     let fp = owner_fingerprint(inv);
     let said = format!(
-        "This invitation is for topology {topology_hex}\nwith the owner key fingerprint {fp}\nJoining means: the owner of this topology decides which services this machine offers and which connections it makes, from now on and without asking again here. Your machine dials only itself unless you allow more (see --allow-target of `node run`). Only join if the owner told you this fingerprint."
+        "This invitation is for topology {topology_hex}\nwith the owner key fingerprint {fp}\nJoining means: the owner of this topology decides which services this machine offers and which connections it makes, from now on and without asking again here. By default the owner can name every loopback port of this machine (any service listening on 127.0.0.1 or localhost here), not only this program; any other host needs your --allow-target at `node run`. Only join if the owner told you this fingerprint."
     );
     if let Some(e) = expect {
         eprintln!("{said}");
@@ -307,7 +307,7 @@ mod tests {
         let fp = owner_fingerprint(&inv);
         let mut shown = String::new();
         assert!(consent(&inv, "ab", None, |s| { shown = s.to_string(); Some("yes\n".into()) }).is_ok());
-        assert!(shown.contains(&fp) && shown.contains("ab") && shown.contains("decides which services this machine offers"), "{shown}");
+        assert!(shown.contains(&fp) && shown.contains("ab") && shown.contains("decides which services this machine offers") && shown.contains("every loopback port of this machine"), "{shown}");
         assert!(consent(&inv, "ab", None, |_| Some("no".into())).is_err());
         assert!(consent(&inv, "ab", None, |_| None).unwrap_err().contains("--expect"));
         assert!(consent(&inv, "ab", Some(&fp.to_uppercase()), |_| panic!("no question when the fingerprint is given")).is_ok());

@@ -102,7 +102,7 @@ pub async fn run_child(job: ChildJob, lifeline: Arc<Lifeline>, mut stop: watch::
             return ChildEnd::Stopped;
         }
         if job.grant_over() {
-            eprintln!("ct-agent node: the grant of a channel process has ended; waiting for a new one (the keeper renews it)");
+            eprintln!("ct-agent node: the grant of a channel process has ended; waiting for a new one: the owner's machine (the keeper) is not running, or the control plane holds the renewal back");
             return ChildEnd::GrantEnded;
         }
         let started = Instant::now();
@@ -299,7 +299,7 @@ impl Runner for ProcRunner {
             return Err("a process for this channel already exists".into());
         }
         if spec.grant_until != 0 && now + GRANT_MARGIN >= spec.grant_until {
-            return Err("its grant has ended or is about to; waiting for the keeper to renew it".into());
+            return Err("its grant has ended or is about to, and no new one has come: the owner's machine (the keeper) is not running, or the control plane holds the renewal back".into());
         }
         let id_hex = spec.id.hex();
         let mesh_key = self.dir.mesh_key_path();
@@ -312,8 +312,14 @@ impl Runner for ProcRunner {
         let mut forwards = self.forwards.clone();
         if spec.side == Side::Initiate && spec.services.len() == 1 && !forwards.iter().any(|(n, _)| *n == spec.services[0].0) {
             let name = spec.services[0].0.clone();
-            let port = match self.chosen.get(&name) {
-                Some(p) => *p,
+            // A port chosen earlier is used again only while it is still free: not one that
+            // somebody else holds now.
+            let kept = self.chosen.get(&name).copied().filter(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok());
+            if kept.is_none() && self.chosen.contains_key(&name) {
+                eprintln!("ct-agent node: the local port chosen for service {name} is taken by something else; choosing another");
+            }
+            let port = match kept {
+                Some(p) => p,
                 None => {
                     let p = super::config::free_loopback_port().ok_or("no free local port for the service")?;
                     eprintln!("ct-agent node: service {name} will be reachable at 127.0.0.1:{p} (name another port with --forward {name}=<port>)");

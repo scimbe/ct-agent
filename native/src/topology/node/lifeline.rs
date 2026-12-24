@@ -57,17 +57,28 @@ mod imp {
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly")))]
         {
-            let _turn = crate::supervise::FD_TURN.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: `fds` is a valid array of two ints, which is what pipe(2) writes.
-            cvt(unsafe { libc::pipe(fds.as_mut_ptr()) })?;
-            // SAFETY: both numbers were just returned by pipe(2) and nobody else owns them.
-            let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-            for fd in [&r, &w] {
-                // SAFETY: fcntl on a descriptor we own.
-                cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
-            }
-            Ok((r, w))
+            pipe_in_two_steps(|| {})
         }
+    }
+
+    /// `pipe` then `fcntl`, as a system without `pipe2` must: between the two steps the ends are
+    /// inherited by whatever is forked, so the pair is made while holding the turn every fork of
+    /// this program takes (`supervise::FD_TURN`). `between` runs in the gap (a test puts its
+    /// observation there).
+    #[cfg(any(test, not(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))))]
+    pub fn pipe_in_two_steps(between: impl FnOnce()) -> io::Result<(OwnedFd, OwnedFd)> {
+        let _turn = crate::supervise::FD_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid array of two ints, which is what pipe(2) writes.
+        cvt(unsafe { libc::pipe(fds.as_mut_ptr()) })?;
+        // SAFETY: both numbers were just returned by pipe(2) and nobody else owns them.
+        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        between();
+        for fd in [&r, &w] {
+            // SAFETY: fcntl on a descriptor we own.
+            cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        }
+        Ok((r, w))
     }
 
     /// A copy of `fd` at a number of 10 or more, so that placing it at 3 or 4 in the child can
@@ -259,68 +270,28 @@ mod tests {
         assert_eq!(status.code(), Some(EXIT_PARENT_GONE));
     }
 
-    /// 29 of 3200 secrets pipes had their write end in a process forked at the same moment, which
-    /// then never let the reader see the end. Every pipe must end for its reader at once.
+    /// 29 of 3200 secrets pipes had their write end in a process forked at the same moment. On a
+    /// system without `pipe2` the gap between `pipe` and `fcntl` is closed by the turn forks take:
+    /// in the gap a fork must have to wait. (Where `pipe2` exists there is no gap.)
     #[test]
-    fn a_secrets_pipe_is_not_inherited_by_a_process_forked_at_the_same_moment() {
-        use std::io::Read;
+    fn nothing_can_be_forked_between_making_a_pipe_and_marking_it() {
+        let mut held = false;
+        let (r, w) = pipe_in_two_steps(|| held = crate::supervise::FD_TURN.try_lock().is_err()).unwrap();
+        assert!(held, "a fork could have run in the gap");
+        drop((r, w));
+        // And the turn is free again afterwards.
+        assert!(crate::supervise::FD_TURN.try_lock().is_ok());
+    }
+
+    #[test]
+    fn a_pipe_is_close_on_exec_at_both_ends() {
         use std::os::fd::AsRawFd;
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let forker = {
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                let mut kept = Vec::new();
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    if kept.len() < 200 {
-                        let spawned = {
-                            let _turn = crate::supervise::FD_TURN.lock().unwrap_or_else(|e| e.into_inner());
-                            std::process::Command::new("/bin/sh").args(["-c", "exec sleep 5"]).spawn()
-                        };
-                        if let Ok(c) = spawned {
-                            kept.push(c);
-                        }
-                    }
-                    kept.retain_mut(|c| c.try_wait().map(|s| s.is_none()).unwrap_or(false));
-                }
-                for mut c in kept {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            })
-        };
-        let v = zeroize::Zeroizing::new("x".to_string());
-        let mut leaked = 0;
-        for _ in 0..1500 {
-            let r = secrets_pipe(&[("CT_CHANNEL_GRANT", &v)]).unwrap();
-            // SAFETY: fcntl on a descriptor we own: make reading not wait.
-            unsafe { libc::fcntl(r.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
-            let mut f = std::fs::File::from(r);
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 256];
-            // A sibling that is between fork and exec holds a copy for a moment: wait that out.
-            // One that never lets go (an inherited end) is still there a second later.
-            let t0 = std::time::Instant::now();
-            let end = loop {
-                match f.read(&mut chunk) {
-                    Ok(0) => break true,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if t0.elapsed() > std::time::Duration::from_secs(1) {
-                            break false;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                    Err(_) => break true,
-                }
-            };
-            if !end {
-                leaked += 1;
-            }
+        let (r, w) = pipe().unwrap();
+        for fd in [&r, &w] {
+            // SAFETY: fcntl(F_GETFD) only reads the flags of a descriptor we own.
+            let f = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            assert!(f >= 0 && f & libc::FD_CLOEXEC != 0);
         }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        forker.join().unwrap();
-        assert_eq!(leaked, 0, "the end of the pipe was held open by a sibling in {leaked} of 1500 pipes");
     }
 
     /// A channel process holds keys: its core file limit is zero whatever the node's was.

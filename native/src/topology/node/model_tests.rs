@@ -527,11 +527,17 @@ fn a_provider_that_never_answers_cannot_delay_the_stop_at_the_end_of_the_lease()
         assert_eq!(rig.running().len(), 1);
         let until = eng.proof_until_for_tests();
         rig.cp.0.borrow_mut().hang = true;
-        let clock = super::engine::TokioClock::new(NOW + 1);
-        let span = until - (NOW + 1) + 60;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(span), eng.run(&clock, std::future::pending::<()>())).await;
+        // A controlled clock: five seconds before the proof ends.
+        let clock = super::engine::TokioClock::new(until - 5);
+        let started = tokio::time::Instant::now();
+        // One round with a provider that never answers returns by itself, within the budget (the
+        // test's own wait is longer than any budget, so a round without a bound fails here) ...
+        let r = tokio::time::timeout(std::time::Duration::from_secs(60), eng.bounded_tick_for_tests(&clock, until - 5)).await;
+        assert!(r.is_ok(), "the round was not cut");
+        assert!(started.elapsed() <= std::time::Duration::from_secs(5), "cut at the end of the proof, not later: {:?}", started.elapsed());
+        // ... and what was due at the end of the proof was done in the same breath.
         assert!(rig.running().is_empty(), "the connection ended with the lease although the provider never answered");
-        assert!(eng.log.iter().any(|l| l.contains("too slowly")), "the slow round was cut and said: {:?}", eng.log);
+        assert!(eng.log.iter().any(|l| l.contains("too slowly")), "the slow round was said: {:?}", eng.log);
     });
 }
 
