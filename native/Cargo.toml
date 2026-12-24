@@ -178,10 +178,14 @@ tokio-stream = "0.1"
 # `ct-wrap` on both: tests/ct_wrap_relay.rs runs the two binaries against the control plane's
 # own routes for the profile and the edge's own admission of a join v2. Dev-only, like the
 # crates themselves here; `cargo build -p ct-agent` links neither feature.
-ct-edge = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "9a766d174f1abaf9f4cdee96ac7b9aef9c60badc", features = ["ct-wrap"] }
+# (ct-edge: at the end of the file, only where it builds)
 ct-control-plane = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "9a766d174f1abaf9f4cdee96ac7b9aef9c60badc", features = ["ct-wrap"] }
 ct-client = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "9a766d174f1abaf9f4cdee96ac7b9aef9c60badc" }
 # harness_run's manifest-trust regression tests need real temp directories/files (a signed
 # manifest/task pair on disk, containment-check escapes) -- same "3" pin `installer-engine`/
 # `harness-core` already use for the same purpose.
 tempfile = "3"
+
+# The edge does not build on Windows; without this no test at all could run there (ci.yml, `platforms`).
+[target.'cfg(unix)'.dev-dependencies]
+ct-edge = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "9a766d174f1abaf9f4cdee96ac7b9aef9c60badc", features = ["ct-wrap"] }
