@@ -44,14 +44,22 @@ pub const SLICE_SETTINGS: &[&str] = &["CT_CHANNEL_RELAY_ONLY", "CT_CHANNEL_FORWA
 /// The address is not trusted input: it only decides where a process dials. Whom it talks to
 /// is decided by the pinned peer keys, the grant check and the channel binding, all of which
 /// are fixed settings that no address can change.
-pub fn edge_settings(edge: &str, cert_hex: Option<&str>) -> Result<Vec<(String, String)>, String> {
+///
+/// The edge's channel broker and its relay are two ports: the relay is the broker's port plus
+/// one unless `relay` names another (the edge's own default, `CT_EDGE_CHANNEL_RELAY_LISTEN`
+/// overrides it). Both on one port is wrong: the relay leg would reach the broker and never pair.
+pub fn edge_settings(edge: &str, relay: Option<&str>, cert_hex: Option<&str>) -> Result<Vec<(String, String)>, String> {
     let edge = edge.trim();
     let ok_host = |h: &str| !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
     let Some((host, port)) = edge.rsplit_once(':') else { return Err(format!("the edge address '{edge}' is not host:port")) };
     if !ok_host(host) || port.parse::<u16>().map_or(true, |p| p == 0) {
         return Err(format!("the edge address '{edge}' is not host:port"));
     }
-    let mut v = vec![("CT_CHANNEL_BROKER".to_string(), edge.to_string()), ("CT_CHANNEL_RELAY".to_string(), edge.to_string())];
+    let relay = match relay {
+        Some(r) => hostport(r, "--relay")?,
+        None => format!("{host}:{}", port.parse::<u16>().ok().and_then(|p| p.checked_add(1)).ok_or_else(|| format!("the edge address '{edge}' has no port above it for the relay; name it with --relay"))?),
+    };
+    let mut v = vec![("CT_CHANNEL_BROKER".to_string(), edge.to_string()), ("CT_CHANNEL_RELAY".to_string(), relay)];
     if let Some(cert) = cert_hex {
         let cert: String = cert.split_whitespace().collect();
         if cert.is_empty() || !cert.len().is_multiple_of(2) || !cert.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -84,19 +92,21 @@ pub fn forward_setting(spec: &ChannelSpec, forwards: &[(String, u16)]) -> Result
 pub struct MachineOpts {
     pub edge: Option<String>,
     pub cert_file: Option<String>,
+    pub relay: Option<String>,
     pub listen: Option<String>,
     pub advertise: Option<String>,
 }
 
 impl MachineOpts {
     /// The text of these options for a help page.
-    pub const HELP: &'static str = "  --edge host:port         the edge this machine connects through (default: the CT_AGENT_EDGE variable)\n  --edge-cert-file <path>  the edge's certificate as hex text, so the connection to it is checked\n  --listen host:port       accept direct connections on this address (without it the machine uses the edge only)\n  --advertise host:port    the address others reach --listen at (default: the --listen address)";
+    pub const HELP: &'static str = "  --edge host:port         the edge this machine connects through (default: the CT_AGENT_EDGE variable)\n  --relay host:port        the edge's relay (default: the --edge port plus one)\n  --edge-cert-file <path>  the edge's certificate as hex text, so the connection to it is checked\n  --listen host:port       accept direct connections on this address (without it the machine uses the edge only)\n  --advertise host:port    the address others reach --listen at (default: the --listen address)";
 
     /// Take `arg` and its value if it is one of these options. `Ok(false)`: not one of them.
     pub fn take(&mut self, arg: &str, it: &mut std::slice::Iter<'_, String>) -> Result<bool, String> {
         let slot = match arg {
             "--edge" => &mut self.edge,
             "--edge-cert-file" => &mut self.cert_file,
+            "--relay" => &mut self.relay,
             "--listen" => &mut self.listen,
             "--advertise" => &mut self.advertise,
             _ => return Ok(false),
@@ -115,13 +125,21 @@ impl MachineOpts {
             m.push((k.to_string(), v));
         };
         let has = |m: &[(String, String)], k: &str| m.iter().any(|(n, _)| n == k);
+        // An earlier join kept the broker's address as the relay's too, which never pairs: mend it.
+        let of = |m: &[(String, String)], k: &str| m.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        if self.relay.is_none() && self.edge.is_none() && of(&machine, "CT_CHANNEL_BROKER").is_some() && of(&machine, "CT_CHANNEL_BROKER") == of(&machine, "CT_CHANNEL_RELAY") {
+            let broker = of(&machine, "CT_CHANNEL_BROKER").unwrap_or_default();
+            for (k, v) in edge_settings(&broker, None, None)? {
+                put(&mut machine, &k, v);
+            }
+        }
         let edge = self.edge.clone().or_else(|| std::env::var("CT_AGENT_EDGE").ok().filter(|v| !v.is_empty()).filter(|_| !has(&machine, "CT_CHANNEL_BROKER")));
         if let Some(edge) = edge {
             let cert = match &self.cert_file {
                 Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("the edge certificate file: {e}"))?),
                 None => None,
             };
-            for (k, v) in edge_settings(&edge, cert.as_deref())? {
+            for (k, v) in edge_settings(&edge, self.relay.as_deref(), cert.as_deref())? {
                 put(&mut machine, &k, v);
             }
         }
@@ -148,8 +166,8 @@ impl MachineOpts {
 pub fn path_words(machine: &[(String, String)]) -> String {
     let get = |k: &str| machine.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     match (get("CT_CHANNEL_LISTEN"), get("CT_CHANNEL_ADVERTISE")) {
-        (Some(l), Some(a)) => format!("through the edge {} and directly: listening on {l}, reachable at {a}", get("CT_CHANNEL_BROKER").unwrap_or("?")),
-        _ => format!("through the edge {} only (no --listen address, so no direct connections)", get("CT_CHANNEL_BROKER").unwrap_or("?")),
+        (Some(l), Some(a)) => format!("through the edge {} (relay {}) and directly: listening on {l}, reachable at {a}", get("CT_CHANNEL_BROKER").unwrap_or("?"), get("CT_CHANNEL_RELAY").unwrap_or("?")),
+        _ => format!("through the edge {} (relay {}) only (no --listen address, so no direct connections). If connections never pair, check the relay port with --relay", get("CT_CHANNEL_BROKER").unwrap_or("?"), get("CT_CHANNEL_RELAY").unwrap_or("?")),
     }
 }
 
@@ -334,15 +352,17 @@ mod tests {
 
     #[test]
     fn an_edge_address_becomes_broker_and_relay_and_a_certificate_is_checked() {
-        let v = edge_settings(" edge.example:7000 ", Some("ab CD\n01")).unwrap();
+        let v = edge_settings(" edge.example:7000 ", None, Some("ab CD\n01")).unwrap();
         assert_eq!(v[0], ("CT_CHANNEL_BROKER".to_string(), "edge.example:7000".to_string()));
-        assert_eq!(v[1].0, "CT_CHANNEL_RELAY");
+        assert_eq!(v[1], ("CT_CHANNEL_RELAY".to_string(), "edge.example:7001".to_string()), "the relay is the broker port plus one");
+        assert_eq!(edge_settings("e:7000", Some("r.example:9"), None).unwrap()[1].1, "r.example:9");
+        assert!(edge_settings("e:65535", None, None).is_err(), "no port above");
         assert_eq!(v[2], ("CT_CHANNEL_FRONT_DOOR_CERT".to_string(), "abcd01".to_string()));
         for bad in ["edge.example", "edge:0", "edge:99999", ":7000", "a b:1", "http://e:1"] {
-            assert!(edge_settings(bad, None).is_err(), "{bad}");
+            assert!(edge_settings(bad, None, None).is_err(), "{bad}");
         }
-        assert!(edge_settings("e:1", Some("xyz")).is_err());
-        assert!(edge_settings("e:1", Some("abc")).is_err());
+        assert!(edge_settings("e:1", None, Some("xyz")).is_err());
+        assert!(edge_settings("e:1", None, Some("abc")).is_err());
         for (k, _) in &v {
             assert!(MACHINE_SETTINGS.contains(&k.as_str()), "{k} is a machine setting");
         }
@@ -359,6 +379,15 @@ mod tests {
         let mut acc = s.clone();
         acc.side = Side::Accept;
         assert_eq!(forward_setting(&acc, &[("web".into(), 1)]).unwrap(), None, "the accepting side listens for nobody");
+    }
+
+    #[test]
+    fn a_join_of_the_earlier_kind_that_gave_broker_and_relay_one_port_is_mended() {
+        let stored = vec![("CT_CHANNEL_BROKER".to_string(), "e.example:4440".to_string()), ("CT_CHANNEL_RELAY".to_string(), "e.example:4440".to_string())];
+        let m = MachineOpts::default().settings(&stored).unwrap();
+        assert_eq!(get(&m, "CT_CHANNEL_RELAY"), Some("e.example:4441"));
+        let kept = vec![("CT_CHANNEL_BROKER".to_string(), "e.example:4440".to_string()), ("CT_CHANNEL_RELAY".to_string(), "e.example:5000".to_string())];
+        assert_eq!(get(&MachineOpts::default().settings(&kept).unwrap(), "CT_CHANNEL_RELAY"), Some("e.example:5000"), "a chosen relay stays");
     }
 
     #[test]

@@ -260,7 +260,7 @@ mod run_main {
             let kept = machine_settings(&stored, &opts(None)).unwrap();
             assert_eq!(get(&kept, "CT_CHANNEL_BROKER").as_deref(), Some("old.example:1"));
             let over = machine_settings(&stored, &opts(Some("new.example:2"))).unwrap();
-            assert_eq!((get(&over, "CT_CHANNEL_BROKER").as_deref(), get(&over, "CT_CHANNEL_RELAY").as_deref()), (Some("new.example:2"), Some("new.example:2")));
+            assert_eq!((get(&over, "CT_CHANNEL_BROKER").as_deref(), get(&over, "CT_CHANNEL_RELAY").as_deref()), (Some("new.example:2"), Some("new.example:3")));
             assert_eq!(over.iter().filter(|(k, _)| k == "CT_CHANNEL_BROKER").count(), 1);
             assert!(machine_settings(&stored, &opts(Some("not an address"))).is_err());
             let none = machine_settings(&[], &opts(None));

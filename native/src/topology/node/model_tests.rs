@@ -107,7 +107,7 @@ impl Runner for Machine {
             .running
             .iter()
             .filter(|(id, _)| mine.contains(id))
-            .map(|(id, (spec, at))| (*id, Live { logical: spec.logical.clone(), fingerprint: spec.fingerprint(), peers: spec.peers.clone(), started_at: *at, ready: true }))
+            .map(|(id, (spec, at))| (*id, Live { logical: spec.logical.clone(), fingerprint: spec.fingerprint(), peers: spec.peers.clone(), started_at: *at, ready: true, grant: spec.grant_digest(), ended: false }))
             .collect()
     }
     async fn start(&mut self, spec: &ChannelSpec, _lease_secs: u64, now: u64) -> Result<(), String> {

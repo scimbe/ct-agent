@@ -230,6 +230,8 @@ impl Runner for ProcRunner {
                         // A process that ended with its grant is held (not started again with the
                         // same spec) but is not an established connection.
                         ready: running && now.saturating_sub(h.started) >= self.ready_after,
+                        grant: h.spec.grant_digest(),
+                        ended: !running,
                     },
                 )
             })

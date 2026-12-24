@@ -78,7 +78,14 @@ pub struct ChannelSpec {
 }
 
 impl ChannelSpec {
-    /// A hash over everything that decides how the process runs; equal hashes mean the running
+    /// A hash of the grant (a secret of the process, read once when it starts).
+    pub fn grant_digest(&self) -> [u8; 32] {
+        Sha256::digest(&self.grant).into()
+    }
+
+    /// A hash over everything that decides how the process runs, except the grant: a new grant
+    /// for the same connection (every revision issues one) is no reason to end a connection that
+    /// works. The old grant carries the process to its end (see [`Live::ended`]). Equal hashes mean the running
     /// process needs no change.
     pub fn fingerprint(&self) -> [u8; 32] {
         let mut h = Sha256::new();
@@ -98,7 +105,6 @@ impl ChannelSpec {
             put(b"peer.noise", &p.noise);
             put(b"peer.mlkem", &p.mlkem);
         }
-        put(b"grant", &self.grant);
         put(b"grant_key", &self.grant_key);
         for (n, t) in &self.services {
             put(b"service.name", n.as_bytes());
@@ -133,6 +139,10 @@ pub struct Live {
     pub started_at: u64,
     /// It has run long enough to count as established.
     pub ready: bool,
+    /// Digest of the grant it was started with.
+    pub grant: [u8; 32],
+    /// The process has ended by itself (its grant ran out) and is only held.
+    pub ended: bool,
 }
 
 /// Why a process is stopped.
@@ -187,7 +197,10 @@ pub fn plan(desired: Option<&Desired>, live: &BTreeMap<ChannelId, Live>, now: u6
 
     for (id, l) in live {
         match desired.channels.get(id) {
-            Some(spec) if spec.fingerprint() == l.fingerprint => {}
+            // Same connection, same keys, same settings: it keeps its process, whatever grant the
+            // new revision carries. Only a process that ended with its grant is started again,
+            // and then with the grant of the verified state.
+            Some(spec) if spec.fingerprint() == l.fingerprint && !(l.ended && spec.grant_digest() != l.grant) => {}
             Some(_) => stops.push(Action::Stop(*id, Why::Changed)),
             None => {
                 let successor = desired.channels.values().find(|s| s.logical == l.logical && s.id != *id);
@@ -237,7 +250,32 @@ mod tests {
     }
 
     fn live_of(s: &ChannelSpec, started: u64, ready: bool) -> Live {
-        Live { logical: s.logical.clone(), fingerprint: s.fingerprint(), peers: s.peers.clone(), started_at: started, ready }
+        Live { logical: s.logical.clone(), fingerprint: s.fingerprint(), peers: s.peers.clone(), started_at: started, ready, grant: s.grant_digest(), ended: false }
+    }
+
+    /// Acceptance (D7): a revision that only brings a new grant for an unchanged connection
+    /// leaves its process alone. Only a process that ended with its grant is started again.
+    #[test]
+    fn a_new_grant_for_an_unchanged_connection_does_not_end_it() {
+        let old = spec(1, "a-b", pin(7));
+        let mut renewed = old.clone();
+        renewed.grant = vec![99, 99];
+        assert_ne!(old.grant_digest(), renewed.grant_digest());
+        assert_eq!(old.fingerprint(), renewed.fingerprint());
+        let live = BTreeMap::from([(old.id, live_of(&old, 0, true))]);
+        assert!(plan(Some(&desired(vec![renewed.clone()])), &live, 100, Overlap::default()).is_empty());
+        // A process that ended with the old grant is replaced once a new one is there ...
+        let mut ended = live_of(&old, 0, false);
+        ended.ended = true;
+        let live = BTreeMap::from([(old.id, ended.clone())]);
+        assert_eq!(plan(Some(&desired(vec![renewed])), &live, 100, Overlap::default()), vec![Action::Stop(old.id, Why::Changed)]);
+        // ... and not started again over and over with the very grant that ended it.
+        assert!(plan(Some(&desired(vec![old.clone()])), &live, 100, Overlap::default()).is_empty());
+        // Another peer key or setting under the same id still replaces it.
+        let mut other = old.clone();
+        other.settings = vec![("CT_CHANNEL_RELAY_ONLY".into(), "1".into())];
+        let live = BTreeMap::from([(old.id, live_of(&old, 0, true))]);
+        assert_eq!(plan(Some(&desired(vec![other])), &live, 100, Overlap::default()), vec![Action::Stop(old.id, Why::Changed)]);
     }
 
     #[test]
@@ -272,7 +310,7 @@ mod tests {
     fn the_same_id_with_other_content_is_stopped_then_started_in_the_next_round() {
         let old = spec(1, "a-b", pin(7));
         let mut new = old.clone();
-        new.grant = vec![99];
+        new.settings = vec![("CT_CHANNEL_RELAY_ONLY".into(), "1".into())];
         let d = desired(vec![new.clone()]);
         let live = BTreeMap::from([(old.id, live_of(&old, 0, true))]);
         let steps = plan(Some(&d), &live, 100, Overlap::default());
