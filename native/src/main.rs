@@ -124,6 +124,8 @@ USAGE:
     ct-agent ssh-config <hostname> [--user <name>] [--port <n>] [--ca <pem-file>] [--owner-key-file <file> | --owner-key <hex>]
                                 Print the ~/.ssh/config stanza that makes `ssh <hostname>` use it
     ct-agent ssh-owner show|init  On the agent host: print / create the SSH owner key
+    ct-agent topology <command>  Signed topologies (preview, not usable yet); see `ct-agent topology --help`
+    ct-agent node <command>      Run a machine of a signed topology (preview, not usable yet); see `ct-agent node --help`
 
 Every subcommand is configured entirely via CT_*/CT_AGENT_*/CT_CHANNEL_* environment
 variables, not flags -- see docs.bunsenbrenner.org for the full reference per command.
@@ -594,6 +596,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Some("expose") => Some(ct_agent::wrap::cli::expose_command(&argv[1..]).await),
             Some("wrap") => Some(ct_agent::wrap::cli::wrap_command(&argv[1..]).await),
             Some("release-manifest") => Some(ct_agent::wrap::release::command(&argv[1..])),
+            _ => None,
+        };
+        if let Some(code) = code {
+            std::process::exit(code);
+        }
+    }
+
+    // Signed topologies (preview, scaffold): `topology` and `node`. Each answers for itself --
+    // the command table lives in `ct_agent::topology`, so no later package edits this file.
+    {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        let code = match argv.first().map(String::as_str) {
+            Some("topology") => Some(ct_agent::topology::topology_command(&argv[1..]).await),
+            Some("node") => Some(ct_agent::topology::node_command(&argv[1..]).await),
             _ => None,
         };
         if let Some(code) = code {
