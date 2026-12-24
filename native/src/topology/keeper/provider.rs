@@ -92,6 +92,9 @@ pub trait Provider {
     async fn put_revision(&self, id: &[u8; 32], bundle: &[u8], grant_key: &[u8; 32], proofs: &[([u8; 32], [u8; 32])], issuer: &HybridSigningKey) -> PResult<Accepted>;
     async fn put_lease(&self, id: &[u8; 32], lease: &[u8], delegation: &[u8], renewal: Option<&[u8]>) -> PResult<u64>;
     async fn put_checkpoint(&self, id: &[u8; 32], checkpoint: &[u8], owner: &HybridSigningKey) -> PResult<()>;
+    /// The owner's checkpoint the provider stores, as a reader at epoch `epoch` is given it by the
+    /// chain route (none when there is none). What comes back proves nothing until it is checked.
+    async fn stored_checkpoint(&self, id: &[u8; 32], epoch: u64, key: &HybridSigningKey) -> PResult<Option<Vec<u8>>>;
     async fn post_invites(&self, id: &[u8; 32], tags: &[[u8; 32]], valid_secs: u64, key: &HybridSigningKey) -> PResult<usize>;
     async fn claims(&self, id: &[u8; 32], after: i64, key: &HybridSigningKey) -> PResult<Vec<(i64, Vec<u8>)>>;
     async fn ack_claims(&self, id: &[u8; 32], upto: i64, key: &HybridSigningKey) -> PResult<()>;
@@ -203,6 +206,26 @@ impl Provider for Http {
         let req = Request::json(Method::Put, format!("/topology/v2/{}/checkpoint", encode(id)), &body).map_err(|e| PErr::Bad(e.to_string()))?;
         self.client.send(self.signed(owner, "PUT", req)).await.map_err(map)?;
         Ok(())
+    }
+
+    async fn stored_checkpoint(&self, id: &[u8; 32], epoch: u64, key: &HybridSigningKey) -> PResult<Option<Vec<u8>>> {
+        #[derive(Deserialize)]
+        struct I {
+            kind: String,
+            bytes: String,
+        }
+        #[derive(Deserialize)]
+        struct Ch {
+            items: Vec<I>,
+        }
+        let mut req = Request::get(format!("/topology/v2/{}/chain?after=0&epoch={epoch}", encode(id)));
+        req.max_body = crate::topology::client::MAX_BODY_CEILING;
+        let r = self.client.send(self.signed(key, "GET", req)).await.map_err(map)?;
+        let ch: Ch = r.json().map_err(map)?;
+        match ch.items.into_iter().find(|i| i.kind == "checkpoint") {
+            Some(i) => Ok(Some(decode(&i.bytes).ok_or_else(|| PErr::Bad("checkpoint is not hex".into()))?)),
+            None => Ok(None),
+        }
     }
 
     async fn post_invites(&self, id: &[u8; 32], tags: &[[u8; 32]], valid_secs: u64, key: &HybridSigningKey) -> PResult<usize> {

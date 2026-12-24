@@ -719,6 +719,9 @@ impl Provider for Lying<'_> {
     async fn put_checkpoint(&self, i: &[u8; 32], c: &[u8], o: &HybridSigningKey) -> Result<(), PErr> {
         self.inner.put_checkpoint(i, c, o).await
     }
+    async fn stored_checkpoint(&self, i: &[u8; 32], e: u64, k: &HybridSigningKey) -> Result<Option<Vec<u8>>, PErr> {
+        self.inner.stored_checkpoint(i, e, k).await
+    }
     async fn post_invites(&self, i: &[u8; 32], t: &[[u8; 32]], v: u64, k: &HybridSigningKey) -> Result<usize, PErr> {
         self.inner.post_invites(i, t, v, k).await
     }
@@ -993,46 +996,60 @@ async fn the_clock_is_also_held_against_what_was_signed_and_against_the_monotoni
     assert_eq!(fx.state().lease_issued, 1, "no proof was signed");
 }
 
+async fn restored(fx: &Fx, file: &[u8]) -> (tempfile::TempDir, Store) {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::at(root.path().join("keys"));
+    backup::restore(&store, SCOPE, file, PASS, now_secs()).unwrap();
+    let _ = fx;
+    (root, store)
+}
+
 #[tokio::test]
 async fn recovery_never_takes_the_epoch_from_the_unsigned_head() {
     let fx = Fx::init().await;
     fx.first_revision().await;
     admit_direct(&fx, &node(10), "a").await;
     fx.backup().await;
-    let root2 = tempfile::tempdir().unwrap();
-    let store2 = Store::at(root2.path().join("keys"));
     let file = std::fs::read(fx.bak()).unwrap();
-    backup::restore(&store2, SCOPE, &file, PASS, now_secs()).unwrap();
-    let before = State::load(&Ctx::new(&store2, SCOPE, &fx.http).dir()).unwrap().epoch;
-    // The server says it holds an epoch of 2^62. Nothing signed by the owner says so.
+    let (_r, store2) = restored(&fx, &file).await;
+    let before = State::load(&Ctx::new(&store2, SCOPE, &fx.http).dir()).unwrap();
+    // The server says it holds an epoch of 2^62. Nothing the owner signed says so: refused,
+    // nothing signed, the recovery stays where it was.
     let liar = Lying { inner: &fx.http, mode: 3 };
     let ctx = Ctx::new(&store2, SCOPE, &liar);
-    // The signing that follows the checkpoint reads the same head and stops (it is not the
-    // keeper's own); what matters is the checkpoint that was sent.
-    let _ = finish_recovery(&ctx, false).await;
+    let e = finish_recovery(&ctx, true).await.unwrap_err().to_string();
+    assert!(e.contains("not proven") && e.contains("Nothing was signed"), "{e}");
     let after = State::load(&ctx.dir()).unwrap();
-    assert_eq!(after.epoch, before + 1, "the backup's epoch plus one, not what the server said");
-    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, before + 1);
+    assert!(after.epoch == before.epoch && after.recovered && after.checkpoint.is_none());
+    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, before.epoch, "the server's epoch did not move");
+    // Without a lie the same recovery signs the backup's epoch plus one.
+    finish_recovery(&Ctx::new(&store2, SCOPE, &fx.http), false).await.unwrap();
+    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, before.epoch + 1);
 }
 
 #[tokio::test]
-async fn a_server_that_holds_a_higher_epoch_refuses_the_checkpoint_and_the_owner_is_told() {
+async fn a_higher_epoch_is_accepted_only_with_the_owners_own_checkpoint_as_proof() {
     let fx = Fx::init().await;
     fx.first_revision().await;
     fx.backup().await;
-    // Another keeper took over: the server really holds epoch 2 (a recovery done elsewhere).
-    let root2 = tempfile::tempdir().unwrap();
-    let store2 = Store::at(root2.path().join("keys"));
     let file = std::fs::read(fx.bak()).unwrap();
-    backup::restore(&store2, SCOPE, &file, PASS, now_secs()).unwrap();
+    // Another keeper (same owner key, from the same backup) takes over meanwhile: epoch rises.
+    let (_r2, store2) = restored(&fx, &file).await;
     finish_recovery(&Ctx::new(&store2, SCOPE, &fx.http), false).await.unwrap();
-    // The first machine is restored from the same old backup and tries to take over as well.
-    let root3 = tempfile::tempdir().unwrap();
-    let store3 = Store::at(root3.path().join("keys"));
-    backup::restore(&store3, SCOPE, &file, PASS, now_secs()).unwrap();
-    let e = finish_recovery(&Ctx::new(&store3, SCOPE, &fx.http), true).await.unwrap_err().to_string();
-    assert!(e.contains("refused the checkpoint") && e.contains("higher epoch"), "{e}");
-    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, 2, "the server's state did not move");
+    let held = fx.http.head(&fx.id).await.unwrap().epoch;
+    // The old backup recovers now: the server shows the checkpoint, the keeper checks its own
+    // signature on it and continues above it.
+    let (_r3, store3) = restored(&fx, &file).await;
+    let e = finish_recovery(&Ctx::new(&store3, SCOPE, &fx.http), false).await.unwrap_err().to_string();
+    assert!(e.contains("would be given up"), "{e}");
+    finish_recovery(&Ctx::new(&store3, SCOPE, &fx.http), true).await.unwrap();
+    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, held + 1);
+    assert_eq!(State::load(&Ctx::new(&store3, SCOPE, &fx.http).dir()).unwrap().epoch, held + 1);
+    // A provider that names a number above the proof it can show is refused all the same.
+    let (_r4, store4) = restored(&fx, &file).await;
+    let liar = Lying { inner: &fx.http, mode: 3 };
+    let e = finish_recovery(&Ctx::new(&store4, SCOPE, &liar), true).await.unwrap_err().to_string();
+    assert!(e.contains("is not proven") && e.contains("epoch"), "{e}");
 }
 
 #[tokio::test]
@@ -1115,6 +1132,7 @@ async fn the_owner_key_can_be_kept_apart_and_daily_work_needs_no_it() {
     let apart = Store::at(medium.path().join("owner"));
     let said = export_owner_key(&fx.store, SCOPE, &apart, true).unwrap();
     assert!(said.contains("read back") && said.contains("removed from this machine"), "{said}");
+    assert!(said.contains("nobody can repair or recover") && owner_key_where(&fx.store, SCOPE).contains("nobody can repair or recover"));
     assert!(owner_key_where(&fx.store, SCOPE).contains("kept apart"));
     // A second export never overwrites what is there.
     assert!(export_owner_key(&fx.store, SCOPE, &apart, false).is_err());
@@ -1237,4 +1255,31 @@ async fn the_freshness_lease_can_be_set_at_init_and_changed_by_a_plan_and_is_sho
     assert_eq!(approve(&ctx, &d2).await.unwrap(), 2);
     assert_eq!(State::load(&ctx.dir()).unwrap().lease_secs, 3600);
     assert!(plan_topology_with(&ctx, TOPO, Some(0)).await.is_err());
+}
+
+#[tokio::test]
+async fn the_grant_lifetime_can_be_set_at_init_and_changed_by_a_plan_and_the_keeper_renews_at_a_third() {
+    let cp = start_cp().await;
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::at(root.path().join("keys"));
+    let http = Http::new(&cp.url).unwrap();
+    let ctx = Ctx::new(&store, SCOPE, &http);
+    for bad in [0u64, 59, 365 * 86_400 + 1] {
+        let e = init_full(&ctx, &cp.url, TOPO, &jwt("user-1"), None, Some(bad)).await.unwrap_err().to_string();
+        assert!(e.contains("60 seconds to 365 days"), "{e}");
+        assert!(!State::exists(&ctx.dir()));
+    }
+    init_full(&ctx, &cp.url, TOPO, &jwt("user-1"), None, Some(120)).await.unwrap();
+    let s = State::load(&ctx.dir()).unwrap();
+    assert_eq!(s.admission_secs, 120);
+    let d = s.plans[0].digest.clone();
+    let (_, screen) = approval_screen(&ctx, &d).unwrap();
+    assert!(screen.contains("grants valid 2 minutes"), "{screen}");
+    backup::make(&ctx, &root.path().join("b.ctbk"), &backup::Secret::Own(PASS.to_string())).await.unwrap();
+    approve(&ctx, &d).await.unwrap();
+    let (d2, text) = plan_topology_full(&ctx, TOPO, None, Some(3600)).await.unwrap();
+    assert!(text.contains("the grant lifetime changes from 2 minutes to 1 hour"), "{text}");
+    assert_eq!(approve(&ctx, &d2).await.unwrap(), 2);
+    assert_eq!(State::load(&ctx.dir()).unwrap().admission_secs, 3600);
+    assert!(plan_topology_full(&ctx, TOPO, None, Some(5)).await.is_err());
 }

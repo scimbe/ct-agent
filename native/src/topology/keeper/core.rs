@@ -226,8 +226,26 @@ pub fn check_lease_secs(n: u64) -> KResult<u64> {
     }
 }
 
+/// The grant lifetime a topology may have: 60 seconds to 365 days (the keeper's own bounds).
+pub fn check_grant_secs(n: u64) -> KResult<u64> {
+    if (60..=365 * 24 * 3600).contains(&n) {
+        Ok(n)
+    } else {
+        msg("the grant lifetime is 60 seconds to 365 days (31536000 seconds)")
+    }
+}
+
 /// As [`init`], with the freshness lease the first revision starts with (default one day).
 pub async fn init_with<P: Provider>(ctx: &Ctx<'_, P>, cp_url: &str, topology_json: &str, login: &str, lease_secs: Option<u64>) -> KResult<[u8; 32]> {
+    init_full(ctx, cp_url, topology_json, login, lease_secs, None).await
+}
+
+/// As [`init_with`], also with the grant lifetime (default 30 days).
+pub async fn init_full<P: Provider>(ctx: &Ctx<'_, P>, cp_url: &str, topology_json: &str, login: &str, lease_secs: Option<u64>, grant_secs: Option<u64>) -> KResult<[u8; 32]> {
+    let admission_secs = match grant_secs {
+        Some(n) => check_grant_secs(n)?,
+        None => DEFAULT_ADMISSION_SECS,
+    };
     let lease_secs = match lease_secs {
         Some(n) => check_lease_secs(n)?,
         None => DEFAULT_LEASE_SECS,
@@ -265,7 +283,7 @@ pub async fn init_with<P: Provider>(ctx: &Ctx<'_, P>, cp_url: &str, topology_jso
         claim_x25519: encode(&cx),
         claim_mlkem_seed: encode(&seed[..]),
         lease_secs,
-        admission_secs: DEFAULT_ADMISSION_SECS,
+        admission_secs,
         topology_json: String::new(),
         ..Default::default()
     };
@@ -319,11 +337,19 @@ pub async fn plan_topology<P: Provider>(ctx: &Ctx<'_, P>, topology_json: &str) -
 
 /// As [`plan_topology`]; `lease_secs` sets the freshness lease from this revision on.
 pub async fn plan_topology_with<P: Provider>(ctx: &Ctx<'_, P>, topology_json: &str, lease_secs: Option<u64>) -> KResult<(String, String)> {
+    plan_topology_full(ctx, topology_json, lease_secs, None).await
+}
+
+/// As [`plan_topology_with`]; `grant_secs` sets the grant lifetime from this revision on.
+pub async fn plan_topology_full<P: Provider>(ctx: &Ctx<'_, P>, topology_json: &str, lease_secs: Option<u64>, grant_secs: Option<u64>) -> KResult<(String, String)> {
     let _l = ctx.lock()?;
     let mut s = State::load(&ctx.dir())?;
     let mut plan = base_plan(&s, PlanKind::Edit);
     if let Some(n) = lease_secs {
         plan.lease_secs = check_lease_secs(n)?;
+    }
+    if let Some(n) = grant_secs {
+        plan.admission_secs = check_grant_secs(n)?;
     }
     plan.topology_json = topology_json.to_string();
     ct_topology::file::parse_json(topology_json).map_err(|e| KErr::Msg(format!("the topology does not parse: {e}")))?;
@@ -978,10 +1004,22 @@ pub async fn finish_recovery<P: Provider>(ctx: &Ctx<'_, P>, accept_loss: bool) -
         let st = chain_state(&s, ctx.now)?;
         // The new epoch comes from what this keeper knows: its own epoch (the backup's) and the
         // highest checkpoint it signed. What the server's unsigned `head` says is not taken: an
-        // epoch rises only by a checkpoint the owner signed, and a number the server names could
-        // be made up. If the server holds a higher epoch it refuses this checkpoint below.
-        let epoch = s.epoch.max(s.highest_checkpoint.unwrap_or(0)) + 1;
-        let mut signer = CheckpointSigner::new(Some(s.highest_checkpoint.unwrap_or(0).max(s.epoch.saturating_sub(1))));
+        // epoch rises only by a checkpoint the owner signed. If the server names a higher epoch,
+        // it must show the owner's own signed checkpoint for it (the chain route); this keeper
+        // checks its own signature on it and continues above it. A number without that proof stops
+        // the recovery before anything is signed.
+        let mut known = s.epoch.max(s.highest_checkpoint.unwrap_or(0));
+        if held.epoch > known {
+            let stored = ctx.p.stored_checkpoint(&id.0, known, &owner).await?;
+            let proven = stored.and_then(|b| CheckpointBundle::decode(&b).ok()).and_then(|b| ct_topology::revision::apply_checkpoint_with(&st, &b, ctx.now, u64::MAX).ok().map(|_| b.checkpoint.body.epoch));
+            match proven {
+                Some(e) if e >= held.epoch => known = known.max(e),
+                Some(e) => return msg(format!("the provider says it holds epoch {} but the newest checkpoint it can show with your signature is epoch {e}: the number is not proven. Nothing was signed", held.epoch)),
+                None => return msg(format!("the provider says it holds epoch {} but shows no checkpoint signed with your owner key for it: the number is not proven. Nothing was signed", held.epoch)),
+            }
+        }
+        let epoch = known + 1;
+        let mut signer = CheckpointSigner::new(Some(known));
         let body = CheckpointBody {
             meta: Meta::current(),
             topology: id,
@@ -1056,10 +1094,13 @@ pub fn status_line(dir: &Path) -> KResult<String> {
 }
 
 /// Where the owner key is, in words: on this machine next to the daily keys, or kept apart.
+/// Said wherever the owner key is kept apart.
+pub const OWNER_APART_WARNING: &str = "If that place is lost and a daily key is stolen, nobody can repair or recover this topology: only the owner key can. Keep it on a medium you will still have, and a second copy of it elsewhere.";
+
 pub fn owner_key_where(keys: &Store, scope: &str) -> String {
     match keys.exists(scope, Role::Owner) {
         Ok(true) => "owner key: ON THIS MACHINE next to the daily keys (and in every backup made here); `topology keeper owner-key export --to <dir> --remove-local` keeps it apart".into(),
-        Ok(false) => "owner key: not on this machine (kept apart); the steps that need it take --owner-keys-dir <dir>".into(),
+        Ok(false) => format!("owner key: not on this machine (kept apart); the steps that need it take --owner-keys-dir <dir>. {OWNER_APART_WARNING}"),
         Err(e) => format!("owner key: cannot be looked at ({e})"),
     }
 }
@@ -1077,7 +1118,7 @@ pub fn export_owner_key(keys: &Store, scope: &str, to: &Store, remove_local: boo
     let local = keys.path(scope, Role::Owner)?;
     if remove_local {
         std::fs::remove_file(&local).map_err(|e| KErr::Msg(format!("{}: {e}", local.display())))?;
-        Ok("the owner key was written to the other place, read back and found equal, and removed from this machine. Back up that place; a backup made here no longer holds the key.".into())
+        Ok(format!("the owner key was written to the other place, read back and found equal, and removed from this machine. A backup made here no longer holds the key. {OWNER_APART_WARNING}"))
     } else {
         Ok("the owner key was written to the other place and read back: it is equal. It is still on this machine too; run again with --remove-local to remove it here.".into())
     }
