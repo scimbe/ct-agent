@@ -11,8 +11,6 @@
 
 use std::path::Path;
 
-use ct_common::ctwrap::mesh::{encode_key_file, MeshPqPeer};
-use ct_common::ctwrap::mlkem::{MlKemKeypair, MlKemPublicKey};
 use ct_topology::compile::{child_settings, Role};
 
 use super::reconcile::{ChannelSpec, Side};
@@ -275,22 +273,8 @@ pub fn child_env(spec: &ChannelSpec, lease_secs: u64, cp_url: &str, machine: &[(
     out
 }
 
-/// Write the node's ML-KEM key in the format of `CT_MESH_PQ_KEY` (0600, replaced atomically).
-pub fn write_mesh_key(path: &Path, seed: &[u8; 64]) -> std::io::Result<()> {
-    let text = encode_key_file(&MlKemKeypair::from_seed(seed)).map_err(|e| std::io::Error::other(e.0))?;
-    crate::secret_file::write_private(path, text.as_bytes())
-}
-
-/// Write the `CT_MESH_PQ_PEERS` file of one channel: one descriptor per peer.
-pub fn write_peers<'a>(path: &Path, peers: impl Iterator<Item = ([u8; 32], &'a [u8])>) -> std::io::Result<()> {
-    let mut text = String::new();
-    for (noise, mlkem) in peers {
-        let mlkem = MlKemPublicKey::from_bytes(mlkem).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "a peer's ML-KEM key is not valid"))?;
-        text.push_str(&MeshPqPeer { noise, mlkem }.encode());
-        text.push('\n');
-    }
-    crate::secret_file::write_private(path, text.as_bytes())
-}
+// The two files of the mesh-pq profile are written where that profile's cryptography already is.
+pub use crate::mesh_pq::{write_mesh_key, write_peers};
 
 #[cfg(test)]
 mod tests {
