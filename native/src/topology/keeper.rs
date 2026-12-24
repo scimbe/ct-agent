@@ -6,6 +6,15 @@
 
 use super::{not_available, Group, Spec};
 
+pub mod backup;
+pub mod build;
+pub mod core;
+pub mod diff;
+pub mod provider;
+pub mod state;
+#[cfg(test)]
+mod tests;
+
 /// The commands this module answers for.
 pub const COMMANDS: &[Spec] = &[
     Spec { group: Group::Topology, name: "init", summary: "Create the keeper keys and a topology", available: false },

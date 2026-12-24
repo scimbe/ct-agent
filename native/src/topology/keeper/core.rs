@@ -1,0 +1,855 @@
+//! The keeper's operations. Each takes the lock of its scope, loads the state, and ends by
+//! saving it; every step that signs follows the same order (ADR-0029 D17):
+//!
+//! 1. the plan is stored (what a person looks at),
+//! 2. the revision is built, checked like a reader checks it, and stored as `pending`
+//!    (**together with the sealed slices**, which cannot be sealed again to the same bytes),
+//! 3. only then does a byte leave the machine: staging, the revision, the freshness proof,
+//! 4. the state records the revision as the head and clears `pending`.
+//!
+//! A crash anywhere leaves `pending` or the head: the same command sends the stored bytes again
+//! or notices that the provider holds them. No path signs a second revision under one number:
+//! the numbers ever signed are in `signed`, and a number whose `pending` is cleared without the
+//! head moving cannot happen.
+
+use std::path::{Path, PathBuf};
+
+use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
+use ct_common::ctwrap::mlkem::MlKemKeypair;
+use ct_common::hex::{decode, decode_32, encode};
+use ct_topology::codec::Meta;
+use ct_topology::genesis::{Delegation, Genesis, KeyRole, SignedDelegation};
+use ct_topology::lease::{verify_lease, Lease, SignedLease};
+use ct_topology::revision::{Bundle, CheckpointBody, CheckpointBundle, CheckpointSigner};
+use ct_topology::seal::{open, unverified_header, Context, Kind, RecipientSecret};
+use ed25519_dalek::SigningKey;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use zeroize::Zeroizing;
+
+use super::build::{self, chain_state, topology_id, Keys};
+use super::diff::{difference, old_lines, plan_digest, render, signed_matches_shown, Difference};
+use super::provider::{PErr, Provider};
+use super::state::{key_of, now_secs, take_lock, Awaiting, Code, Hist, Pending, PlanData, PlanKind, Repair, Slot, State, StateError, StoredPlan};
+use crate::topology::keys::{KeyError, Role, Store};
+use crate::topology::messages::{claim_mac, claim_seal_secret, key_fingerprint, ticket_tag, Claim, Invitation, Via};
+
+/// One year, the lifetime of the delegations the owner signs.
+pub const DELEGATION_SECS: u64 = 365 * 24 * 3600;
+pub const DEFAULT_LEASE_SECS: u64 = 24 * 3600;
+pub const DEFAULT_ADMISSION_SECS: u64 = 30 * 24 * 3600;
+pub const CODE_VALID_SECS: u64 = 24 * 3600;
+
+#[derive(Debug)]
+pub enum KErr {
+    Msg(String),
+    Provider(PErr),
+    State(StateError),
+    Key(KeyError),
+    Crash,
+}
+
+impl std::fmt::Display for KErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KErr::Msg(m) => f.write_str(m),
+            KErr::Provider(e) => write!(f, "{e}"),
+            KErr::State(e) => write!(f, "{e}"),
+            KErr::Key(e) => write!(f, "{e}"),
+            KErr::Crash => f.write_str("crash (test)"),
+        }
+    }
+}
+
+impl std::error::Error for KErr {}
+
+impl From<PErr> for KErr {
+    fn from(e: PErr) -> Self {
+        if matches!(e, PErr::Crash) {
+            KErr::Crash
+        } else {
+            KErr::Provider(e)
+        }
+    }
+}
+impl From<StateError> for KErr {
+    fn from(e: StateError) -> Self {
+        KErr::State(e)
+    }
+}
+impl From<KeyError> for KErr {
+    fn from(e: KeyError) -> Self {
+        KErr::Key(e)
+    }
+}
+impl From<build::BuildError> for KErr {
+    fn from(e: build::BuildError) -> Self {
+        KErr::Msg(e.0)
+    }
+}
+
+pub type KResult<T> = Result<T, KErr>;
+
+fn msg<T>(m: impl Into<String>) -> KResult<T> {
+    Err(KErr::Msg(m.into()))
+}
+
+pub struct Ctx<'a, P: Provider> {
+    pub keys: &'a Store,
+    pub scope: String,
+    pub p: &'a P,
+    pub now: u64,
+    /// Tests: the name of the step after which the process "dies".
+    pub crash_at: Option<&'static str>,
+}
+
+impl<'a, P: Provider> Ctx<'a, P> {
+    pub fn new(keys: &'a Store, scope: &str, p: &'a P) -> Self {
+        Ctx { keys, scope: scope.to_string(), p, now: now_secs(), crash_at: None }
+    }
+    pub fn dir(&self) -> PathBuf {
+        self.keys.root().join(&self.scope)
+    }
+    fn crash(&self, at: &'static str) -> KResult<()> {
+        if self.crash_at == Some(at) {
+            return Err(KErr::Crash);
+        }
+        Ok(())
+    }
+    fn lock(&self) -> KResult<super::state::Lock> {
+        Ok(take_lock(&self.dir(), std::time::Duration::from_secs(5))?)
+    }
+    fn hybrid(&self, role: Role) -> KResult<HybridSigningKey> {
+        let k = self.keys.load::<64>(&self.scope, role)?;
+        Ok(HybridSigningKey::from_secret_bytes(k.expose()))
+    }
+    fn issuer(&self) -> KResult<HybridSigningKey> {
+        self.hybrid(Role::Issuer)
+    }
+    /// The owner key. Loaded by init, rebind, recovery, retire/erase and keep only.
+    fn owner(&self) -> KResult<HybridSigningKey> {
+        self.hybrid(Role::Owner)
+    }
+    fn grant(&self) -> KResult<SigningKey> {
+        let k = self.keys.load::<32>(&self.scope, Role::Grant)?;
+        Ok(SigningKey::from_bytes(k.expose()))
+    }
+}
+
+fn rnd32() -> [u8; 32] {
+    let mut b = [0u8; 32];
+    OsRng.fill_bytes(&mut b);
+    b
+}
+
+fn delegation(owner: &HybridSigningKey, id: ct_topology::genesis::TopologyId, role: KeyRole, key: &HybridSigningKey, epoch: u64, now: u64) -> SignedDelegation {
+    SignedDelegation::sign(owner, Delegation { meta: Meta::current(), topology: id, role, key: key.public().clone(), epoch, not_after: now + DELEGATION_SECS }, rnd32())
+}
+
+pub fn hash_of_difference(d: &Difference) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"ct-agent topology shown v1");
+    for (tag, set) in [(1u8, &d.gained_keys), (2u8, &d.lost_keys)] {
+        h.update([tag]);
+        for k in set {
+            h.update(k.0);
+            h.update(k.1);
+            h.update([k.2]);
+            h.update(k.3);
+        }
+    }
+    h.update([3u8]);
+    for r in &d.newly_revoked {
+        h.update(r.as_bytes());
+    }
+    encode(&h.finalize())
+}
+
+// ---- init -------------------------------------------------------------------------------
+
+/// Make the four keys, the genesis and the state; register the genesis. The owner key signs the
+/// genesis registration and the two delegations and is not needed again until a rebind, a
+/// recovery, a retirement or a deletion.
+pub async fn init<P: Provider>(ctx: &Ctx<'_, P>, cp_url: &str, topology_json: &str, login: &str) -> KResult<[u8; 32]> {
+    let dir = ctx.dir();
+    let _l = ctx.lock()?;
+    if State::exists(&dir) {
+        return msg("this scope has a keeper already; nothing was changed");
+    }
+    ct_topology::file::parse_json(topology_json).map_err(|e| KErr::Msg(format!("the topology does not parse: {e}")))?;
+    let owner = HybridSigningKey::from_secret_bytes(ctx.keys.create::<64>(&ctx.scope, Role::Owner)?.expose());
+    let issuer = HybridSigningKey::from_secret_bytes(ctx.keys.create::<64>(&ctx.scope, Role::Issuer)?.expose());
+    let lease = HybridSigningKey::from_secret_bytes(ctx.keys.create::<64>(&ctx.scope, Role::Lease)?.expose());
+    let _grant = ctx.keys.create::<32>(&ctx.scope, Role::Grant)?;
+    let genesis = Genesis::new(owner.public().clone(), rnd32());
+    let id = genesis.id();
+    let mut cx = [0u8; 32];
+    let mut seed = Zeroizing::new([0u8; 64]);
+    OsRng.fill_bytes(&mut cx);
+    OsRng.fill_bytes(&mut seed[..]);
+    let claim_pub = MlKemKeypair::from_seed(&seed);
+    let _ = claim_pub;
+    let idel = delegation(&owner, id, KeyRole::Issuer, &issuer, 1, ctx.now);
+    let ldel = delegation(&owner, id, KeyRole::Lease, &lease, 1, ctx.now);
+    let mut s = State {
+        format: super::state::FORMAT,
+        name: scope_name(&ctx.scope),
+        cp_url: cp_url.to_string(),
+        topology: encode(&id.0),
+        genesis: encode(&genesis.encode()),
+        epoch: 1,
+        issuer_delegation: encode(&idel.encode()),
+        lease_delegation: encode(&ldel.encode()),
+        naming_secret: encode(&rnd32()),
+        claim_x25519: encode(&cx),
+        claim_mlkem_seed: encode(&seed[..]),
+        lease_secs: DEFAULT_LEASE_SECS,
+        admission_secs: DEFAULT_ADMISSION_SECS,
+        topology_json: String::new(),
+        ..Default::default()
+    };
+    // The first plan is stored with the state: the topology, no machines yet.
+    s.plans.push(first_plan(&s, topology_json, ctx.now)?);
+    s.save(&dir)?;
+    ctx.crash("init_saved")?;
+    ctx.p.create(&genesis.encode(), &owner, login).await?;
+    s.registered = true;
+    s.save(&dir)?;
+    Ok(id.0)
+}
+
+fn scope_name(scope: &str) -> String {
+    scope.to_string()
+}
+
+fn first_plan(s: &State, topology_json: &str, now: u64) -> KResult<StoredPlan> {
+    let plan = PlanData { kind: PlanKind::Edit, topology_json: topology_json.to_string(), slots: vec![], revoked: vec![], lease_secs: s.lease_secs, admission_secs: s.admission_secs, repairs: vec![] };
+    let d = difference(s, &plan, now)?;
+    Ok(StoredPlan { digest: encode(&plan_digest(1, "", &plan)), shown: hash_of_difference(&d), number: 1, prev: String::new(), plan })
+}
+
+// ---- plan -------------------------------------------------------------------------------
+
+fn base_plan(s: &State, kind: PlanKind) -> PlanData {
+    PlanData { kind, topology_json: s.topology_json.clone(), slots: s.slots.clone(), revoked: s.revoked.clone(), lease_secs: s.lease_secs, admission_secs: s.admission_secs, repairs: vec![] }
+}
+
+/// Store a plan and show what it would do. The text is computed from the keeper's verified chain.
+pub fn store_plan(s: &mut State, plan: PlanData, now: u64) -> KResult<(String, String)> {
+    let d = difference(s, &plan, now)?;
+    let number = s.number + 1;
+    let digest = encode(&plan_digest(number, &s.head, &plan));
+    let text = render(&d, number, &decode_32(&digest).unwrap());
+    s.plans.retain(|p| p.digest != digest && p.number == number);
+    s.plans.push(StoredPlan { digest: digest.clone(), shown: hash_of_difference(&d), number, prev: s.head.clone(), plan });
+    if s.plans.len() > 16 {
+        s.plans.remove(0);
+    }
+    Ok((digest, text))
+}
+
+pub async fn plan_topology<P: Provider>(ctx: &Ctx<'_, P>, topology_json: &str) -> KResult<(String, String)> {
+    let _l = ctx.lock()?;
+    let mut s = State::load(&ctx.dir())?;
+    let mut plan = base_plan(&s, PlanKind::Edit);
+    plan.topology_json = topology_json.to_string();
+    ct_topology::file::parse_json(topology_json).map_err(|e| KErr::Msg(format!("the topology does not parse: {e}")))?;
+    let r = store_plan(&mut s, plan, ctx.now)?;
+    s.save(&ctx.dir())?;
+    Ok(r)
+}
+
+/// Return to the content of an earlier revision, as a new one. Shown and approved like any plan.
+pub async fn plan_rollback<P: Provider>(ctx: &Ctx<'_, P>, to: u64) -> KResult<(String, String)> {
+    let _l = ctx.lock()?;
+    let mut s = State::load(&ctx.dir())?;
+    let h = s.history.iter().find(|h| h.number == to).cloned().ok_or_else(|| KErr::Msg(format!("no record of revision {to}")))?;
+    let mut plan = base_plan(&s, PlanKind::Rollback);
+    plan.topology_json = h.topology_json;
+    plan.lease_secs = h.lease_secs;
+    let r = store_plan(&mut s, plan, ctx.now)?;
+    s.save(&ctx.dir())?;
+    Ok(r)
+}
+
+/// Everyone out, every key revoked, nothing admitted: the topology stops working for all.
+pub async fn plan_retire<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<(String, String)> {
+    let _l = ctx.lock()?;
+    let mut s = State::load(&ctx.dir())?;
+    let mut plan = base_plan(&s, PlanKind::Retire);
+    let mut rev: std::collections::BTreeSet<String> = plan.revoked.iter().cloned().collect();
+    rev.extend(plan.slots.iter().map(|x| x.holder.clone()));
+    plan.revoked = rev.into_iter().collect();
+    plan.slots.clear();
+    let r = store_plan(&mut s, plan, ctx.now)?;
+    s.save(&ctx.dir())?;
+    Ok(r)
+}
+
+// ---- approve / sign / publish -------------------------------------------------------------
+
+fn need_backup(s: &State) -> KResult<()> {
+    if !s.backup_verified {
+        return msg("no backup was made and tried yet: run `topology backup` first. Without one, a lost machine takes the owner key, the naming secret and every code with it, and the topology cannot be recovered");
+    }
+    Ok(())
+}
+
+/// Sign what a person approved. `digest` is the digest printed by the plan. The plan is checked
+/// against the current chain again; if anything moved, nothing is signed.
+pub async fn approve<P: Provider>(ctx: &Ctx<'_, P>, digest: &str) -> KResult<u64> {
+    let _l = ctx.lock()?;
+    let dir = ctx.dir();
+    let mut s = State::load(&dir)?;
+    if s.pending.is_some() {
+        return publish_locked(ctx, &mut s).await;
+    }
+    if let Some((_, n)) = s.done.iter().find(|(d, _)| !digest.is_empty() && d.starts_with(digest)).cloned() {
+        // Signed before (a restart after the crash): only what is left of the work is done.
+        renew_lease_locked(ctx, &mut s, false).await?;
+        return Ok(n);
+    }
+    need_backup(&s)?;
+    guard_recovered(&s)?;
+    let found: Vec<StoredPlan> = s.plans.iter().filter(|p| !digest.is_empty() && p.digest.starts_with(digest)).cloned().collect();
+    let sp = match found.as_slice() {
+        [one] => one.clone(),
+        [] => return msg("no stored plan has this digest (it may be out of date: plan again)"),
+        _ => return msg("the digest is not unique: give more of it"),
+    };
+    sign_plan(ctx, &mut s, &sp).await
+}
+
+fn guard_recovered(s: &State) -> KResult<()> {
+    if s.recovered {
+        return msg("this keeper was restored from a backup and its epoch is not raised yet: run `topology keeper` (or recovery) with the owner key first");
+    }
+    Ok(())
+}
+
+async fn sign_plan<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State, sp: &StoredPlan) -> KResult<u64> {
+    let dir = ctx.dir();
+    // What was approved is what the chain says now, or nothing is signed.
+    if sp.number != s.number + 1 || sp.prev != s.head || encode(&plan_digest(sp.number, &s.head, &sp.plan)) != sp.digest {
+        return msg("the chain moved since this plan was made: plan again");
+    }
+    let shown = difference(s, &sp.plan, ctx.now)?;
+    if hash_of_difference(&shown) != sp.shown {
+        return msg("the difference is not the one that was shown: plan again");
+    }
+    if s.signed.contains_key(&key_of(s.epoch, sp.number)) {
+        return msg("a revision with this number was signed already and is not the head: refusing to sign a second content under it");
+    }
+    let issuer = ctx.issuer()?;
+    let grant = ctx.grant()?;
+    let owner = if sp.plan.repairs.is_empty() { None } else { Some(ctx.owner()?) };
+    let pending = build::build(s, &Keys { issuer: &issuer, grant: &grant, owner: owner.as_ref() }, &sp.plan, ctx.now)?;
+    // The lines of the signed bundle must be the ones that were shown.
+    let b = Bundle::decode(&decode(&pending.bundle).ok_or_else(|| KErr::Msg("bundle".into()))?).map_err(|e| KErr::Msg(e.to_string()))?;
+    if !signed_matches_shown(&shown, &old_lines(s, ctx.now)?, &b.admissions) {
+        return msg("the signed lines differ from the lines shown: nothing was signed");
+    }
+    s.signed.insert(key_of(s.epoch, sp.number), pending.head.clone());
+    s.pending = Some(pending);
+    s.plans.retain(|p| p.digest != sp.digest);
+    s.done.push((sp.digest.clone(), sp.number));
+    if s.done.len() > 64 {
+        s.done.remove(0);
+    }
+    s.save(&dir)?;
+    ctx.crash("pending_saved")?;
+    publish_locked(ctx, s).await
+}
+
+/// Send what is stored. Safe to run any number of times.
+pub async fn publish<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<u64> {
+    let _l = ctx.lock()?;
+    let mut s = State::load(&ctx.dir())?;
+    publish_locked(ctx, &mut s).await
+}
+
+async fn publish_locked<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State) -> KResult<u64> {
+    let dir = ctx.dir();
+    let Some(mut pend) = s.pending.clone() else { return Ok(s.number) };
+    let id = topology_id(s)?.0;
+    let issuer = ctx.issuer()?;
+    let held = ctx.p.head(&id).await?;
+    let pend_head = decode_32(&pend.head).ok_or_else(|| KErr::Msg("stored head damaged".into()))?;
+    let there = held.epoch == pend.epoch && held.number == pend.number && held.head == pend_head;
+    if !there {
+        if held.epoch > pend.epoch {
+            return msg(format!("the provider holds epoch {} and this keeper signs epoch {}: another keeper has taken over; this one refuses to sign", held.epoch, pend.epoch));
+        }
+        if held.number >= pend.number {
+            return msg(format!("the provider holds revision {} that is not the stored one: stopped; nothing was replaced", held.number));
+        }
+        if !pend.sent {
+            pend.sent = true;
+            s.pending = Some(pend.clone());
+            s.save(&dir)?;
+        }
+        let delegation = decode(&s.issuer_delegation).ok_or_else(|| KErr::Msg("delegation".into()))?;
+        for (slot, sealed) in &pend.slices {
+            let sl = decode_32(slot).ok_or_else(|| KErr::Msg("slot".into()))?;
+            ctx.p.stage(&id, &sl, &delegation, &decode(sealed).ok_or_else(|| KErr::Msg("slice".into()))?, &issuer).await?;
+        }
+        ctx.crash("staged")?;
+        let proofs: Vec<([u8; 32], [u8; 32])> = pend.proofs.iter().filter_map(|(c, k)| Some((decode_32(c)?, decode_32(k)?))).collect();
+        let grant_key = decode_32(&pend.grant_key).ok_or_else(|| KErr::Msg("grant".into()))?;
+        let bundle = decode(&pend.bundle).ok_or_else(|| KErr::Msg("bundle".into()))?;
+        let acc = ctx.p.put_revision(&id, &bundle, &grant_key, &proofs, &issuer).await?;
+        if acc.number != pend.number || acc.head != pend_head {
+            return msg("the provider's answer names another revision than the one sent");
+        }
+        ctx.crash("revision_put")?;
+    }
+    // The provider holds it: it is the head now.
+    apply(s, &pend);
+    s.pending = None;
+    s.save(&dir)?;
+    ctx.crash("applied")?;
+    renew_lease_locked(ctx, s, true).await?;
+    Ok(s.number)
+}
+
+fn apply(s: &mut State, p: &Pending) {
+    s.bundles.push(p.bundle.clone());
+    s.number = p.number;
+    s.head = p.head.clone();
+    s.last_issued = p.issued_at;
+    s.lease_secs = p.plan.lease_secs;
+    s.admission_secs = p.plan.admission_secs;
+    s.topology_json = p.plan.topology_json.clone();
+    s.slots = p.plan.slots.clone();
+    s.revoked = p.plan.revoked.clone();
+    s.history.push(Hist { number: p.number, head: p.head.clone(), topology_json: p.plan.topology_json.clone(), lease_secs: p.plan.lease_secs });
+    for r in &p.plan.repairs {
+        let _: &Repair = r;
+    }
+    for c in s.codes.iter_mut() {
+        if p.plan.slots.iter().any(|sl| sl.node == c.node && sl.index == c.index) && !c.rebind {
+            c.used = true;
+        }
+    }
+}
+
+// ---- freshness proofs -------------------------------------------------------------------
+
+pub async fn renew_lease<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<()> {
+    let _l = ctx.lock()?;
+    let mut s = State::load(&ctx.dir())?;
+    renew_lease_locked(ctx, &mut s, false).await
+}
+
+async fn renew_lease_locked<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State, force: bool) -> KResult<()> {
+    if s.number == 0 || s.pending.is_some() || s.recovered {
+        return Ok(());
+    }
+    let due = force || s.lease_head != s.head || ctx.now + s.lease_secs / 2 >= s.lease_issued + s.lease_secs;
+    if !due {
+        return Ok(());
+    }
+    let lk = ctx.hybrid(Role::Lease)?;
+    let id = topology_id(s)?;
+    let head = decode_32(&s.head).ok_or_else(|| KErr::Msg("head".into()))?;
+    let body = Lease { meta: Meta::current(), topology: id, epoch: s.epoch, number: s.number, head, issued_at: ctx.now, valid_until: ctx.now + s.lease_secs };
+    let signed = SignedLease::sign(&lk, body, rnd32());
+    let dbytes = decode(&s.lease_delegation).ok_or_else(|| KErr::Msg("lease delegation".into()))?;
+    let del = SignedDelegation::decode(&dbytes).map_err(|e| KErr::Msg(e.to_string()))?;
+    // Check it the way a reader will before it goes out.
+    let st = chain_state(s, ctx.now)?;
+    verify_lease(&st, &signed, &del, None, ctx.now).map_err(|e| KErr::Msg(format!("the freshness proof does not verify: {e}")))?;
+    ctx.p.put_lease(&id.0, &signed.encode(), &dbytes, None).await?;
+    s.lease_head = s.head.clone();
+    s.lease_issued = ctx.now;
+    s.save(&ctx.dir())?;
+    Ok(())
+}
+
+// ---- codes and claims -------------------------------------------------------------------
+
+/// Make a one-time code for a place. A code is marked as travelling through the provider unless
+/// `direct` says the person carries it to the machine by another way; a code that travels through
+/// the provider never leads to an admission without the fingerprint typed back.
+pub async fn issue_code<P: Provider>(ctx: &Ctx<'_, P>, node: &str, index: u16, direct: bool, rebind: bool) -> KResult<String> {
+    let _l = ctx.lock()?;
+    let dir = ctx.dir();
+    let mut s = State::load(&dir)?;
+    need_backup(&s)?;
+    guard_recovered(&s)?;
+    if s.number == 0 {
+        return msg("the topology has no revision yet: approve the first plan first");
+    }
+    ct_topology::model::Name::new(node).map_err(|e| KErr::Msg(e.to_string()))?;
+    let filled = s.slots.iter().any(|x| x.node == node && x.index == index);
+    if filled && !rebind {
+        return msg("this place is filled; use a rebind code to move it to another machine");
+    }
+    if !filled && rebind {
+        return msg("this place is empty; use a normal code");
+    }
+    let id = topology_id(&s)?;
+    // A fresh 32-byte ticket and a separate 32-byte secret, both from the system's generator.
+    let ticket = rnd32();
+    let code_secret = rnd32();
+    let tag = ticket_tag(&id.0, &ticket);
+    let valid_until = ctx.now + CODE_VALID_SECS;
+    let x = decode_32(&s.claim_x25519).ok_or_else(|| KErr::Msg("claim key".into()))?;
+    let seed: [u8; 64] = decode(&s.claim_mlkem_seed).and_then(|v| v.try_into().ok()).ok_or_else(|| KErr::Msg("claim key".into()))?;
+    let ml = MlKemKeypair::from_seed(&seed);
+    let kx = *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(x)).as_bytes();
+    let inv = Invitation { meta: Meta::current(), topology: id.0, ticket, code_secret, cp_url: s.cp_url.clone(), keeper_x25519: kx, keeper_mlkem: ml.public().as_bytes().to_vec(), valid_until };
+    s.codes.push(Code { tag: encode(&tag), code_secret: encode(&code_secret), node: node.to_string(), index, needs_fingerprint: !direct, rebind, expires: valid_until, used: false, posted: false });
+    s.save(&dir)?;
+    ctx.crash("code_saved")?;
+    post_codes(ctx, &mut s).await?;
+    Ok(inv.to_text())
+}
+
+async fn post_codes<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State) -> KResult<()> {
+    let tags: Vec<[u8; 32]> = s.codes.iter().filter(|c| !c.posted && !c.used && c.expires > ctx.now).filter_map(|c| decode_32(&c.tag)).collect();
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let id = topology_id(s)?.0;
+    let issuer = ctx.issuer()?;
+    ctx.p.post_invites(&id, &tags, CODE_VALID_SECS, &issuer).await?;
+    for c in s.codes.iter_mut() {
+        if decode_32(&c.tag).is_some_and(|t| tags.contains(&t)) {
+            c.posted = true;
+        }
+    }
+    s.save(&ctx.dir())?;
+    Ok(())
+}
+
+fn normalized(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// Read the claims at the provider. A claim is opened with the key of its code, checked with the
+/// code's MAC and ticket, and either admitted (code issued as direct, claim says direct) or put
+/// on the list that waits for a typed fingerprint.
+pub async fn process_claims<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<ClaimReport> {
+    let _l = ctx.lock()?;
+    let dir = ctx.dir();
+    let mut s = State::load(&dir)?;
+    guard_recovered(&s)?;
+    let mut rep = ClaimReport::default();
+    if s.number == 0 {
+        return Ok(rep);
+    }
+    post_codes(ctx, &mut s).await?;
+    let id = topology_id(&s)?.0;
+    let issuer = ctx.issuer()?;
+    let got = ctx.p.claims(&id, s.claim_cursor, &issuer).await?;
+    let x = decode_32(&s.claim_x25519).ok_or_else(|| KErr::Msg("claim key".into()))?;
+    let seed: [u8; 64] = decode(&s.claim_mlkem_seed).and_then(|v| v.try_into().ok()).ok_or_else(|| KErr::Msg("claim key".into()))?;
+    let me = RecipientSecret::new(Zeroizing::new(x), MlKemKeypair::from_seed(&seed));
+    let mut admit: Vec<Awaiting> = Vec::new();
+    let mut top = s.claim_cursor;
+    for (cid, bytes) in got {
+        top = top.max(cid);
+        match read_claim(&s, &me, &id, &bytes, ctx.now) {
+            Ok((code_idx, claim)) => {
+                let code = s.codes[code_idx].clone();
+                let needs = code.needs_fingerprint || claim.via != Via::Direct || code.rebind;
+                let aw = Awaiting {
+                    claim_id: cid,
+                    code_tag: code.tag.clone(),
+                    fingerprint: claim.fingerprint(),
+                    label: claim.label.clone(),
+                    node: code.node.clone(),
+                    index: code.index,
+                    holder: encode(&claim.holder),
+                    noise: encode(&claim.noise),
+                    mlkem: encode(&claim.mlkem),
+                    author: encode(&claim.author),
+                    seen: ctx.now,
+                    rebind: code.rebind,
+                };
+                if needs {
+                    s.awaiting.retain(|a| a.claim_id != cid);
+                    s.awaiting.push(aw);
+                    rep.waiting += 1;
+                } else {
+                    admit.push(aw);
+                }
+            }
+            Err(why) => rep.ignored.push((cid, why)),
+        }
+    }
+    s.claim_cursor = top;
+    s.save(&dir)?;
+    // Only now is the cursor safe to acknowledge: a repeat of a claim finds its code used.
+    if top > 0 {
+        ctx.p.ack_claims(&id, top, &issuer).await?;
+    }
+    for aw in admit {
+        match admit_claim(ctx, &mut s, &aw, false).await {
+            Ok(n) => rep.admitted.push(n),
+            Err(KErr::Crash) => return Err(KErr::Crash),
+            Err(e) => rep.ignored.push((aw.claim_id, e.to_string())),
+        }
+    }
+    Ok(rep)
+}
+
+#[derive(Default, Debug)]
+pub struct ClaimReport {
+    pub waiting: usize,
+    pub admitted: Vec<u64>,
+    pub ignored: Vec<(i64, String)>,
+}
+
+fn read_claim(s: &State, me: &RecipientSecret, id: &[u8; 32], bytes: &[u8], now: u64) -> Result<(usize, Claim), String> {
+    let hdr = unverified_header(bytes).map_err(|_| "not an envelope".to_string())?.0;
+    let c = hdr.context;
+    if c.kind != Kind::Claim || &c.topology != id {
+        return Err("not a claim of this topology".into());
+    }
+    let idx = s.codes.iter().position(|k| decode_32(&k.tag) == Some(c.object)).ok_or_else(|| "no code with this ticket".to_string())?;
+    let code = &s.codes[idx];
+    if code.used || code.expires <= now {
+        return Err("the code is used or expired".into());
+    }
+    let secret = decode_32(&code.code_secret).ok_or_else(|| "damaged code".to_string())?;
+    let author = HybridSigningKey::from_secret_bytes(&claim_seal_secret(&secret));
+    let plain = open(bytes, me, &Context { topology: *id, kind: Kind::Claim, object: c.object, epoch: 0, serial: 0 }, author.public()).map_err(|_| "does not open with the key of its code".to_string())?;
+    let claim = Claim::decode(&plain).map_err(|e| format!("claim: {e}"))?;
+    if &claim.topology != id {
+        return Err("claim names another topology".into());
+    }
+    let want = claim_mac(&secret, &claim);
+    if want.iter().zip(claim.mac.iter()).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0 {
+        return Err("the code's MAC does not hold".into());
+    }
+    Ok((idx, claim))
+}
+
+/// A person types the fingerprint they read on the machine. Only an equal one admits.
+pub async fn confirm<P: Provider>(ctx: &Ctx<'_, P>, claim_id: i64, typed: &str) -> KResult<ConfirmOutcome> {
+    let _l = ctx.lock()?;
+    let mut s = State::load(&ctx.dir())?;
+    guard_recovered(&s)?;
+    need_backup(&s)?;
+    let aw = s.awaiting.iter().find(|a| a.claim_id == claim_id).cloned().ok_or_else(|| KErr::Msg("no waiting claim with this id".into()))?;
+    if normalized(typed) != normalized(&aw.fingerprint) {
+        return msg("the fingerprint is not the one of this claim: nothing was admitted");
+    }
+    if aw.rebind {
+        // Moving a place is an owner step: store the plan, shown and approved like any other.
+        let mut plan = base_plan(&s, PlanKind::Rebind);
+        let old = plan.slots.iter().find(|x| x.node == aw.node && x.index == aw.index).cloned().ok_or_else(|| KErr::Msg("the place is not filled".into()))?;
+        plan.slots.retain(|x| !(x.node == aw.node && x.index == aw.index));
+        plan.slots.push(new_slot(&aw, ctx.now));
+        plan.revoked.push(old.holder.clone());
+        plan.revoked.sort();
+        plan.revoked.dedup();
+        plan.repairs.push(Repair { node: aw.node.clone(), index: aw.index, old_holder: old.holder, new_holder: aw.holder.clone() });
+        let (digest, text) = store_plan(&mut s, plan, ctx.now)?;
+        s.save(&ctx.dir())?;
+        return Ok(ConfirmOutcome::PlanStored { digest, text });
+    }
+    let n = admit_claim(ctx, &mut s, &aw, true).await?;
+    Ok(ConfirmOutcome::Admitted(n))
+}
+
+#[derive(Debug)]
+pub enum ConfirmOutcome {
+    Admitted(u64),
+    PlanStored { digest: String, text: String },
+}
+
+fn new_slot(aw: &Awaiting, now: u64) -> Slot {
+    Slot { node: aw.node.clone(), index: aw.index, label: aw.label.clone(), holder: aw.holder.clone(), noise: aw.noise.clone(), mlkem: aw.mlkem.clone(), author: aw.author.clone(), joined: now }
+}
+
+/// Admit one machine into one place: a plan that adds exactly that machine, signed without a
+/// further question because the person's code (and, where required, typed fingerprint) was the
+/// approval. It stops if the difference is more than that machine's own lines.
+async fn admit_claim<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State, aw: &Awaiting, _typed: bool) -> KResult<u64> {
+    need_backup(s)?;
+    if s.pending.is_some() {
+        publish_locked(ctx, s).await?;
+    }
+    if s.slots.iter().any(|x| x.node == aw.node && x.index == aw.index) {
+        return msg("the place is filled already");
+    }
+    let mut plan = base_plan(s, PlanKind::Admit);
+    plan.slots.push(new_slot(aw, ctx.now));
+    plan.slots.sort_by(|a, b| (&a.node, a.index).cmp(&(&b.node, b.index)));
+    let d = difference(s, &plan, ctx.now)?;
+    let holder = decode_32(&aw.holder).ok_or_else(|| KErr::Msg("holder".into()))?;
+    if !d.losses.is_empty() || !d.newly_revoked.is_empty() || !d.changes.is_empty() || d.gained_keys.iter().any(|k| k.3 != holder) {
+        return msg("admitting this machine would change more than its own lines: not signed unattended");
+    }
+    let number = s.number + 1;
+    let digest = encode(&plan_digest(number, &s.head, &plan));
+    let sp = StoredPlan { digest, shown: hash_of_difference(&d), number, prev: s.head.clone(), plan };
+    // The code is spent when the revision is the head.
+    let r = sign_plan(ctx, s, &sp).await?;
+    s.awaiting.retain(|a| a.code_tag != aw.code_tag);
+    for c in s.codes.iter_mut() {
+        if c.tag == aw.code_tag {
+            c.used = true;
+        }
+    }
+    s.save(&ctx.dir())?;
+    Ok(r)
+}
+
+// ---- the daily run ---------------------------------------------------------------------
+
+#[derive(Default, Debug)]
+pub struct RunReport {
+    pub claims: ClaimReport,
+    pub alerts: Vec<String>,
+    pub renewed_admissions: bool,
+}
+
+/// One pass of the keeper. It never loads the owner key.
+pub async fn run_once<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<RunReport> {
+    let mut rep = RunReport::default();
+    {
+        let _l = ctx.lock()?;
+        let mut s = State::load(&ctx.dir())?;
+        if s.pending.is_some() {
+            publish_locked(ctx, &mut s).await?;
+        }
+        if s.recovered {
+            rep.alerts.push("restored from a backup: the epoch must be raised with the owner key before anything is signed".into());
+            return Ok(rep);
+        }
+        let id = topology_id(&s)?.0;
+        let held = ctx.p.head(&id).await?;
+        if held.epoch > s.epoch {
+            rep.alerts.push(format!("the provider holds epoch {} and this keeper has epoch {}: another keeper took over; this one stops", held.epoch, s.epoch));
+            return Ok(rep);
+        }
+        if let Some(t) = held.delete_after {
+            rep.alerts.push(format!("a deletion of this topology is scheduled for {t} (asked for with the login alone); run `topology keep` to call it off"));
+        }
+        renew_lease_locked(ctx, &mut s, false).await?;
+    }
+    rep.claims = process_claims(ctx).await?;
+    // Admissions that run out soon are renewed when nothing else changes.
+    let _l = ctx.lock()?;
+    let mut s = State::load(&ctx.dir())?;
+    if s.number > 0 && s.pending.is_none() && !s.slots.is_empty() {
+        let soonest = soonest_expiry(&s, ctx.now)?;
+        if soonest.is_some_and(|e| e <= ctx.now + s.admission_secs / 3) {
+            let plan = base_plan(&s, PlanKind::Renewal);
+            let d = difference(&s, &plan, ctx.now)?;
+            if d.is_unchanged() {
+                let number = s.number + 1;
+                let sp = StoredPlan { digest: encode(&plan_digest(number, &s.head, &plan)), shown: hash_of_difference(&d), number, prev: s.head.clone(), plan };
+                sign_plan(ctx, &mut s, &sp).await?;
+                rep.renewed_admissions = true;
+            } else {
+                rep.alerts.push("admissions run out soon and the plan is not unchanged".into());
+            }
+        }
+    }
+    Ok(rep)
+}
+
+fn soonest_expiry(s: &State, now: u64) -> KResult<Option<u64>> {
+    let _ = now;
+    Ok(old_lines(s, now)?.iter().map(|r| r.expires).min())
+}
+
+// ---- recovery --------------------------------------------------------------------------
+
+/// After a restore: raise the epoch with the owner key, state the line in a checkpoint, make
+/// the daily keys valid for the new epoch, and publish. The old machine's keys of the lower
+/// epoch are refused from here on by every reader that took the checkpoint.
+pub async fn finish_recovery<P: Provider>(ctx: &Ctx<'_, P>, accept_loss: bool) -> KResult<u64> {
+    let _l = ctx.lock()?;
+    let dir = ctx.dir();
+    let mut s = State::load(&dir)?;
+    if !s.recovered && !s.checkpoint_unsent {
+        return msg("nothing to finish");
+    }
+    let id = topology_id(&s)?;
+    let owner = ctx.owner()?;
+    if s.recovered {
+        let held = ctx.p.head(&id.0).await?;
+        if held.number > s.number && !accept_loss {
+            return msg(format!("the provider holds revision {} and the backup ends at {}: {} revision(s) made after the backup would be given up. Run again with --accept-loss only if that is what you want", held.number, s.number, held.number - s.number));
+        }
+        let st = chain_state(&s, ctx.now)?;
+        let epoch = held.epoch.max(s.epoch).max(s.highest_checkpoint.unwrap_or(0)) + 1;
+        let mut signer = CheckpointSigner::new(Some(held.epoch.max(s.highest_checkpoint.unwrap_or(0)).max(s.epoch.saturating_sub(1))));
+        let body = CheckpointBody {
+            meta: Meta::current(),
+            topology: id,
+            epoch,
+            number: st.number(),
+            head: *st.head(),
+            state_hash: st.snapshot().hash(),
+            lease_secs: s.lease_secs,
+            current_until: ctx.now + s.lease_secs,
+            issued_at: ctx.now.max(st.seen()),
+        };
+        let cp = signer.sign(&owner, body, rnd32()).map_err(|e| KErr::Msg(e.to_string()))?;
+        let cb = CheckpointBundle { checkpoint: cp, state: st.snapshot() };
+        let issuer = ctx.issuer()?;
+        let lease = ctx.hybrid(Role::Lease)?;
+        s.issuer_delegation = encode(&delegation(&owner, id, KeyRole::Issuer, &issuer, epoch, ctx.now).encode());
+        s.lease_delegation = encode(&delegation(&owner, id, KeyRole::Lease, &lease, epoch, ctx.now).encode());
+        s.baseline = s.bundles.last().cloned().or(s.baseline.clone());
+        s.checkpoint = Some(encode(&cb.encode()));
+        s.bundles.clear();
+        s.epoch = epoch;
+        s.highest_checkpoint = signer.highest();
+        s.recovered = false;
+        s.checkpoint_unsent = true;
+        s.save(&dir)?;
+        ctx.crash("checkpoint_saved")?;
+    }
+    let cpb = decode(s.checkpoint.as_ref().ok_or_else(|| KErr::Msg("no checkpoint".into()))?).ok_or_else(|| KErr::Msg("checkpoint".into()))?;
+    ctx.p.put_checkpoint(&id.0, &cpb, &owner).await?;
+    s.checkpoint_unsent = false;
+    s.save(&dir)?;
+    drop(_l);
+    // The admission list is empty until a revision of the new epoch: renew everything as is.
+    let _l2 = ctx.lock()?;
+    let mut s = State::load(&dir)?;
+    let plan = base_plan(&s, PlanKind::Renewal);
+    let d = difference(&s, &plan, ctx.now)?;
+    let number = s.number + 1;
+    let sp = StoredPlan { digest: encode(&plan_digest(number, &s.head, &plan)), shown: hash_of_difference(&d), number, prev: s.head.clone(), plan };
+    sign_plan(ctx, &mut s, &sp).await
+}
+
+/// Call a deletion that was asked for with the login alone off. Owner step.
+pub async fn keep<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<()> {
+    let _l = ctx.lock()?;
+    let s = State::load(&ctx.dir())?;
+    let owner = ctx.owner()?;
+    ctx.p.keep(&topology_id(&s)?.0, &owner).await?;
+    Ok(())
+}
+
+/// Remove the topology at the provider for good. Owner step, after a retirement.
+pub async fn erase<P: Provider>(ctx: &Ctx<'_, P>, login: &str) -> KResult<()> {
+    let _l = ctx.lock()?;
+    let s = State::load(&ctx.dir())?;
+    if !s.slots.is_empty() {
+        return msg("retire the topology first: places are still filled");
+    }
+    let owner = ctx.owner()?;
+    ctx.p.delete(&topology_id(&s)?.0, &owner, login).await?;
+    Ok(())
+}
+
+pub fn status_line(dir: &Path) -> KResult<String> {
+    let s = State::load(dir)?;
+    Ok(format!("epoch {} revision {} machines {} waiting claims {} pending {} backup {}", s.epoch, s.number, s.slots.len(), s.awaiting.len(), s.pending.is_some(), if s.backup_verified { if s.backup_generation == Some(s.generation) { "current" } else { "older than the state" } } else { "none" }))
+}
+
+pub fn fingerprint_of(holder: &[u8; 32], noise: &[u8; 32], mlkem: &[u8], author: &[u8]) -> String {
+    key_fingerprint(holder, noise, mlkem, author)
+}

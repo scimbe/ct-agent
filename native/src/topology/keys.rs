@@ -537,6 +537,31 @@ impl Store {
         }
     }
 
+    /// Put a key that exists elsewhere (a restored backup) in its place. Like [`Self::create`] it
+    /// never replaces: where anything is at the path it fails with [`KeyError::Exists`].
+    pub fn import<const N: usize>(&self, scope: &str, role: Role, secret: &[u8; N]) -> Result<(), KeyError> {
+        if role.secret_len() != N {
+            return Err(KeyError::WrongSize { role, wanted: N });
+        }
+        let path = self.path(scope, role)?;
+        let dir = self.root.join(scope);
+        create_private_dir_all(&self.root).map_err(|e| io_err(&self.root, e))?;
+        check_dir(&self.root)?;
+        let _lock = take_lock(&self.root, self.lock_wait)?;
+        match std::fs::DirBuilder::new().mode_private().create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io_err(&dir, e)),
+        }
+        check_dir(&dir)?;
+        let file = encode(role, secret);
+        match write_private_new(&path, &file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(KeyError::Exists { path }),
+            Err(e) => Err(io_err(&path, e)),
+        }
+    }
+
     /// A [`Self::create`] of a whole node bundle: three keys, one file.
     pub fn create_node(&self, scope: &str) -> Result<NodeBundle, KeyError> {
         Ok(NodeBundle::from_secret(&self.create::<128>(scope, Role::Node)?))
