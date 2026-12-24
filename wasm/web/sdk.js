@@ -389,7 +389,8 @@
     }
 
     // One HTTP/1.1 exchange on its own stream.
-    //   request: { method, target, host, headers: [[name, value], ...], body: Uint8Array|null }
+    //   request: { method, target, host, headers: [[name, value], ...], body: Uint8Array|null,
+    //              signal: AbortSignal (optional; resets the stream, before the head has arrived as after it) }
     //   result:  { status, reason, headers: [[name, value], ...], body: ReadableStream|null, abort() }
     async request(request) {
       const w = wasm();
@@ -403,6 +404,9 @@
       } catch (e) {
         throw coded(e);
       }
+      const signal = request.signal || null;
+      const aborted = () => new CtWrapError('aborted', 'the request was aborted');
+      if (signal && signal.aborted) throw aborted();
       const stream = this.open(request.service || 'web');
       const parser = new w.WrapHttpResponse(method === 'HEAD');
       const reader = stream.readable.getReader();
@@ -423,6 +427,7 @@
           reader.cancel().catch(() => {});
         }
       };
+      if (signal) signal.addEventListener('abort', () => cleanup(aborted()), { once: true });
       // Read from the tunnel until the parser has produced at least one event.
       const more = async () => {
         while (!pending.length) {
@@ -443,7 +448,7 @@
         await more();
       } catch (e) {
         cleanup(e);
-        throw coded(e);
+        throw signal && signal.aborted ? aborted() : coded(e);
       }
       const first = pending.shift();
       if (first.type !== 'head') {

@@ -208,6 +208,10 @@ late or is large), `browser.mjs` (`CT_WRAP_BROWSER=firefox|webkit` runs it in an
   big transfer): at most 20 at once, 6 for one page; the one that is over is ended with a `busy` error that says so
   (the first 20 s of a stream are free). Tested with two frames of 30 streams and an ordinary request of the user's
   tab, which is answered at once and again after the long streams were cut back (`isolation.mjs`).
+  A fetch that a page aborts before the application has sent its response head keeps its slot until the head arrives
+  (and counts as long-lived after 20 s like any other): the browsers do not tell a service worker about the abort before it has answered
+  (`FetchEvent.request.signal` stays silent in Chromium 160, Firefox 162 and WebKit 27). With an application that
+  answers slowly, many such aborts delay the next request of that page.
   This is fairness between well-behaved pages, not a defence against the application: there is no limit on the number
   of frames, and a page that opens many of them and re-opens every stream that is cut can hold all slots for bursts of
   some seconds, so that a request of another tab waits or is ended. Only pages of the one origin K belongs to can

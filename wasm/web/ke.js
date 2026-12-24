@@ -407,6 +407,7 @@
     perClient.set(clientId, mine + 1);
     const entry = { alive: Date.now(), reply, abort: null, reason: null, long: false };
     exchanges.add(entry);
+    const stop = new AbortController();
     let abortHead = null;
     const abortedBeforeHead = new Promise((_, reject) => {
       abortHead = reject;
@@ -414,6 +415,7 @@
     abortedBeforeHead.catch(() => {});
     entry.abort = () => {
       aborted = true;
+      stop.abort();
       abortHead(Object.assign(new Error('the request was aborted'), { code: 'aborted' }));
       if (answer) answer.abort();
       if (reader) reader.cancel().catch(() => {});
@@ -485,7 +487,7 @@
         let session;
         try {
           session = await pool.session();
-          return await session.request({ method, target, host: control.host || control.appHost || new URL(await appOrigin()).host, headers, body });
+          return await session.request({ method, target, host: control.host || control.appHost || new URL(await appOrigin()).host, headers, body, signal: stop.signal });
         } catch (e) {
           // A session that died under an idempotent request (the socket idled out) is replaced once.
           const transient = e && ['closed', 'connect_failed', 'stream_reset', 'decrypt_failed', 'protocol_error', 'forward_error'].includes(e.code);
@@ -493,8 +495,9 @@
           throw e;
         }
       };
-      // (the SDK cannot cancel a request that has no head yet: the slot is given back, and the stream ends with the
-      // session, which is dropped when no exchange is left)
+      // An end before the head resets the stream with the slot: streams that stayed open would use up the session's
+      // limit of them, and the application would go on working for nobody. (The race is for the time a session is
+      // still being connected.)
       const pending = attempt(true);
       pending.then((late) => aborted && late && late.abort(), () => {});
       answer = await Promise.race([pending, abortedBeforeHead]);

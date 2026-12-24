@@ -86,6 +86,7 @@ const SCRIPT_CLIENT = `(() => {
         got.push(e.data && e.data.t === 'error' ? 'error:' + e.data.code : e.data && e.data.t);
       };
       channel.port1.postMessage({ id: id++, op: 'exchange', request }, [reply.port2]);
+      got.abort = () => reply.port1.postMessage({ t: 'abort' });
       return got;
     };
     return { up, call, exchange, raw, frame };
@@ -390,6 +391,50 @@ for (const name of BROWSERS) {
     assert.ok(errors.includes('error:busy'), 'a long-lived stream over the cap is ended with a busy error: ' + JSON.stringify(errors.slice(0, 5)));
   });
 
+  test(`exchanges that are ended before the application has answered give back their slot, their stream and the application (${name})`, async (t) => {
+    const stack = await startStack({ record: true });
+    const browser = await launch(name);
+    const context = await browser.newContext();
+    t.after(async () => {
+      await browser.close();
+      stack.stop();
+    });
+    await context.addInitScript(SCRIPT_CLIENT);
+    const page = await context.newPage();
+    await page.goto(stack.origin + '/#' + (await stack.invite()));
+    await login(page, stack);
+    await page.waitForFunction(() => document.getElementById('ticks').textContent && document.getElementById('who').textContent);
+    const out = await page.evaluate(async (keys) => {
+      const c = await __client(keys);
+      const streams = async () => (await c.call('status')).status.streams;
+      const waiting = async () => Number((await c.exchange({ method: 'GET', target: '/slowhead-waiting', headers: [], site: 0 })).text);
+      const until = async (read, want) => { const end = Date.now() + 5000; let last; while ((last = await read()) !== want && Date.now() < end) await new Promise((r) => setTimeout(r, 50)); return last; };
+      const before = await until(streams, 1); // the page's own stream of events
+      // The application says nothing for a minute. Four times ten requests are given up while it works on them: more
+      // than there are slots (15 for a page) and more than a session has streams (32).
+      const worked = [];
+      const ended = new Set();
+      for (let round = 0; round < 4; round++) {
+        const slow = Array.from({ length: 10 }, () => c.raw({ method: 'GET', target: '/slowhead?s=60', headers: [], site: 0 }, true));
+        worked.push(await until(waiting, 10));
+        slow.forEach((l) => l.abort());
+        await until(async () => slow.every((l) => l.length && String(l[l.length - 1]).startsWith('error:')), true);
+        slow.forEach((l) => ended.add(l[l.length - 1]));
+        worked.push(await until(waiting, 0));
+      }
+      const after = await until(streams, before);
+      const t0 = performance.now();
+      const answer = await fetch('/api/whoami');
+      return { worked, ended: [...ended], before, after, status: answer.status, text: await answer.text(), ms: Math.round(performance.now() - t0) };
+    }, stack.keysOrigin);
+    assert.deepEqual(out.worked, [10, 0, 10, 0, 10, 0, 10, 0], 'requests the application works on, before and after each round is given up: ' + JSON.stringify(out));
+    assert.deepEqual(out.ended, ['error:aborted']);
+    assert.deepEqual([out.before, out.after], [1, 1], 'open streams of the tunnel, before and after');
+    assert.equal(out.status, 200, JSON.stringify(out));
+    assert.equal(JSON.parse(out.text).user, 'alice');
+    assert.ok(out.ms < 5000, 'the next request took ' + out.ms + ' ms');
+  });
+
   test(`flow control, abort, and large transfers through the relay (${name})`, async (t) => {
     const stack = await startStack({ record: true, scriptCookies: true });
     const browser = await launch(name);
@@ -455,8 +500,7 @@ for (const name of BROWSERS) {
       });
       assert.equal(during.who, 'alice');
       assert.ok(during.ms < 5000, 'a request beside a stalled answer took ' + during.ms + ' ms');
-      // The cancel reaches the key origin: it stops sending to the page and gives its slot back. (What the application's own
-      // leg does after that is the provider's business; the reference provider reads on, as main does.)
+      // The cancel reaches the key origin: it stops sending to the page and gives its slot back.
       await page.evaluate(async () => { await window.__reader.cancel(); });
       assert.equal(await page.evaluate(async () => (await (await fetch('/api/whoami')).json()).user), 'alice');
     });
