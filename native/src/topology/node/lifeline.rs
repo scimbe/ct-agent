@@ -44,12 +44,12 @@ mod imp {
 
     /// A pipe with both ends close-on-exec.
     pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-        let mut fds = [0 as libc::c_int; 2];
         // Where there is `pipe2` both ends are close-on-exec from the first instant: no process
         // forked at the same moment can inherit one. Elsewhere `pipe` and `fcntl` are two steps,
         // so creating takes the turn that forking takes too (`supervise::FD_TURN`).
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
         {
+            let mut fds = [0 as libc::c_int; 2];
             // SAFETY: `fds` is a valid array of two ints, which is what pipe2(2) writes.
             cvt(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) })?;
             // SAFETY: both numbers were just returned by pipe2(2) and nobody else owns them.
