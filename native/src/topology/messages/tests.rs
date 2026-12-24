@@ -106,7 +106,7 @@ fn golden_vectors() {
         + &line("report", report().encode())
         + &line("invitation", invitation().encode())
         + &line("chain", chain().encode())
-        + &format!("invitation-text {}...{}\nfingerprint {}\n", &text[..24], &text[text.len() - 24..], claim().fingerprint());
+        + &format!("invitation-text {}...{}\nfingerprint {}\ninvitation-fingerprint {}\n", &text[..24], &text[text.len() - 24..], claim().fingerprint(), invitation().fingerprint());
     golden("messages.v1.txt", &out);
 }
 
@@ -399,4 +399,42 @@ fn the_invitation_carries_a_route_that_is_read_strictly() {
     let mut v1 = bytes;
     v1[4] = 4;
     assert!(Invitation::decode(&v1).is_err());
+}
+
+#[test]
+fn the_invitation_fingerprint_covers_every_field_that_says_where_the_keeper_is() {
+    let base = invitation().fingerprint();
+    assert_eq!(base.len(), 39);
+    assert_eq!(base.matches('-').count(), 7);
+    assert!(base.split('-').all(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())));
+    assert_eq!(base, invitation().fingerprint());
+    type Change = Box<dyn Fn(&mut Invitation)>;
+    let changes: Vec<(&str, Change)> = vec![
+        ("topology", Box::new(|i| i.topology[0] ^= 1)),
+        ("keeper_x25519", Box::new(|i| i.keeper_x25519[0] ^= 1)),
+        ("keeper_mlkem", Box::new(|i| i.keeper_mlkem[7] ^= 1)),
+        ("cp_url", Box::new(|i| i.cp_url.push('x'))),
+        ("edge", Box::new(|i| i.route.edge = "edge.example:4434".into())),
+        ("relay", Box::new(|i| i.route.relay = "relay.example:4435".into())),
+        ("edge_cert", Box::new(|i| i.route.edge_cert[4] ^= 1)),
+    ];
+    for (name, f) in changes {
+        let mut i = invitation();
+        f(&mut i);
+        assert_ne!(i.fingerprint(), base, "{name} is not covered");
+    }
+    // Length prefixes: moving a byte between neighbouring fields is not the same invitation.
+    let mut a = invitation();
+    a.route.edge = "a.example:1".into();
+    a.route.relay = "b.example:2".into();
+    let mut b = invitation();
+    b.route.edge = "a.example:1b.example".into();
+    b.route.relay = ":2".into();
+    assert_ne!(a.fingerprint(), b.fingerprint());
+    // What is not in it does not move it: the ticket, the code secret and the validity.
+    let mut c = invitation();
+    c.ticket[0] ^= 1;
+    c.code_secret[0] ^= 1;
+    c.valid_until += 1;
+    assert_eq!(c.fingerprint(), base);
 }

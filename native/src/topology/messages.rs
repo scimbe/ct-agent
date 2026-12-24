@@ -794,6 +794,23 @@ const TEXT_PREFIX: &str = "ct-join-2.";
 const OLD_TEXT_PREFIX: &str = "ct-join-1.";
 
 impl Invitation {
+    /// What the person who made the code reads out and the person who joins compares: 8 groups of
+    /// 4 hex characters over everything the invitation says about where the keeper is and how to
+    /// reach it (topology id, keeper keys, control plane address, edge, relay, edge certificate),
+    /// length-prefixed under a domain string. The ticket and the code secret are not in it.
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"ct-join-2 invitation fingerprint");
+        for f in [&self.topology[..], &self.keeper_x25519[..], &self.keeper_mlkem[..], self.cp_url.as_bytes(), self.route.edge.as_bytes(), self.route.relay.as_bytes(), &self.route.edge_cert[..]] {
+            h.update((f.len() as u32).to_be_bytes());
+            h.update(f);
+        }
+        let d = h.finalize();
+        let hex: String = d[..16].iter().map(|b| format!("{b:02x}")).collect();
+        hex.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join("-")
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
         head(&mut e, T_INVITE2, &self.meta);

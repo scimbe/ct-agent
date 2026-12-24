@@ -5,3 +5,4 @@ invitation 1449 b3b58bfe938b25234e5786de0d8392ee260664d8dd41700a13f1a23ce6c3d715
 chain 113 c292f3818e92a25a5653b3466f225d90d2298771eb5b6d19fa60ddf56d9aa95f
 invitation-text ct-join-2.inke2uygaeaqca...obyha4dqobyhaaaaaaa.x4ny
 fingerprint cxcvy-glaun-lwyli-7fibe
+invitation-fingerprint 9baf-ba1d-41ec-5b41-b29f-b979-6447-fc65

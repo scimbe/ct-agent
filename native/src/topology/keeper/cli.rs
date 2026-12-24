@@ -151,6 +151,13 @@ async fn apply_route(ctx: &Ctx<'_, Http>, o: &Opts) -> Result<(), Fail> {
     }
 }
 
+/// Tell the person to read this fingerprint out to whoever joins, who compares it.
+fn print_fingerprint(text: &str) {
+    if let Ok(i) = crate::topology::messages::Invitation::from_text(text) {
+        println!("Tell the person this fingerprint (they compare it on the new machine): {}", i.fingerprint());
+    }
+}
+
 /// The login the person has: the token `ct-agent login` (device grant) stored and refreshes, or
 /// `CT_OIDC_TOKEN` / `CT_OIDC_TOKEN_FILE`, exactly as the other commands that talk to the control
 /// plane take it. It is used for registering and erasing a topology, nothing else.
@@ -292,6 +299,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
             apply_route(&ctx, o).await?;
             let text = issue_code(&ctx, &node, index, o.flags.iter().any(|f| f == "--direct"), true).await?;
             println!("{text}");
+            print_fingerprint(&text);
             println!("Give this to the new machine. When it has claimed it, `topology codes confirm` with the fingerprint it shows moves the place (owner key).");
         }
         "codes" => match word {
@@ -332,6 +340,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
                 apply_route(&ctx, o).await?;
                 let text = issue_code(&ctx, &node, index, direct, false).await?;
                 println!("{text}");
+                print_fingerprint(&text);
                 if direct {
                     println!("Direct code: an admission needs no typed fingerprint, so carry it to the machine yourself.");
                 } else {
