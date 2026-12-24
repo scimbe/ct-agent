@@ -73,48 +73,49 @@ fn host_name() -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
+fn help() -> String {
+    format!("usage: ct-agent topology join [options] < invitation   (preview)\n\nReads the invitation from standard input (never from the command line) and sends the owner a claim to approve. The machine is named after its host name unless --label is given; the owner may rename it when confirming. The edge is only where connections are made, never whom they are made with.\n\noptions:\n  --scope <name>           a name for this machine's keys and state (default: the start of the topology id)\n  --label <name>           the name shown at approval\n{}", super::config::MachineOpts::HELP)
+}
+
 fn usage() -> i32 {
-    eprintln!("usage: ct-agent topology join [--scope <name>] [--label <name>] [--edge host:port] [--edge-cert-file <path>]   (preview)\n\nReads the invitation from standard input. The machine is named after its host name unless --label is given; the owner may rename it when confirming. --edge names the edge this machine connects through (default: CT_AGENT_EDGE); it is only where the connection is made, never whom it is made with.");
+    eprintln!("{}", help());
     crate::topology::EXIT_USAGE
 }
 
 /// Run the command.
 pub async fn run(args: &[String]) -> i32 {
     let (mut scope, mut label) = (None, None::<String>);
-    let (mut edge, mut cert_file) = (None::<String>, None::<String>);
+    let mut opts = super::config::MachineOpts::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
+        match opts.take(a, &mut it) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("ct-agent topology join: {e}");
+                return usage();
+            }
+        }
         match a.as_str() {
+            "--help" | "-h" => {
+                println!("{}", help());
+                return 0;
+            }
             "--scope" => scope = it.next().cloned(),
             "--label" => match it.next() {
                 Some(l) => label = Some(l.clone()),
                 None => return usage(),
             },
-            "--edge" => edge = it.next().cloned(),
-            "--edge-cert-file" => cert_file = it.next().cloned(),
             _ => return usage(),
         }
     }
     let label = label.unwrap_or_else(|| crate::topology::messages::label_from_host(&host_name()));
-    let edge = edge.or_else(|| std::env::var("CT_AGENT_EDGE").ok().filter(|v| !v.is_empty()));
-    let channel_settings = match edge {
-        Some(e) => {
-            let cert = match cert_file.as_deref().map(std::fs::read_to_string).transpose() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("ct-agent topology join: the edge certificate file: {e}");
-                    return 1;
-                }
-            };
-            match super::config::edge_settings(&e, cert.as_deref()) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("ct-agent topology join: {e}");
-                    return crate::topology::EXIT_USAGE;
-                }
-            }
+    let channel_settings = match opts.settings(&[]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ct-agent topology join: {e}");
+            return crate::topology::EXIT_USAGE;
         }
-        None => Vec::new(),
     };
     let mut text = String::new();
     {
@@ -221,7 +222,7 @@ pub async fn run(args: &[String]) -> i32 {
     match client.send(req).await {
         Ok(_) => {
             eprintln!("The owner's `topology codes list` and `topology codes confirm` fetch the claim themselves.");
-            eprintln!("Claim sent. After the keeper approves it, run: ct-agent node run --scope {scope}{}   (preview)", if channel_settings.is_empty() { " --edge host:port" } else { "" });
+            eprintln!("Claim sent. After the keeper approves it, run: ct-agent node run --scope {scope}{}   (preview)", if !channel_settings.iter().any(|(k, _)| k == "CT_CHANNEL_BROKER") { " --edge host:port" } else { "" });
             0
         }
         Err(e) => {

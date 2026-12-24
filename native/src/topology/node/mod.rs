@@ -76,41 +76,45 @@ mod run_main {
     use crate::topology::keys::Store;
     use std::sync::Arc;
 
-    /// `--scope`, and the edge given for this run (`--edge`, `--edge-cert-file`).
+    /// `--scope`, the machine options of this run and the local forwards.
     struct Args {
         scope: String,
-        edge: Option<String>,
-        cert_file: Option<String>,
+        opts: super::config::MachineOpts,
+        forwards: Vec<(String, u16)>,
     }
+
+    const USAGE: &str = "usage: ct-agent node run --scope <name> [options]   (preview)\n\nRuns this machine of the signed topology it joined. It waits for the owner's approval, enrols its connections with the control plane and keeps them up.\n\noptions:\n  --scope <name>           the machine's name from `topology join` (required)\n  --forward <service>=<port>  listen on 127.0.0.1:<port> and carry it to <service> of a connection this machine starts (repeatable; one service per connection)";
 
     fn scope_of(args: &[String]) -> Result<Args, String> {
         let mut it = args.iter();
-        let (mut scope, mut edge, mut cert_file) = (None, None, None);
+        let mut scope = None;
+        let mut opts = super::config::MachineOpts::default();
+        let mut forwards: Vec<(String, u16)> = Vec::new();
         while let Some(a) = it.next() {
+            if opts.take(a, &mut it)? {
+                continue;
+            }
             match a.as_str() {
                 "--scope" => scope = Some(it.next().ok_or("--scope needs a name")?.clone()),
-                "--edge" => edge = Some(it.next().ok_or("--edge needs host:port")?.clone()),
-                "--edge-cert-file" => cert_file = Some(it.next().ok_or("--edge-cert-file needs a path")?.clone()),
+                "--forward" => {
+                    let v = it.next().ok_or("--forward needs <service>=<port>")?;
+                    let (name, port) = v.split_once('=').ok_or("--forward is <service>=<port>")?;
+                    let port: u16 = port.parse().ok().filter(|p| *p != 0).ok_or("--forward: the port is a number from 1 to 65535")?;
+                    if name.is_empty() || forwards.iter().any(|(n, p)| n == name || *p == port) {
+                        return Err("--forward: a service and a port may be named once each".to_string());
+                    }
+                    forwards.push((name.to_string(), port));
+                }
                 other => return Err(format!("unknown argument '{other}'")),
             }
         }
-        Ok(Args { scope: scope.ok_or_else(|| "--scope <name> is required".to_string())?, edge, cert_file })
+        Ok(Args { scope: scope.ok_or_else(|| "--scope <name> is required".to_string())?, opts, forwards })
     }
 
-    /// The machine settings of this run: what join stored, replaced by what this run names.
-    pub(super) fn machine_settings(stored: &[(String, String)], edge: Option<&str>, cert_file: Option<&str>) -> Result<Vec<(String, String)>, String> {
-        let mut machine: Vec<(String, String)> = stored.to_vec();
-        let given = edge.map(str::to_string).or_else(|| std::env::var("CT_AGENT_EDGE").ok().filter(|v| !v.is_empty()).filter(|_| !machine.iter().any(|(k, _)| k == "CT_CHANNEL_BROKER")));
-        if let Some(edge) = given {
-            let cert = match cert_file {
-                Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("the edge certificate file: {e}"))?),
-                None => None,
-            };
-            for (k, v) in super::config::edge_settings(&edge, cert.as_deref())? {
-                machine.retain(|(n, _)| *n != k);
-                machine.push((k, v));
-            }
-        }
+    /// The machine settings of this run: what join stored, changed by what this run names. An
+    /// edge address is required: without one no connection can be made.
+    pub(super) fn machine_settings(stored: &[(String, String)], opts: &super::config::MachineOpts) -> Result<Vec<(String, String)>, String> {
+        let machine = opts.settings(stored)?;
         if !machine.iter().any(|(k, _)| k == "CT_CHANNEL_BROKER") {
             return Err("no edge address is known. Give it with --edge host:port (at join or here), or set CT_AGENT_EDGE".to_string());
         }
@@ -118,10 +122,14 @@ mod run_main {
     }
 
     pub async fn run(args: &[String]) -> i32 {
-        let Args { scope, edge, cert_file } = match scope_of(args) {
+        if args.iter().any(|a| a == "--help" || a == "-h") {
+            println!("{USAGE}\n{}", super::config::MachineOpts::HELP);
+            return 0;
+        }
+        let Args { scope, opts, forwards } = match scope_of(args) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("ct-agent node run: {e}\nusage: ct-agent node run --scope <name> [--edge host:port] [--edge-cert-file <path>]   (preview)");
+                eprintln!("ct-agent node run: {e}\n{USAGE}\n{}", super::config::MachineOpts::HELP);
                 return crate::topology::EXIT_USAGE;
             }
         };
@@ -176,15 +184,16 @@ mod run_main {
                 return 1;
             }
         };
-        let machine = match machine_settings(&pinned.channel_settings, edge.as_deref(), cert_file.as_deref()) {
+        let machine = match machine_settings(&pinned.channel_settings, &opts) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("ct-agent node run: {e}");
                 return crate::topology::EXIT_USAGE;
             }
         };
+        eprintln!("ct-agent node run: {}", super::config::path_words(&machine));
         let runner = match super::child::ProcRunner::new(program, dir.clone(), &bundle, pinned.cp_url.clone(), machine, Timing::default().housekeeping) {
-            Ok(r) => r,
+            Ok(r) => r.with_forwards(forwards),
             Err(e) => {
                 eprintln!("ct-agent node run: {e}");
                 return 1;
@@ -245,17 +254,29 @@ mod run_main {
 
         #[test]
         fn the_edge_comes_from_join_or_this_run_and_without_one_the_node_says_so() {
+            let opts = |e: Option<&str>| super::super::config::MachineOpts { edge: e.map(str::to_string), ..Default::default() };
             let stored = vec![("CT_CHANNEL_BROKER".to_string(), "old.example:1".to_string()), ("CT_CHANNEL_RELAY".to_string(), "old.example:1".to_string())];
             let get = |m: &[(String, String)], k: &str| m.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-            let kept = machine_settings(&stored, None, None).unwrap();
+            let kept = machine_settings(&stored, &opts(None)).unwrap();
             assert_eq!(get(&kept, "CT_CHANNEL_BROKER").as_deref(), Some("old.example:1"));
-            let over = machine_settings(&stored, Some("new.example:2"), None).unwrap();
+            let over = machine_settings(&stored, &opts(Some("new.example:2"))).unwrap();
             assert_eq!((get(&over, "CT_CHANNEL_BROKER").as_deref(), get(&over, "CT_CHANNEL_RELAY").as_deref()), (Some("new.example:2"), Some("new.example:2")));
             assert_eq!(over.iter().filter(|(k, _)| k == "CT_CHANNEL_BROKER").count(), 1);
-            assert!(machine_settings(&stored, Some("not an address"), None).is_err());
-            let none = machine_settings(&[], None, None);
+            assert!(machine_settings(&stored, &opts(Some("not an address"))).is_err());
+            let none = machine_settings(&[], &opts(None));
             if std::env::var("CT_AGENT_EDGE").map_or(true, |v| v.is_empty()) {
                 assert!(none.unwrap_err().contains("--edge host:port"));
+            }
+        }
+
+        #[test]
+        fn the_options_of_a_run_are_read_and_a_wrong_one_is_refused() {
+            let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+            let a = scope_of(&v(&["--scope", "s", "--edge", "e:1", "--listen", "0.0.0.0:2", "--forward", "web=18080", "--forward", "db=15432"])).unwrap();
+            assert_eq!((a.scope.as_str(), a.opts.edge.as_deref(), a.opts.listen.as_deref()), ("s", Some("e:1"), Some("0.0.0.0:2")));
+            assert_eq!(a.forwards, vec![("web".to_string(), 18080), ("db".to_string(), 15432)]);
+            for bad in [&["--scope", "s", "--forward", "web"][..], &["--scope", "s", "--forward", "web=0"], &["--scope", "s", "--forward", "a=1", "--forward", "b=1"], &["--scope", "s", "--forward", "a=1", "--forward", "a=2"], &["--scope", "s", "--nonsense"], &["--edge", "e:1"]] {
+                assert!(scope_of(&v(bad)).is_err(), "{bad:?}");
             }
         }
     }

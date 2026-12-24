@@ -78,6 +78,91 @@ pub fn forward_setting(spec: &ChannelSpec, forwards: &[(String, u16)]) -> Result
     }
 }
 
+/// What a person says about this machine's way to the edge: the options `topology join` and
+/// `node run` share. Nothing here is trusted input; see [`edge_settings`].
+#[derive(Default, Debug)]
+pub struct MachineOpts {
+    pub edge: Option<String>,
+    pub cert_file: Option<String>,
+    pub listen: Option<String>,
+    pub advertise: Option<String>,
+}
+
+impl MachineOpts {
+    /// The text of these options for a help page.
+    pub const HELP: &'static str = "  --edge host:port         the edge this machine connects through (default: the CT_AGENT_EDGE variable)\n  --edge-cert-file <path>  the edge's certificate as hex text, so the connection to it is checked\n  --listen host:port       accept direct connections on this address (without it the machine uses the edge only)\n  --advertise host:port    the address others reach --listen at (default: the --listen address)";
+
+    /// Take `arg` and its value if it is one of these options. `Ok(false)`: not one of them.
+    pub fn take(&mut self, arg: &str, it: &mut std::slice::Iter<'_, String>) -> Result<bool, String> {
+        let slot = match arg {
+            "--edge" => &mut self.edge,
+            "--edge-cert-file" => &mut self.cert_file,
+            "--listen" => &mut self.listen,
+            "--advertise" => &mut self.advertise,
+            _ => return Ok(false),
+        };
+        *slot = Some(it.next().ok_or_else(|| format!("{arg} needs a value"))?.clone());
+        Ok(true)
+    }
+
+    /// The machine settings these options make on top of `stored` (what an earlier `join` kept).
+    /// With no address to listen on the machine uses the edge only (relay-only), which needs no
+    /// open port; with `--listen` it also accepts direct connections.
+    pub fn settings(&self, stored: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
+        let mut machine: Vec<(String, String)> = stored.to_vec();
+        let put = |m: &mut Vec<(String, String)>, k: &str, v: String| {
+            m.retain(|(n, _)| n != k);
+            m.push((k.to_string(), v));
+        };
+        let has = |m: &[(String, String)], k: &str| m.iter().any(|(n, _)| n == k);
+        let edge = self.edge.clone().or_else(|| std::env::var("CT_AGENT_EDGE").ok().filter(|v| !v.is_empty()).filter(|_| !has(&machine, "CT_CHANNEL_BROKER")));
+        if let Some(edge) = edge {
+            let cert = match &self.cert_file {
+                Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("the edge certificate file: {e}"))?),
+                None => None,
+            };
+            for (k, v) in edge_settings(&edge, cert.as_deref())? {
+                put(&mut machine, &k, v);
+            }
+        }
+        if self.advertise.is_some() && self.listen.is_none() {
+            return Err("--advertise needs --listen".to_string());
+        }
+        if let Some(listen) = &self.listen {
+            let listen = hostport(listen, "--listen")?;
+            let advertise = match &self.advertise {
+                Some(a) => hostport(a, "--advertise")?,
+                None => listen.clone(),
+            };
+            put(&mut machine, "CT_CHANNEL_LISTEN", listen);
+            put(&mut machine, "CT_CHANNEL_ADVERTISE", advertise);
+            machine.retain(|(n, _)| n != "CT_CHANNEL_RELAY_ONLY");
+        } else if !has(&machine, "CT_CHANNEL_LISTEN") && !has(&machine, "CT_CHANNEL_RELAY_ONLY") {
+            put(&mut machine, "CT_CHANNEL_RELAY_ONLY", "1".to_string());
+        }
+        Ok(machine)
+    }
+}
+
+/// The way a machine reaches its peers, in words (for `node run` to say).
+pub fn path_words(machine: &[(String, String)]) -> String {
+    let get = |k: &str| machine.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    match (get("CT_CHANNEL_LISTEN"), get("CT_CHANNEL_ADVERTISE")) {
+        (Some(l), Some(a)) => format!("through the edge {} and directly: listening on {l}, reachable at {a}", get("CT_CHANNEL_BROKER").unwrap_or("?")),
+        _ => format!("through the edge {} only (no --listen address, so no direct connections)", get("CT_CHANNEL_BROKER").unwrap_or("?")),
+    }
+}
+
+fn hostport(v: &str, what: &str) -> Result<String, String> {
+    let v = v.trim();
+    let ok = v.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':')) && p.parse::<u16>().is_ok_and(|p| p != 0));
+    if ok {
+        Ok(v.to_string())
+    } else {
+        Err(format!("{what} '{v}' is not host:port"))
+    }
+}
+
 /// Names no source may set: they are written last and win.
 pub fn is_fixed(name: &str) -> bool {
     matches!(
@@ -274,5 +359,27 @@ mod tests {
         let mut acc = s.clone();
         acc.side = Side::Accept;
         assert_eq!(forward_setting(&acc, &[("web".into(), 1)]).unwrap(), None, "the accepting side listens for nobody");
+    }
+
+    #[test]
+    fn without_a_listen_address_a_machine_uses_the_edge_only_and_says_so() {
+        let o = MachineOpts { edge: Some("edge.example:7000".into()), ..Default::default() };
+        let m = o.settings(&[]).unwrap();
+        assert_eq!(get(&m, "CT_CHANNEL_RELAY_ONLY"), Some("1"));
+        assert!(get(&m, "CT_CHANNEL_LISTEN").is_none());
+        assert!(path_words(&m).contains("only"), "{}", path_words(&m));
+        // A direct path replaces the default; advertise defaults to listen.
+        let d = MachineOpts { listen: Some("0.0.0.0:7100".into()), ..Default::default() }.settings(&m).unwrap();
+        assert_eq!((get(&d, "CT_CHANNEL_LISTEN"), get(&d, "CT_CHANNEL_ADVERTISE"), get(&d, "CT_CHANNEL_RELAY_ONLY")), (Some("0.0.0.0:7100"), Some("0.0.0.0:7100"), None));
+        assert!(path_words(&d).contains("directly"));
+        let a = MachineOpts { listen: Some("0.0.0.0:7100".into()), advertise: Some("host.example:7100".into()), ..Default::default() }.settings(&[]).unwrap();
+        assert_eq!(get(&a, "CT_CHANNEL_ADVERTISE"), Some("host.example:7100"));
+        assert!(MachineOpts { advertise: Some("h:1".into()), ..Default::default() }.settings(&[]).is_err(), "advertise alone");
+        assert!(MachineOpts { listen: Some("nonsense".into()), ..Default::default() }.settings(&[]).is_err());
+        // What join kept holds when the run says nothing.
+        assert_eq!(get(&MachineOpts::default().settings(&d).unwrap(), "CT_CHANNEL_LISTEN"), Some("0.0.0.0:7100"));
+        for (k, _) in &d {
+            assert!(MACHINE_SETTINGS.contains(&k.as_str()), "{k}");
+        }
     }
 }
