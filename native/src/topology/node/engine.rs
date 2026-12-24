@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use super::cleanup;
 use super::lease::{Entry, Follower, OwnKeys, Refusal};
-use super::reconcile::{plan, Action, ChannelId, ChannelSpec, Live, Overlap};
-use super::source::{ChainSource, SourceError};
+use super::reconcile::{plan, Action, ChannelId, ChannelSpec, Desired, Live, Overlap};
+use super::source::{ChainSource, Enrolment, SourceError};
 use super::state::Dir;
 use crate::reconnect::Backoff;
 use crate::topology::keys::Store;
@@ -161,6 +161,13 @@ pub struct Engine<S: ChainSource, R: Runner> {
     fault: Arc<dyn Fault>,
     backoff: Backoff,
     last_fetch_ok: bool,
+    /// What the control plane was last told, by channel: the grant that was enrolled.
+    enrolled: BTreeMap<[u8; 32], Vec<u8>>,
+    /// Print notices to standard error (the real binary does; tests do not).
+    pub print: bool,
+    /// Not before this time is a failed enrolment tried again (the control plane limits requests).
+    next_enrol: u64,
+    last_said: String,
     /// Lines for the operator; kept short and free of secrets.
     pub log: Vec<String>,
 }
@@ -180,7 +187,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
                 log.push(format!("replay: {e}"));
             }
         }
-        Ok(Engine { follower, dir, store, scope: scope.to_string(), source, runner, timing, fault, backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300), u32::MAX), last_fetch_ok: true, log })
+        Ok(Engine { follower, dir, store, scope: scope.to_string(), source, runner, timing, fault, backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(300), u32::MAX), last_fetch_ok: true, enrolled: BTreeMap::new(), print: false, next_enrol: 0, last_said: String::new(), log })
     }
 
     /// The follower, read only.
@@ -300,6 +307,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
 
     async fn apply(&mut self, now: u64) -> Result<(), EngineError> {
         let desired = self.follower.desired(now);
+        self.enrol(desired.as_ref(), now).await;
         let live = self.runner.live(now);
         let steps = plan(desired.as_ref(), &live, now, self.timing.overlap);
         for step in steps {
@@ -321,7 +329,55 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
         Ok(())
     }
 
+    /// Say a line to the person (and keep it in the log). The same line twice in a row is said once.
+    fn say(&mut self, line: String) {
+        if self.print && self.last_said != line {
+            eprintln!("ct-agent node: {line}");
+        }
+        self.last_said = line.clone();
+        self.log.push(line);
+    }
+
+    /// Tell the control plane which channels this node serves, whenever the grant of one is new.
+    /// Without it the edge does not know the node. A refusal is said with the reason; the next
+    /// round tries again (a signed answer never depends on it).
+    async fn enrol(&mut self, desired: Option<&Desired>, now: u64) {
+        let Some(d) = desired else {
+            if self.follower.slot().is_none() {
+                self.say("waiting: this machine has not been approved yet (no place in the topology)".to_string());
+            } else {
+                self.say("waiting: no valid freshness proof or no connection to serve yet".to_string());
+            }
+            return;
+        };
+        let want: Vec<Enrolment> = d.channels.iter().filter(|(id, c)| self.enrolled.get(&id.0) != Some(&c.grant)).map(|(id, c)| Enrolment { channel: id.0, grant: c.grant.clone() }).collect();
+        if want.is_empty() {
+            if !d.channels.is_empty() {
+                self.say(format!("running {} connection(s) of revision {}", d.channels.len(), d.number));
+            }
+            return;
+        }
+        if now < self.next_enrol {
+            return;
+        }
+        match self.source.enroll(&want).await {
+            Ok(()) => {
+                for w in &want {
+                    self.enrolled.insert(w.channel, w.grant.clone());
+                }
+                self.say(format!("enrolled {} connection(s) with the control plane", want.len()));
+            }
+            Err(e) => {
+                self.next_enrol = now + 30;
+                self.say(format!("enrolment with the control plane failed ({e}); connections cannot start until it succeeds; trying again"));
+            }
+        }
+    }
+
     async fn remove_self(&mut self) -> Result<Exit, EngineError> {
+        if let Err(e) = self.source.withdraw().await {
+            self.log.push(format!("withdraw: {e}"));
+        }
         let live: Vec<ChannelId> = self.runner.live(0).keys().copied().collect();
         for id in live {
             self.fault.point("stop")?;

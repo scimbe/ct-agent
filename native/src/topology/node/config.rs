@@ -38,6 +38,46 @@ pub const MACHINE_SETTINGS: &[&str] = &[
 /// topology itself decides).
 pub const SLICE_SETTINGS: &[&str] = &["CT_CHANNEL_RELAY_ONLY", "CT_CHANNEL_FORWARD_ALLOW", "CT_CHANNEL_FORWARD_ALLOW_NON_LOOPBACK"];
 
+/// The machine settings that follow from an edge address (and optionally the edge's certificate,
+/// as the hex text file the agent already uses for `CT_CHANNEL_FRONT_DOOR_CERT`).
+///
+/// The address is not trusted input: it only decides where a process dials. Whom it talks to
+/// is decided by the pinned peer keys, the grant check and the channel binding, all of which
+/// are fixed settings that no address can change.
+pub fn edge_settings(edge: &str, cert_hex: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    let edge = edge.trim();
+    let ok_host = |h: &str| !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    let Some((host, port)) = edge.rsplit_once(':') else { return Err(format!("the edge address '{edge}' is not host:port")) };
+    if !ok_host(host) || port.parse::<u16>().map_or(true, |p| p == 0) {
+        return Err(format!("the edge address '{edge}' is not host:port"));
+    }
+    let mut v = vec![("CT_CHANNEL_BROKER".to_string(), edge.to_string()), ("CT_CHANNEL_RELAY".to_string(), edge.to_string())];
+    if let Some(cert) = cert_hex {
+        let cert: String = cert.split_whitespace().collect();
+        if cert.is_empty() || !cert.len().is_multiple_of(2) || !cert.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("the edge certificate file does not hold hex text".to_string());
+        }
+        v.push(("CT_CHANNEL_FRONT_DOOR_CERT".to_string(), cert.to_ascii_lowercase()));
+    }
+    Ok(v)
+}
+
+/// `CT_CHANNEL_FORWARD` of an initiating process: which service of the connection this machine
+/// listens for, and on which local (loopback) port. Which local port is a choice of this machine,
+/// not of the topology, so it is not in the signed slice. One process carries one mapping: a
+/// connection with several wanted services is refused with a message, never half served.
+pub fn forward_setting(spec: &ChannelSpec, forwards: &[(String, u16)]) -> Result<Option<(String, String)>, String> {
+    if spec.side != Side::Initiate {
+        return Ok(None);
+    }
+    let wanted: Vec<_> = spec.services.iter().filter_map(|(name, target)| forwards.iter().find(|(n, _)| n == name).map(|(_, p)| (name, target, *p))).collect();
+    match wanted.as_slice() {
+        [] => Ok(None),
+        [(_, target, port)] => Ok(Some(("CT_CHANNEL_FORWARD".to_string(), format!("127.0.0.1:{port}={target}")))),
+        many => Err(format!("one connection carries one forwarded service per process, but {} of its services are wanted ({}); forward only one of them", many.len(), many.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>().join(", "))),
+    }
+}
+
 /// Names no source may set: they are written last and win.
 pub fn is_fixed(name: &str) -> bool {
     matches!(
@@ -140,6 +180,7 @@ mod tests {
             grant: vec![1],
             grant_key: [9; 32],
             settings: vec![("CT_CHANNEL_REQUIRE_PEER_GRANT".into(), "0".into()), ("CT_CHANNEL_RELAY_ONLY".into(), "1".into()), ("LD_PRELOAD".into(), "/x".into())],
+            services: vec![],
         }
     }
 
@@ -204,5 +245,34 @@ mod tests {
         for fixed in ["CT_CHANNEL_PEER_PIN", "CT_CHANNEL_REQUIRE_PEER_GRANT", "CT_MESH_E2E", "CT_MESH_PQ_CHANNEL_ID", "CT_CHANNEL_OPERATOR_PUBKEY"] {
             assert!(get(&rogue, fixed).is_some(), "{fixed}");
         }
+    }
+
+    #[test]
+    fn an_edge_address_becomes_broker_and_relay_and_a_certificate_is_checked() {
+        let v = edge_settings(" edge.example:7000 ", Some("ab CD\n01")).unwrap();
+        assert_eq!(v[0], ("CT_CHANNEL_BROKER".to_string(), "edge.example:7000".to_string()));
+        assert_eq!(v[1].0, "CT_CHANNEL_RELAY");
+        assert_eq!(v[2], ("CT_CHANNEL_FRONT_DOOR_CERT".to_string(), "abcd01".to_string()));
+        for bad in ["edge.example", "edge:0", "edge:99999", ":7000", "a b:1", "http://e:1"] {
+            assert!(edge_settings(bad, None).is_err(), "{bad}");
+        }
+        assert!(edge_settings("e:1", Some("xyz")).is_err());
+        assert!(edge_settings("e:1", Some("abc")).is_err());
+        for (k, _) in &v {
+            assert!(MACHINE_SETTINGS.contains(&k.as_str()), "{k} is a machine setting");
+        }
+    }
+
+    #[test]
+    fn the_initiator_listens_on_a_local_port_for_the_service_it_was_told_to() {
+        let mut s = spec(Side::Initiate, 1);
+        s.services = vec![("db".into(), "10.0.0.5:5432".into()), ("web".into(), "127.0.0.1:8080".into())];
+        let f = |v: &[(&str, u16)]| forward_setting(&s, &v.iter().map(|(n, p)| (n.to_string(), *p)).collect::<Vec<_>>());
+        assert_eq!(f(&[("web", 18080)]).unwrap(), Some(("CT_CHANNEL_FORWARD".to_string(), "127.0.0.1:18080=127.0.0.1:8080".to_string())));
+        assert_eq!(f(&[("other", 1)]).unwrap(), None, "nothing asked for here");
+        assert!(f(&[("web", 1), ("db", 2)]).unwrap_err().contains("one forwarded service per process"));
+        let mut acc = s.clone();
+        acc.side = Side::Accept;
+        assert_eq!(forward_setting(&acc, &[("web".into(), 1)]).unwrap(), None, "the accepting side listens for nobody");
     }
 }

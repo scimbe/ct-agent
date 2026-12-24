@@ -72,6 +72,9 @@ pub struct ChannelSpec {
     /// Non-secret settings the slice gives (edge addresses, listen address, forward targets).
     /// Only names in [`crate::topology::node::config::SLICE_SETTINGS`] reach a process.
     pub settings: Vec<(String, String)>,
+    /// The services of the connection, `(name, host:port)`, ascending by name. The accepting
+    /// side dials exactly these; the initiating side picks the one it listens for.
+    pub services: Vec<(String, String)>,
 }
 
 impl ChannelSpec {
@@ -97,6 +100,10 @@ impl ChannelSpec {
         }
         put(b"grant", &self.grant);
         put(b"grant_key", &self.grant_key);
+        for (n, t) in &self.services {
+            put(b"service.name", n.as_bytes());
+            put(b"service.target", t.as_bytes());
+        }
         for (k, v) in &self.settings {
             put(k.as_bytes(), v.as_bytes());
         }
@@ -222,7 +229,7 @@ mod tests {
     }
 
     fn spec(id: u8, logical: &str, peer: PeerPin) -> ChannelSpec {
-        ChannelSpec { id: ChannelId([id; 32]), logical: logical.into(), side: Side::Initiate, builders: 1, peers: vec![peer], grant: vec![id], grant_key: [9; 32], settings: vec![] }
+        ChannelSpec { id: ChannelId([id; 32]), logical: logical.into(), side: Side::Initiate, builders: 1, peers: vec![peer], grant: vec![id], grant_key: [9; 32], settings: vec![], services: vec![] }
     }
 
     fn desired(specs: Vec<ChannelSpec>) -> Desired {

@@ -62,13 +62,14 @@ pub fn build_claim(inv: &Invitation, bundle: &NodeBundle, label: &str, via: Via,
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ct-agent topology join [--scope <name>] [--label <text>]   (preview)\n\nReads the invitation from standard input.");
+    eprintln!("usage: ct-agent topology join [--scope <name>] [--label <text>] [--edge host:port] [--edge-cert-file <path>]   (preview)\n\nReads the invitation from standard input. --edge names the edge this machine connects through (default: CT_AGENT_EDGE); it is only where the connection is made, never whom it is made with.");
     crate::topology::EXIT_USAGE
 }
 
 /// Run the command.
 pub async fn run(args: &[String]) -> i32 {
     let (mut scope, mut label) = (None, "this machine".to_string());
+    let (mut edge, mut cert_file) = (None::<String>, None::<String>);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -77,9 +78,31 @@ pub async fn run(args: &[String]) -> i32 {
                 Some(l) => label = l.clone(),
                 None => return usage(),
             },
+            "--edge" => edge = it.next().cloned(),
+            "--edge-cert-file" => cert_file = it.next().cloned(),
             _ => return usage(),
         }
     }
+    let edge = edge.or_else(|| std::env::var("CT_AGENT_EDGE").ok().filter(|v| !v.is_empty()));
+    let channel_settings = match edge {
+        Some(e) => {
+            let cert = match cert_file.as_deref().map(std::fs::read_to_string).transpose() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("ct-agent topology join: the edge certificate file: {e}");
+                    return 1;
+                }
+            };
+            match super::config::edge_settings(&e, cert.as_deref()) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("ct-agent topology join: {e}");
+                    return crate::topology::EXIT_USAGE;
+                }
+            }
+        }
+        None => Vec::new(),
+    };
     let mut text = String::new();
     {
         use std::io::Read;
@@ -157,7 +180,7 @@ pub async fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Err(e) = dir.ensure().and_then(|()| dir.save_pinned(&Pinned { topology: topology_hex.clone(), genesis: head.genesis.clone(), cp_url: inv.cp_url.clone(), channel_settings: Vec::new() })) {
+    if let Err(e) = dir.ensure().and_then(|()| dir.save_pinned(&Pinned { topology: topology_hex.clone(), genesis: head.genesis.clone(), cp_url: inv.cp_url.clone(), channel_settings: channel_settings.clone() })) {
         eprintln!("ct-agent topology join: {e}");
         return 1;
     }
@@ -184,7 +207,7 @@ pub async fn run(args: &[String]) -> i32 {
     };
     match client.send(req).await {
         Ok(_) => {
-            eprintln!("Claim sent. After the keeper approves it, run: ct-agent node run --scope {scope}   (preview)");
+            eprintln!("Claim sent. After the keeper approves it, run: ct-agent node run --scope {scope}{}   (preview)", if channel_settings.is_empty() { " --edge host:port" } else { "" });
             0
         }
         Err(e) => {

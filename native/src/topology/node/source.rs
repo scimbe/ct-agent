@@ -57,6 +57,15 @@ pub struct LeaseProof {
     pub renewal: Option<Vec<u8>>,
 }
 
+/// One connection the node asks the control plane to list among the members of a channel
+/// (ADR-0029: enrolment). The Noise attestation is made by the transport, which holds the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enrolment {
+    pub channel: [u8; 32],
+    /// The encoded `SignedChannelGrant` of this node for the channel.
+    pub grant: Vec<u8>,
+}
+
 /// The inputs of one topology, for one node.
 #[allow(async_fn_in_trait)]
 pub trait ChainSource {
@@ -64,4 +73,13 @@ pub trait ChainSource {
     async fn chain_after(&self, after: u64, epoch: u64) -> Result<ChainBatch, SourceError>;
     /// The sealed slice of `slot`, if one is newer than revision `after`.
     async fn slice(&self, slot: [u8; 32], after: u64) -> Result<Option<Vec<u8>>, SourceError>;
+    /// List this node as a member of these channels (`POST …/enroll`), holder-signed. Repeating
+    /// it with the same entries is harmless. The default does nothing: a test source has no such route.
+    async fn enroll(&self, _entries: &[Enrolment]) -> Result<(), SourceError> {
+        Ok(())
+    }
+    /// Take this node's entries back (`POST …/withdraw`). Best effort.
+    async fn withdraw(&self) -> Result<(), SourceError> {
+        Ok(())
+    }
 }

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use super::engine::{Crashed, Engine, EngineError, Exit, Fault, NoFault, Runner, Timing};
 use super::fixture::*;
 use super::reconcile::{ChannelId, ChannelSpec, Live};
-use super::source::{ChainBatch, ChainSource, LeaseProof, SourceError};
+use super::source::{ChainBatch, ChainSource, Enrolment, LeaseProof, SourceError};
 use super::state::{Dir, Pinned};
 use crate::topology::keys::Store;
 
@@ -27,6 +27,10 @@ struct Script {
     /// Answer "not found" to everything (a node the provider pretends not to know).
     refuse: bool,
     asked: usize,
+    /// Enrolments received (one entry per call), and an answer to give instead of taking them.
+    enrolled: Vec<Vec<Enrolment>>,
+    enrol_refuses: Option<String>,
+    withdrawn: usize,
 }
 
 #[derive(Clone, Default)]
@@ -48,6 +52,18 @@ impl ChainSource for Cp {
             lease: s.lease.clone().map(|(lease, delegation)| LeaseProof { lease, delegation, renewal: None }),
             more: false,
         })
+    }
+    async fn enroll(&self, entries: &[Enrolment]) -> Result<(), SourceError> {
+        let mut s = self.0.borrow_mut();
+        if let Some(why) = &s.enrol_refuses {
+            return Err(SourceError::Refused(why.clone()));
+        }
+        s.enrolled.push(entries.to_vec());
+        Ok(())
+    }
+    async fn withdraw(&self) -> Result<(), SourceError> {
+        self.0.borrow_mut().withdrawn += 1;
+        Ok(())
     }
     async fn slice(&self, _slot: [u8; 32], after: u64) -> Result<Option<Vec<u8>>, SourceError> {
         let s = self.0.borrow();
@@ -391,6 +407,37 @@ fn the_unfaulted_scenario_does_what_it_says() {
         assert!(eng.tick(NOW + 2).await.unwrap().is_none());
         assert_eq!(rig.running(), before);
         assert_eq!(rig.machine.0.borrow().starts, 1);
+    });
+}
+
+/// A node tells the control plane which channels it serves before they can connect: once per
+/// new grant, not on every round; a refusal is said with its reason and tried again later.
+#[test]
+fn the_node_enrols_its_channels_and_says_why_when_that_fails() {
+    rt().block_on(async {
+        let mut rig = Rig::new(prepare());
+        let mut eng = rig.engine(Arc::new(NoFault), NOW);
+        rig.serve(0);
+        rig.cp.0.borrow_mut().enrol_refuses = Some("the control plane does not list this machine as admitted (404)".into());
+        assert!(eng.tick(NOW + 1).await.unwrap().is_none());
+        assert!(rig.cp.0.borrow().enrolled.is_empty());
+        assert!(eng.log.iter().any(|l| l.contains("enrolment with the control plane failed") && l.contains("404")), "{:?}", eng.log);
+        // Not hammered: the next round inside the pause asks nothing.
+        rig.cp.0.borrow_mut().enrol_refuses = None;
+        assert!(eng.housekeeping(NOW + 5).await.unwrap().is_none());
+        assert!(rig.cp.0.borrow().enrolled.is_empty(), "the pause holds");
+        // After it, it goes through, once, with the grant of the slice.
+        assert!(eng.housekeeping(NOW + 40).await.unwrap().is_none());
+        assert_eq!(rig.cp.0.borrow().enrolled.len(), 1);
+        assert_eq!(rig.cp.0.borrow().enrolled[0].len(), 1);
+        for t in [NOW + 45, NOW + 50] {
+            assert!(eng.housekeeping(t).await.unwrap().is_none());
+        }
+        assert_eq!(rig.cp.0.borrow().enrolled.len(), 1, "an enrolled grant is not enrolled again");
+        // A restart enrols again (the control plane keeps the same row: idempotent).
+        let mut eng2 = rig.engine(Arc::new(NoFault), NOW + 60);
+        assert!(eng2.tick(NOW + 61).await.unwrap().is_none());
+        assert_eq!(rig.cp.0.borrow().enrolled.len(), 2);
     });
 }
 

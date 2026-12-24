@@ -175,6 +175,7 @@ pub struct ProcRunner {
     mlkem_seed: Arc<Zeroizing<[u8; 64]>>,
     cp_url: String,
     machine: Vec<(String, String)>,
+    forwards: Vec<(String, u16)>,
     ready_after: u64,
     pace: Pace,
     handles: BTreeMap<ChannelId, Handle>,
@@ -193,10 +194,17 @@ impl ProcRunner {
             mlkem_seed: Arc::new(Zeroizing::new(*bundle.mlkem.expose())),
             cp_url,
             machine,
+            forwards: Vec::new(),
             ready_after,
             pace: Pace::default(),
             handles: BTreeMap::new(),
         })
+    }
+
+    /// The services this machine listens for locally, `(service name, loopback port)`.
+    pub fn with_forwards(mut self, forwards: Vec<(String, u16)>) -> Self {
+        self.forwards = forwards;
+        self
     }
 
     /// Different pacing (tests).
@@ -237,7 +245,10 @@ impl Runner for ProcRunner {
         write_mesh_key(&mesh_key, &self.mlkem_seed).map_err(|e| format!("mesh key file: {e}"))?;
         let peers_file = self.dir.peers_path(&id_hex);
         write_peers(&peers_file, spec.peers.iter().map(|p| (p.noise, p.mlkem.as_slice()))).map_err(|e| format!("peers file: {e}"))?;
-        let env = super::config::child_env(spec, lease_secs, &self.cp_url, &self.machine, &mesh_key, &peers_file);
+        let mut env = super::config::child_env(spec, lease_secs, &self.cp_url, &self.machine, &mesh_key, &peers_file);
+        if let Some(f) = super::config::forward_setting(spec, &self.forwards)? {
+            env.push(f);
+        }
         let grant = Zeroizing::new(spec.grant.iter().map(|x| format!("{x:02x}")).collect::<String>());
         let job = ChildJob {
             program: self.program.clone(),
@@ -319,16 +330,38 @@ mod tests {
     async fn secrets_arrive_through_the_pipe_and_never_through_argv_or_the_starting_environment() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("seen");
+        let done = dir.path().join("done");
         let secret = "5ec7e7-value-that-must-not-leak";
         std::env::set_var("CT_TEST_PARENT_CANARY", "canary-in-the-parents-environment");
-        // The child writes its environment and what it reads from fd 4 to files.
-        let script = format!("env > {o}.env; cat <&4 > {o}.fd; echo \"$0 $*\" > {o}.argv", o = out.display());
-        let (end, spawns) = observe(job(&script, vec![("CT_CHANNEL_GRANT", secret)], fast()), 3000).await;
-        assert!(end.is_none() || end == Some(ChildEnd::Stopped));
-        assert!(!spawns.is_empty());
+        // The child writes its environment and what it reads from fd 4 to files, then makes `done`
+        // appear by a rename (so it is never seen half written) and stays alive. It stays alive on
+        // purpose: a child that ends is started again, and the next start truncates the very files
+        // this test reads. The test waits for `done`, not for a time.
+        let script = format!(
+            "env > {o}.env; cat <&4 > {o}.fd; echo \"$0 $*\" > {o}.argv; echo ready > {o}.tmp; mv {o}.tmp {d}; exec sleep 60",
+            o = out.display(),
+            d = done.display()
+        );
+        let life = Arc::new(Lifeline::new().unwrap());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut task = tokio::spawn(run_child(job(&script, vec![("CT_CHANNEL_GRANT", secret)], fast()), life, stop_rx, Some(tx)));
+        // The bound is only for a child that never gets there; a healthy one takes milliseconds.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done.exists() {
+            assert!(Instant::now() < deadline, "the child did not report in 60 s");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let env = std::fs::read_to_string(format!("{}.env", out.display())).unwrap();
         let fd = std::fs::read_to_string(format!("{}.fd", out.display())).unwrap();
         let argv = std::fs::read_to_string(format!("{}.argv", out.display())).unwrap();
+        stop_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(8), &mut task).await;
+        let mut starts = 0;
+        while rx.try_recv().is_ok() {
+            starts += 1;
+        }
+        assert_eq!(starts, 1, "the child was started once and stayed");
         assert!(fd.contains(&format!("CT_CHANNEL_GRANT={secret}")), "the secret is on the descriptor: {fd:?}");
         assert!(!env.contains(secret), "not in the environment the child starts with");
         assert!(!argv.contains(secret), "not on the command line");

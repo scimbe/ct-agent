@@ -76,23 +76,52 @@ mod run_main {
     use crate::topology::keys::Store;
     use std::sync::Arc;
 
-    fn scope_of(args: &[String]) -> Result<String, String> {
+    /// `--scope`, and the edge given for this run (`--edge`, `--edge-cert-file`).
+    struct Args {
+        scope: String,
+        edge: Option<String>,
+        cert_file: Option<String>,
+    }
+
+    fn scope_of(args: &[String]) -> Result<Args, String> {
         let mut it = args.iter();
-        let mut scope = None;
+        let (mut scope, mut edge, mut cert_file) = (None, None, None);
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--scope" => scope = Some(it.next().ok_or("--scope needs a name")?.clone()),
+                "--edge" => edge = Some(it.next().ok_or("--edge needs host:port")?.clone()),
+                "--edge-cert-file" => cert_file = Some(it.next().ok_or("--edge-cert-file needs a path")?.clone()),
                 other => return Err(format!("unknown argument '{other}'")),
             }
         }
-        scope.ok_or_else(|| "--scope <name> is required".to_string())
+        Ok(Args { scope: scope.ok_or_else(|| "--scope <name> is required".to_string())?, edge, cert_file })
+    }
+
+    /// The machine settings of this run: what join stored, replaced by what this run names.
+    pub(super) fn machine_settings(stored: &[(String, String)], edge: Option<&str>, cert_file: Option<&str>) -> Result<Vec<(String, String)>, String> {
+        let mut machine: Vec<(String, String)> = stored.to_vec();
+        let given = edge.map(str::to_string).or_else(|| std::env::var("CT_AGENT_EDGE").ok().filter(|v| !v.is_empty()).filter(|_| !machine.iter().any(|(k, _)| k == "CT_CHANNEL_BROKER")));
+        if let Some(edge) = given {
+            let cert = match cert_file {
+                Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("the edge certificate file: {e}"))?),
+                None => None,
+            };
+            for (k, v) in super::config::edge_settings(&edge, cert.as_deref())? {
+                machine.retain(|(n, _)| *n != k);
+                machine.push((k, v));
+            }
+        }
+        if !machine.iter().any(|(k, _)| k == "CT_CHANNEL_BROKER") {
+            return Err("no edge address is known. Give it with --edge host:port (at join or here), or set CT_AGENT_EDGE".to_string());
+        }
+        Ok(machine)
     }
 
     pub async fn run(args: &[String]) -> i32 {
-        let scope = match scope_of(args) {
+        let Args { scope, edge, cert_file } = match scope_of(args) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("ct-agent node run: {e}\nusage: ct-agent node run --scope <name>   (preview)");
+                eprintln!("ct-agent node run: {e}\nusage: ct-agent node run --scope <name> [--edge host:port] [--edge-cert-file <path>]   (preview)");
                 return crate::topology::EXIT_USAGE;
             }
         };
@@ -147,7 +176,13 @@ mod run_main {
                 return 1;
             }
         };
-        let machine = pinned.channel_settings.clone();
+        let machine = match machine_settings(&pinned.channel_settings, edge.as_deref(), cert_file.as_deref()) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("ct-agent node run: {e}");
+                return crate::topology::EXIT_USAGE;
+            }
+        };
         let runner = match super::child::ProcRunner::new(program, dir.clone(), &bundle, pinned.cp_url.clone(), machine, Timing::default().housekeeping) {
             Ok(r) => r,
             Err(e) => {
@@ -162,7 +197,9 @@ mod run_main {
                 return 1;
             }
         };
-        let source = match HttpSource::new(&pinned.cp_url, topology, bundle.ed25519.expose()) {
+        let author = super::join::author_key(&bundle).public().encode();
+        let noise = ct_topology::seal::RecipientSecret::new(zeroize::Zeroizing::new(*bundle.x25519.expose()), ct_common::ctwrap::mlkem::MlKemKeypair::from_seed(bundle.mlkem.expose())).public().x25519;
+        let source = match HttpSource::new(&pinned.cp_url, topology, bundle.ed25519.expose(), author, noise) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("ct-agent node run: {e}");
@@ -177,6 +214,8 @@ mod run_main {
                 return 1;
             }
         };
+        engine.print = true;
+        eprintln!("ct-agent node run: started; it waits for approval and then connects (stop with Ctrl-C)");
         let stop = async {
             let _ = tokio::signal::ctrl_c().await;
         };
@@ -196,6 +235,27 @@ mod run_main {
             Err(e) => {
                 eprintln!("ct-agent node run: {e}");
                 1
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_edge_comes_from_join_or_this_run_and_without_one_the_node_says_so() {
+            let stored = vec![("CT_CHANNEL_BROKER".to_string(), "old.example:1".to_string()), ("CT_CHANNEL_RELAY".to_string(), "old.example:1".to_string())];
+            let get = |m: &[(String, String)], k: &str| m.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+            let kept = machine_settings(&stored, None, None).unwrap();
+            assert_eq!(get(&kept, "CT_CHANNEL_BROKER").as_deref(), Some("old.example:1"));
+            let over = machine_settings(&stored, Some("new.example:2"), None).unwrap();
+            assert_eq!((get(&over, "CT_CHANNEL_BROKER").as_deref(), get(&over, "CT_CHANNEL_RELAY").as_deref()), (Some("new.example:2"), Some("new.example:2")));
+            assert_eq!(over.iter().filter(|(k, _)| k == "CT_CHANNEL_BROKER").count(), 1);
+            assert!(machine_settings(&stored, Some("not an address"), None).is_err());
+            let none = machine_settings(&[], None, None);
+            if std::env::var("CT_AGENT_EDGE").map_or(true, |v| v.is_empty()) {
+                assert!(none.unwrap_err().contains("--edge host:port"));
             }
         }
     }

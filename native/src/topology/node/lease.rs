@@ -331,6 +331,7 @@ impl Follower {
                 grant: c.grant.grant.clone(),
                 grant_key,
                 settings: slice_settings(c),
+                services: c.services.iter().map(|s| (s.name.clone(), if s.host.contains(':') { format!("[{}]:{}", s.host, s.port) } else { format!("{}:{}", s.host, s.port) })).collect(),
             };
             channels.insert(id, spec);
         }
