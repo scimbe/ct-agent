@@ -1206,3 +1206,35 @@ fn a_server_date_is_read_and_nothing_else_is() {
     assert_eq!(parse_http_date("yesterday"), None);
     assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 PST"), None);
 }
+
+#[tokio::test]
+async fn the_freshness_lease_can_be_set_at_init_and_changed_by_a_plan_and_is_shown() {
+    let cp = start_cp().await;
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::at(root.path().join("keys"));
+    let http = Http::new(&cp.url).unwrap();
+    let ctx = Ctx::new(&store, SCOPE, &http);
+    // Out of range: refused before anything is created.
+    for bad in [0u64, 604_801] {
+        let e = init_with(&ctx, &cp.url, TOPO, &jwt("user-1"), Some(bad)).await.unwrap_err().to_string();
+        assert!(e.contains("1 second to 7 days"), "{e}");
+        assert!(!State::exists(&ctx.dir()));
+    }
+    init_with(&ctx, &cp.url, TOPO, &jwt("user-1"), Some(120)).await.unwrap();
+    let s = State::load(&ctx.dir()).unwrap();
+    assert_eq!(s.lease_secs, 120);
+    let d = s.plans[0].digest.clone();
+    let (_, screen) = approval_screen(&ctx, &d).unwrap();
+    assert!(screen.contains("Freshness lease 2 minutes"), "{screen}");
+    backup::make(&ctx, &root.path().join("b.ctbk"), &backup::Secret::Own(PASS.to_string())).await.unwrap();
+    approve(&ctx, &d).await.unwrap();
+    // The proof's lifetime is the lease.
+    let s = State::load(&ctx.dir()).unwrap();
+    assert!(s.lease_issued > 0 && s.lease_secs == 120);
+    // A later revision changes it, and the screen says so.
+    let (d2, text) = plan_topology_with(&ctx, TOPO, Some(3600)).await.unwrap();
+    assert!(text.contains("the freshness lease changes from 2 minutes to 1 hour"), "{text}");
+    assert_eq!(approve(&ctx, &d2).await.unwrap(), 2);
+    assert_eq!(State::load(&ctx.dir()).unwrap().lease_secs, 3600);
+    assert!(plan_topology_with(&ctx, TOPO, Some(0)).await.is_err());
+}

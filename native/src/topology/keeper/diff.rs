@@ -165,11 +165,16 @@ pub fn difference_of(s: &State, plan: &PlanData, old: &[AdmissionRecord], new: &
 }
 
 fn hours(secs: u64) -> String {
-    if secs.is_multiple_of(86_400) {
-        format!("{} day{}", secs / 86_400, if secs / 86_400 == 1 { "" } else { "s" })
+    let (n, unit) = if secs.is_multiple_of(86_400) {
+        (secs / 86_400, "day")
+    } else if secs.is_multiple_of(3600) {
+        (secs / 3600, "hour")
+    } else if secs.is_multiple_of(60) {
+        (secs / 60, "minute")
     } else {
-        format!("{} hours", secs / 3600)
-    }
+        (secs, "second")
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 /// The lease and grant lifetimes, when this revision is the first or changes either.

@@ -214,6 +214,24 @@ pub fn hash_of_difference(d: &Difference) -> String {
 /// genesis registration and the two delegations and is not needed again until a rebind, a
 /// recovery, a retirement or a deletion.
 pub async fn init<P: Provider>(ctx: &Ctx<'_, P>, cp_url: &str, topology_json: &str, login: &str) -> KResult<[u8; 32]> {
+    init_with(ctx, cp_url, topology_json, login, None).await
+}
+
+/// The freshness lease a topology may have: 1 second to 7 days (ADR-0029).
+pub fn check_lease_secs(n: u64) -> KResult<u64> {
+    if (1..=7 * 24 * 3600).contains(&n) {
+        Ok(n)
+    } else {
+        msg("the freshness lease is 1 second to 7 days (604800 seconds)")
+    }
+}
+
+/// As [`init`], with the freshness lease the first revision starts with (default one day).
+pub async fn init_with<P: Provider>(ctx: &Ctx<'_, P>, cp_url: &str, topology_json: &str, login: &str, lease_secs: Option<u64>) -> KResult<[u8; 32]> {
+    let lease_secs = match lease_secs {
+        Some(n) => check_lease_secs(n)?,
+        None => DEFAULT_LEASE_SECS,
+    };
     let dir = ctx.dir();
     let _l = ctx.lock()?;
     if State::exists(&dir) {
@@ -246,7 +264,7 @@ pub async fn init<P: Provider>(ctx: &Ctx<'_, P>, cp_url: &str, topology_json: &s
         naming_secret: encode(&rnd32()),
         claim_x25519: encode(&cx),
         claim_mlkem_seed: encode(&seed[..]),
-        lease_secs: DEFAULT_LEASE_SECS,
+        lease_secs,
         admission_secs: DEFAULT_ADMISSION_SECS,
         topology_json: String::new(),
         ..Default::default()
@@ -296,9 +314,17 @@ pub fn store_plan(s: &mut State, plan: PlanData, now: u64) -> KResult<(String, S
 }
 
 pub async fn plan_topology<P: Provider>(ctx: &Ctx<'_, P>, topology_json: &str) -> KResult<(String, String)> {
+    plan_topology_with(ctx, topology_json, None).await
+}
+
+/// As [`plan_topology`]; `lease_secs` sets the freshness lease from this revision on.
+pub async fn plan_topology_with<P: Provider>(ctx: &Ctx<'_, P>, topology_json: &str, lease_secs: Option<u64>) -> KResult<(String, String)> {
     let _l = ctx.lock()?;
     let mut s = State::load(&ctx.dir())?;
     let mut plan = base_plan(&s, PlanKind::Edit);
+    if let Some(n) = lease_secs {
+        plan.lease_secs = check_lease_secs(n)?;
+    }
     plan.topology_json = topology_json.to_string();
     ct_topology::file::parse_json(topology_json).map_err(|e| KErr::Msg(format!("the topology does not parse: {e}")))?;
     let r = store_plan(&mut s, plan, ctx.now)?;

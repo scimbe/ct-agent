@@ -23,6 +23,7 @@ struct Opts {
     keys: Option<PathBuf>,
     confirm: Option<String>,
     label: Option<String>,
+    lease_secs: Option<u64>,
     to: Option<PathBuf>,
     owner_keys: Option<PathBuf>,
     flags: Vec<String>,
@@ -30,13 +31,14 @@ struct Opts {
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, confirm: None, label: None, to: None, owner_keys: std::env::var_os("CT_TOPOLOGY_OWNER_KEYS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from), flags: vec![], rest: vec![] };
+    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, confirm: None, label: None, lease_secs: None, to: None, owner_keys: std::env::var_os("CT_TOPOLOGY_OWNER_KEYS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from), flags: vec![], rest: vec![] };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--scope" => o.scope = it.next().ok_or("--scope needs a value")?.clone(),
             "--url" => o.url = Some(it.next().ok_or("--url needs a value")?.clone()),
             "--file" => o.file = Some(it.next().ok_or("--file needs a value")?.into()),
+            "--lease-secs" => o.lease_secs = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--lease-secs needs a number of seconds")?),
             "--to" => o.to = Some(it.next().ok_or("--to needs a value")?.into()),
             "--owner-keys-dir" => o.owner_keys = Some(it.next().ok_or("--owner-keys-dir needs a value")?.into()),
             "--label" => o.label = Some(it.next().ok_or("--label needs a value")?.clone()),
@@ -185,7 +187,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
             let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <topology file> is needed".into()))?;
             let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             let login = login_token().await?;
-            let id = init(&ctx, &url, &text, &login).await?;
+            let id = init_with(&ctx, &url, &text, &login, o.lease_secs).await?;
             println!("topology {} created (nothing is signed yet).", ct_common::hex::encode(&id));
             println!("Next: `topology backup --file <path>` makes the backup and tries it; then `topology approve` signs the first plan.");
             println!("{}", owner_key_where(&keys, &o.scope));
@@ -198,7 +200,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
         "plan" => {
             let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <topology file> is needed".into()))?;
             let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            let (digest, shown) = plan_topology(&ctx, &text).await?;
+            let (digest, shown) = plan_topology_with(&ctx, &text, o.lease_secs).await?;
             print!("{shown}");
             println!("Approve with: topology approve {digest}");
         }
@@ -375,7 +377,10 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
                     if once {
                         break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    // The proof is renewed when half of its lease is left; a short lease is looked at
+                    // often enough for that (a quarter of the lease, at most a minute).
+                    let lease = State::load(&dir).map(|s| s.lease_secs).unwrap_or(0);
+                    tokio::time::sleep(std::time::Duration::from_secs(if lease == 0 { 60 } else { (lease / 4).clamp(1, 60) })).await;
                 }
             }
         },
@@ -430,7 +435,7 @@ pub fn help_text(group: Group, name: &str) -> Option<String> {
             "  --url <address>     the control plane to register the topology at (required)\n  --file <file>       the topology to start with (required)\nThe login comes from `ct-agent login`, or CT_OIDC_TOKEN / CT_OIDC_TOKEN_FILE.\n",
             "ct-agent topology init --url https://cp.example.org --file lab.json",
         ),
-        "plan" => ("  --file <file>       the changed topology to look at (required)\nNothing is signed; the screen shows who gains and who loses access.\n", "ct-agent topology plan --file lab.json"),
+        "plan" => ("  --file <file>       the changed topology to look at (required)\n  --lease-secs <n>    change the freshness lease from this revision on (1 to 604800)\nNothing is signed; the screen shows who gains and who loses access.\n", "ct-agent topology plan --file lab.json"),
         "approve" => (
             "  <digest>            the plan to sign, as `plan` printed it\n  --confirm <digest>  the full digest, when there is no terminal to type the first 8 characters on\n",
             "ct-agent topology approve 3fa9c1d2...",
@@ -447,7 +452,7 @@ pub fn help_text(group: Group, name: &str) -> Option<String> {
             "ct-agent topology backup --file /media/usb/keeper.ctbk",
         ),
         "keeper" => (
-            "  --once              one pass, then stop (default: repeat every minute)\n  status              one line about the state\n  recover             finish a restore: raise the epoch with the owner key\n  keep                call off a scheduled deletion\n  owner-key           say where the owner key is\n  owner-key export --to <dir> [--remove-local]\n                      write the owner key to another place, read it back, and remove it here\n",
+            "  --once              one pass, then stop (default: repeat, every minute or a quarter of the freshness lease if that is shorter)\n                      The freshness proof is renewed when half of the lease is left (a 120 second lease: about every 60 seconds).\n  status              one line about the state\n  recover             finish a restore: raise the epoch with the owner key\n  keep                call off a scheduled deletion\n  owner-key           say where the owner key is\n  owner-key export --to <dir> [--remove-local]\n                      write the owner key to another place, read it back, and remove it here\n",
             "ct-agent topology keeper --once",
         ),
         _ => return None,
