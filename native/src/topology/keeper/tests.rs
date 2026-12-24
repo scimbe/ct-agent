@@ -542,3 +542,97 @@ async fn retiring_empties_the_admissions_and_the_owner_can_then_erase() {
     erase(&fx.ctx(), &fx.login).await.unwrap();
     assert!(fx.http.head(&fx.id).await.is_err(), "gone at the provider");
 }
+
+#[tokio::test]
+async fn a_claim_whose_mac_does_not_hold_is_ignored() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    let text = issue_code(&fx.ctx(), "a", 0, true, false).await.unwrap();
+    let inv = Invitation::from_text(&text).unwrap();
+    // Someone who has the ticket (it travels through the provider) but not the code secret.
+    let mut wrong = inv.clone();
+    wrong.code_secret = [9; 32];
+    let (sealed, _) = node(10).claim(&wrong, Via::Direct, "intruder");
+    // It is sealed with a key derived from the wrong secret too: it does not even open.
+    node(10).send(&fx.cp, &inv, &sealed).await;
+    // And one that opens (right seal key) but carries a MAC of another secret.
+    let (_, mut c) = node(11).claim(&inv, Via::Direct, "forger");
+    c.mac = claim_mac(&[9; 32], &c);
+    let author = HybridSigningKey::from_secret_bytes(&claim_seal_secret(&inv.code_secret));
+    let to = RecipientPublic { x25519: inv.keeper_x25519, mlkem: MlKemPublicKey::from_bytes(&inv.keeper_mlkem).unwrap() };
+    let ctx = Context { topology: inv.topology, kind: Kind::Claim, object: ticket_tag(&inv.topology, &inv.ticket), epoch: 0, serial: 0 };
+    let forged = seal(&author, &[to], &ctx, &c.encode(), &mut OsRng).unwrap();
+    node(11).send(&fx.cp, &inv, &forged).await;
+    let rep = process_claims(&fx.ctx()).await.unwrap();
+    assert_eq!((rep.admitted.len(), rep.waiting), (0, 0), "{rep:?}");
+    assert!(!rep.ignored.is_empty());
+    assert_eq!(fx.state().number, 1);
+    assert!(!fx.state().codes[0].used, "a refused claim does not spend the code");
+}
+
+#[tokio::test]
+async fn a_number_that_was_signed_is_never_signed_again_with_other_content() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    let (d, _) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    // The record says revision 2 was signed already (as after a restore of an old state).
+    let mut s = fx.state();
+    s.signed.insert(key_of_for_test(s.epoch, 2), "ab".repeat(32));
+    s.save(&fx.ctx().dir()).unwrap();
+    let e = approve(&fx.ctx(), &d).await.unwrap_err().to_string();
+    assert!(e.contains("signed already"), "{e}");
+    assert_eq!(fx.state().number, 1);
+}
+
+fn key_of_for_test(epoch: u64, number: u64) -> String {
+    super::state::key_of(epoch, number)
+}
+
+#[tokio::test]
+async fn the_signed_lines_are_checked_against_the_lines_that_were_shown() {
+    use super::diff::{difference, old_lines, signed_matches_shown};
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    admit_direct(&fx, &node(10), "a").await;
+    admit_direct(&fx, &node(20), "b").await;
+    let s = fx.state();
+    let mut plan = super::state::PlanData { kind: super::state::PlanKind::Edit, topology_json: TOPO_NO_CONN.into(), slots: s.slots.clone(), revoked: s.revoked.clone(), lease_secs: s.lease_secs, admission_secs: s.admission_secs, repairs: vec![] };
+    let d = difference(&s, &plan, now_secs()).unwrap();
+    let old = old_lines(&s, now_secs()).unwrap();
+    let (honest, _) = super::build::records(&s, &plan, now_secs()).unwrap();
+    assert!(signed_matches_shown(&d, &old, &honest));
+    // One line more than shown, one line less than shown, a line for another holder.
+    let mut more = honest.clone();
+    more.push(old[0].clone());
+    more[0].holder = [5; 32];
+    assert!(!signed_matches_shown(&d, &old, &more));
+    assert!(!signed_matches_shown(&d, &old, &old), "keeping all the old lines when two were to go");
+    plan.topology_json = TOPO.into();
+    let d2 = difference(&s, &plan, now_secs()).unwrap();
+    assert!(!signed_matches_shown(&d2, &old, &[]), "dropping every line when none was to go");
+}
+
+#[tokio::test]
+async fn a_backup_whose_content_does_not_replay_does_not_pass_the_trial() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    admit_direct(&fx, &node(10), "a").await;
+    fx.backup().await;
+    let file = std::fs::read(fx.bak()).unwrap();
+    assert!(backup::check(&file, PASS, now_secs()).is_ok());
+    let plain = backup::open_for_test(&file, PASS);
+    let mut v: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    // The number says 3 where the chain ends at 2.
+    v["state"]["number"] = serde_json::json!(3);
+    assert!(backup::check(&backup::seal_for_test(&serde_json::to_vec(&v).unwrap(), PASS), PASS, now_secs()).is_err());
+    // The issuer key is not the one its delegation names.
+    let mut v: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    let keys = v["keys"].as_array_mut().unwrap();
+    let i = keys.iter().position(|k| k[0] == "issuer").unwrap();
+    keys[i][1] = serde_json::json!("11".repeat(64));
+    assert!(backup::check(&backup::seal_for_test(&serde_json::to_vec(&v).unwrap(), PASS), PASS, now_secs()).is_err());
+    // A chain that lost a bundle.
+    let mut v: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    v["state"]["bundles"] = serde_json::json!([]);
+    assert!(backup::check(&backup::seal_for_test(&serde_json::to_vec(&v).unwrap(), PASS), PASS, now_secs()).is_err());
+}

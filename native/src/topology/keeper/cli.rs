@@ -1,0 +1,269 @@
+//! The command line of the keeper: `topology init|keeper|plan|rebind|rollback|retire|approve|codes|backup`.
+//!
+//! Secrets never come in as arguments (they would show in the process list): the login is read
+//! from `CT_TOPOLOGY_LOGIN`, the backup passphrase from `CT_TOPOLOGY_BACKUP_PASSPHRASE`, and
+//! when a variable is not set, from one line of standard input.
+
+use std::io::BufRead;
+use std::path::PathBuf;
+
+use super::backup;
+use super::core::*;
+use super::provider::Http;
+use super::state::State;
+use crate::topology::keys::Store;
+use crate::topology::{EXIT_USAGE, Group};
+
+const FAILED: i32 = 1;
+
+struct Opts {
+    scope: String,
+    url: Option<String>,
+    file: Option<PathBuf>,
+    keys: Option<PathBuf>,
+    flags: Vec<String>,
+    rest: Vec<String>,
+}
+
+fn parse(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, flags: vec![], rest: vec![] };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--scope" => o.scope = it.next().ok_or("--scope needs a value")?.clone(),
+            "--url" => o.url = Some(it.next().ok_or("--url needs a value")?.clone()),
+            "--file" => o.file = Some(it.next().ok_or("--file needs a value")?.into()),
+            "--keys-dir" => o.keys = Some(it.next().ok_or("--keys-dir needs a value")?.into()),
+            f if f.starts_with("--") => o.flags.push(f.to_string()),
+            _ => o.rest.push(a.clone()),
+        }
+    }
+    Ok(o)
+}
+
+fn secret(var: &str, what: &str) -> Result<String, String> {
+    if let Ok(v) = std::env::var(var) {
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    eprintln!("{what} (one line, from standard input; or set {var}):");
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).map_err(|e| e.to_string())?;
+    let line = line.trim_end_matches(['\n', '\r']).to_string();
+    if line.is_empty() {
+        return Err(format!("no {what}"));
+    }
+    Ok(line)
+}
+
+fn store(o: &Opts) -> Result<Store, String> {
+    match &o.keys {
+        Some(p) => Ok(Store::at(p.clone())),
+        None => Store::default_location().map_err(|e| format!("no place for the keys: {e}")),
+    }
+}
+
+pub async fn run(_group: Group, command: &str, args: &[String]) -> i32 {
+    let o = match parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("ct-agent topology {command}: {e}");
+            return EXIT_USAGE;
+        }
+    };
+    match go(command, &o).await {
+        Ok(()) => 0,
+        Err(Fail::Usage(m)) => {
+            eprintln!("ct-agent topology {command}: {m}");
+            EXIT_USAGE
+        }
+        Err(Fail::Other(m)) => {
+            eprintln!("ct-agent topology {command}: {m}");
+            FAILED
+        }
+    }
+}
+
+enum Fail {
+    Usage(String),
+    Other(String),
+}
+
+impl<E: std::fmt::Display> From<E> for Fail {
+    fn from(e: E) -> Self {
+        Fail::Other(e.to_string())
+    }
+}
+
+fn usage<T>(m: &str) -> Result<T, Fail> {
+    Err(Fail::Usage(m.to_string()))
+}
+
+async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
+    let keys = store(o).map_err(Fail::Other)?;
+    let dir = keys.root().join(&o.scope);
+    // Everything but `init` and a restore talks to the control plane named in the state.
+    let url = match (command, &o.url) {
+        ("init", Some(u)) => u.clone(),
+        ("init", None) => return usage("--url <control plane address> is needed"),
+        _ if o.flags.iter().any(|f| f == "--restore") || (command == "backup" && o.rest.first().map(String::as_str) == Some("check")) => o.url.clone().unwrap_or_else(|| "http://127.0.0.1:1".into()),
+        _ => State::load(&dir)?.cp_url,
+    };
+    let http = Http::new(&url)?;
+    let ctx = Ctx::new(&keys, &o.scope, &http);
+    let word = o.rest.first().map(String::as_str);
+    match command {
+        "init" => {
+            let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <topology file> is needed".into()))?;
+            let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let login = secret("CT_TOPOLOGY_LOGIN", "login token").map_err(Fail::Other)?;
+            let id = init(&ctx, &url, &text, &login).await?;
+            println!("topology {} created (nothing is signed yet).", ct_common::hex::encode(&id));
+            println!("Next: `topology backup --file <path>` makes the backup and tries it; then `topology approve` signs the first plan.");
+            if let Ok(s) = State::load(&dir) {
+                if let Some(p) = s.plans.first() {
+                    println!("first plan: {}", p.digest);
+                }
+            }
+        }
+        "plan" => {
+            let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <topology file> is needed".into()))?;
+            let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let (digest, shown) = plan_topology(&ctx, &text).await?;
+            print!("{shown}");
+            println!("Approve with: topology approve {digest}");
+        }
+        "rollback" => {
+            let n: u64 = word.and_then(|w| w.parse().ok()).ok_or_else(|| Fail::Usage("rollback <revision number>".into()))?;
+            let (digest, shown) = plan_rollback(&ctx, n).await?;
+            print!("{shown}");
+            println!("Approve with: topology approve {digest}");
+        }
+        "retire" => {
+            if word == Some("erase") {
+                let login = secret("CT_TOPOLOGY_LOGIN", "login token").map_err(Fail::Other)?;
+                erase(&ctx, &login).await?;
+                println!("erased at the control plane.");
+            } else {
+                let (digest, shown) = plan_retire(&ctx).await?;
+                print!("{shown}");
+                println!("Approve with: topology approve {digest}");
+                println!("Afterwards, `topology retire erase` removes it at the control plane (owner key).");
+            }
+        }
+        "approve" => {
+            let digest = match word {
+                Some(d) => d.to_string(),
+                None => return usage("approve <digest of a plan>"),
+            };
+            let n = approve(&ctx, &digest).await?;
+            println!("revision {n} signed and published.");
+        }
+        "rebind" => {
+            let (node, index) = place(&o.rest)?;
+            let text = issue_code(&ctx, &node, index, o.flags.iter().any(|f| f == "--direct"), true).await?;
+            println!("{text}");
+            println!("Give this to the new machine. When it has claimed it, `topology codes confirm` with the fingerprint it shows moves the place (owner key).");
+        }
+        "codes" => match word {
+            Some("confirm") => {
+                let id: i64 = o.rest.get(1).and_then(|w| w.parse().ok()).ok_or_else(|| Fail::Usage("codes confirm <claim id> <fingerprint>".into()))?;
+                let fp = o.rest.get(2).cloned().ok_or_else(|| Fail::Usage("codes confirm <claim id> <fingerprint>".into()))?;
+                match confirm(&ctx, id, &fp).await? {
+                    ConfirmOutcome::Admitted(n) => println!("admitted; revision {n} signed and published."),
+                    ConfirmOutcome::PlanStored { digest, text } => {
+                        print!("{text}");
+                        println!("Approve with: topology approve {digest}");
+                    }
+                }
+            }
+            Some("list") => {
+                let s = State::load(&dir)?;
+                for a in &s.awaiting {
+                    println!("claim {}: {} for {}#{} \"{}\" fingerprint {}{}", a.claim_id, if a.rebind { "moves" } else { "joins" }, a.node, a.index, a.label, a.fingerprint, "");
+                }
+                if s.awaiting.is_empty() {
+                    println!("no claim is waiting.");
+                }
+            }
+            _ => {
+                let (node, index) = place(&o.rest)?;
+                let direct = o.flags.iter().any(|f| f == "--direct");
+                let text = issue_code(&ctx, &node, index, direct, false).await?;
+                println!("{text}");
+                if direct {
+                    println!("Direct code: an admission needs no typed fingerprint, so carry it to the machine yourself.");
+                } else {
+                    println!("This code may travel anywhere; the machine shows a fingerprint that you type back to admit it.");
+                }
+            }
+        },
+        "backup" => match word {
+            Some("check") => {
+                let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <backup>".into()))?;
+                let pass = secret("CT_TOPOLOGY_BACKUP_PASSPHRASE", "backup passphrase").map_err(Fail::Other)?;
+                let sum = backup::check(&std::fs::read(&file).map_err(|e| e.to_string())?, &pass, crate::topology::keeper::state::now_secs()).map_err(Fail::Other)?;
+                println!("the backup restores: epoch {}, revision {}, {} machine(s), owner key {}.", sum.epoch, sum.number, sum.machines, if sum.has_owner { "in it" } else { "not in it" });
+            }
+            _ if o.flags.iter().any(|f| f == "--restore") => {
+                let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <backup>".into()))?;
+                let pass = secret("CT_TOPOLOGY_BACKUP_PASSPHRASE", "backup passphrase").map_err(Fail::Other)?;
+                let sum = backup::restore(&keys, &o.scope, &std::fs::read(&file).map_err(|e| e.to_string())?, &pass, crate::topology::keeper::state::now_secs())?;
+                println!("restored epoch {} revision {} ({} machines). Nothing is signed yet: run `topology keeper recover` with the owner key to raise the epoch.", sum.epoch, sum.number, sum.machines);
+            }
+            _ => {
+                let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <where to write the backup>".into()))?;
+                let pass = secret("CT_TOPOLOGY_BACKUP_PASSPHRASE", "backup passphrase (at least 12 characters)").map_err(Fail::Other)?;
+                let sum = backup::make(&ctx, &file, &pass).await?;
+                println!("backup written to {} and tried: it restores revision {} at epoch {}.", file.display(), sum.number, sum.epoch);
+                println!("{}", backup::LOST_WITHOUT_BACKUP);
+            }
+        },
+        "keeper" => match word {
+            Some("recover") => {
+                let n = finish_recovery(&ctx, o.flags.iter().any(|f| f == "--accept-loss")).await?;
+                println!("epoch raised; revision {n} signed and published.");
+            }
+            Some("keep") => {
+                keep(&ctx).await?;
+                println!("a waiting deletion is called off.");
+            }
+            Some("status") => println!("{}", status_line(&dir)?),
+            Some("publish") => println!("revision {} is the head.", publish(&ctx).await?),
+            _ => {
+                let once = o.flags.iter().any(|f| f == "--once");
+                loop {
+                    let mut c = Ctx::new(&keys, &o.scope, &http);
+                    c.now = crate::topology::keeper::state::now_secs();
+                    match run_once(&c).await {
+                        Ok(r) => {
+                            for a in &r.alerts {
+                                eprintln!("ALERT: {a}");
+                            }
+                            if r.claims.waiting > 0 {
+                                println!("{} claim(s) wait for a typed fingerprint: `topology codes list`.", r.claims.waiting);
+                            }
+                        }
+                        Err(e) => eprintln!("keeper: {e}"),
+                    }
+                    if once {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+            }
+        },
+        _ => return usage("unknown command"),
+    }
+    Ok(())
+}
+
+fn place(rest: &[String]) -> Result<(String, u16), Fail> {
+    let node = rest.first().cloned().ok_or_else(|| Fail::Usage("name the place: <node> [index]".into()))?;
+    let index = match rest.get(1) {
+        Some(i) => i.parse().map_err(|_| Fail::Usage("the index is a number".into()))?,
+        None => 0,
+    };
+    Ok((node, index))
+}

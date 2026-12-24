@@ -236,3 +236,13 @@ fn role_of(n: &str) -> Role {
         _ => Role::Lease,
     }
 }
+
+#[cfg(test)]
+pub(super) fn open_for_test(file: &[u8], pass: &str) -> Vec<u8> {
+    open_bytes(file, pass).unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn seal_for_test(plain: &[u8], pass: &str) -> Vec<u8> {
+    seal_bytes(plain, pass, 1_000)
+}
