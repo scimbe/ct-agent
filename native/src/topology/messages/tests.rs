@@ -292,3 +292,16 @@ fn the_fingerprint_depends_on_each_key_and_has_one_shape() {
     t.mac = [0; 32];
     assert_eq!(t.fingerprint(), f);
 }
+
+#[test]
+fn the_claim_mac_needs_the_code_secret_and_covers_the_claim() {
+    let c = claim();
+    let m = claim_mac(&[3; 32], &c);
+    assert_ne!(m, claim_mac(&[4; 32], &c), "another code secret");
+    let mut other = c.clone();
+    other.holder[0] ^= 1;
+    assert_ne!(m, claim_mac(&[3; 32], &other), "another key in the claim");
+    let mut same = c.clone();
+    same.mac = [9; 32];
+    assert_eq!(m, claim_mac(&[3; 32], &same), "the MAC field is not an input");
+}

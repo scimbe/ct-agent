@@ -511,6 +511,20 @@ impl Claim {
     }
 }
 
+/// The MAC of a claim: HMAC-SHA-256 over [`Claim::mac_input`], keyed with
+/// `SHA-256("ct-join-1 claim mac" ‖ code secret)`. The keeper checks it against the code
+/// secret of the invitation it issued; the node sets [`Claim::mac`] to it. The provider never
+/// has the code secret, so it cannot make a claim the keeper takes for an invited one.
+pub fn claim_mac(code_secret: &[u8; 32], claim: &Claim) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let key_bytes = Sha256::digest([&b"ct-join-1 claim mac"[..], &code_secret[..]].concat());
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key_bytes);
+    let tag = ring::hmac::sign(&key, &claim.mac_input());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
 /// The one-way tag the control plane stores for a ticket (the same function as the control
 /// plane's own `ticket_tag`), and the object field of a sealed claim.
 pub fn ticket_tag(topology: &[u8; 32], ticket: &[u8; 32]) -> [u8; 32] {
