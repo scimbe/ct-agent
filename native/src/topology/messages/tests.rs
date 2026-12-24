@@ -43,9 +43,8 @@ pub(super) fn slice() -> Slice {
         label: "api#0".into(),
         epoch: 1,
         number: 7,
-        head: [4; 32],
-        chain: Chain { checkpoint: Some(vec![9; 5]), bundles: vec![vec![5; 10], vec![6; 11]] },
-        lease: LeaseUse { delegation: vec![7; 8], issuer_renewal: None, lease: Some(vec![8; 9]), lease_secs: 86_400 },
+        grant_key: [4; 32],
+        lease: LeaseUse { delegation: vec![7; 8], lease_secs: 86_400 },
         channels: vec![channel(10, Side::Accept), channel(11, Side::Initiate)],
         providers: vec!["https://a.example".into(), "https://b.example".into()],
         report: ReportPlan { interval_secs: 60, observers: vec![Observer { x25519: [12; 32], mlkem: vec![13; MLKEM_PUB] }] },
@@ -67,6 +66,10 @@ pub(super) fn claim() -> Claim {
         created_at: 1_790_000_000,
         consent: vec![7; 3],
     }
+}
+
+pub(super) fn chain() -> ChainMaterial {
+    ChainMaterial { meta: Meta::current(), topology: [1; 32], checkpoint: Some(vec![9; 5]), bundles: vec![vec![5; 10], vec![6; 11]], lease: Some(vec![8; 9]), lease_delegation: vec![7; 8], issuer_renewal: None }
 }
 
 fn report() -> Report {
@@ -102,6 +105,7 @@ fn golden_vectors() {
         + &line("claim", claim().encode())
         + &line("report", report().encode())
         + &line("invitation", invitation().encode())
+        + &line("chain", chain().encode())
         + &format!("invitation-text {}...{}\nfingerprint {}\n", &text[..24], &text[text.len() - 24..], claim().fingerprint());
     golden("messages.v1.txt", &out);
 }
@@ -114,6 +118,8 @@ fn every_message_round_trips_to_the_same_bytes() {
     assert_eq!(Claim::decode(&c.encode()).unwrap(), c);
     let r = report();
     assert_eq!(Report::decode(&r.encode()).unwrap(), r);
+    let m = chain();
+    assert_eq!(ChainMaterial::decode(&m.encode()).unwrap(), m);
     let i = invitation();
     assert_eq!(Invitation::decode(&i.encode()).unwrap(), i);
     assert_eq!(Invitation::from_text(&i.to_text()).unwrap(), i);
@@ -121,13 +127,13 @@ fn every_message_round_trips_to_the_same_bytes() {
 
 #[test]
 fn trailing_bytes_and_every_truncation_are_errors_and_never_a_panic() {
-    for bytes in [slice().encode(), claim().encode(), report().encode(), invitation().encode()] {
+    for bytes in [slice().encode(), claim().encode(), report().encode(), invitation().encode(), chain().encode()] {
         let mut longer = bytes.clone();
         longer.push(0);
-        assert!(Slice::decode(&longer).is_err() && Claim::decode(&longer).is_err() && Report::decode(&longer).is_err() && Invitation::decode(&longer).is_err());
+        assert!(ChainMaterial::decode(&longer).is_err() && Slice::decode(&longer).is_err() && Claim::decode(&longer).is_err() && Report::decode(&longer).is_err() && Invitation::decode(&longer).is_err());
         for n in 0..bytes.len() {
             let cut = &bytes[..n];
-            let _ = (Slice::decode(cut), Claim::decode(cut), Report::decode(cut), Invitation::decode(cut));
+            let _ = (ChainMaterial::decode(cut), Slice::decode(cut), Claim::decode(cut), Report::decode(cut), Invitation::decode(cut));
         }
     }
     let s = slice().encode();
@@ -304,4 +310,15 @@ fn the_claim_mac_needs_the_code_secret_and_covers_the_claim() {
     let mut same = c.clone();
     same.mac = [9; 32];
     assert_eq!(m, claim_mac(&[3; 32], &same), "the MAC field is not an input");
+}
+
+#[test]
+fn chain_material_and_the_claim_seal_key() {
+    let mut m = chain();
+    m.bundles = vec![vec![0; 1]; MAX_BUNDLES + 1];
+    assert!(ChainMaterial::decode(&m.encode()).is_err(), "too many bundles");
+    assert!(Slice::decode(&chain().encode()).is_err() && ChainMaterial::decode(&slice().encode()).is_err());
+    assert_ne!(claim_seal_secret(&[1; 32]), claim_seal_secret(&[2; 32]));
+    let s = claim_seal_secret(&[1; 32]);
+    assert_ne!(s[..32], s[32..], "two halves of one key are not the same bytes");
 }

@@ -7,22 +7,23 @@
 //! | message | sealed as (`ct_topology::seal`) | from -> to |
 //! |---|---|---|
 //! | [`Slice`] | kind `Slice`, object = the place's opaque name ([`Slice::slot`]), epoch and serial = epoch and number of the revision it belongs to; author = the issuer key of the delegation that signed that revision | keeper -> one node |
-//! | [`Claim`] | kind `Claim`, object = [`ticket_tag`], epoch 0, serial 0; author = the hybrid key in [`Claim::author`] | node -> keeper |
+//! | [`Claim`] | kind `Claim`, object = [`ticket_tag`], epoch 0, serial 0; author = the key of [`claim_seal_secret`] (the code secret's) | node -> keeper |
 //! | [`Report`] | kind `Report`, object = [`Report::slot`], epoch and serial = epoch and number applied | node -> observers |
+//! | [`ChainMaterial`] | not sealed; signed objects that verify by themselves | keeper -> node, through a route the control plane does not have yet |
 //! | [`Invitation`] | not sealed; travels as text ([`Invitation::to_text`]) by any path | keeper -> node, by hand |
 //!
 //! [`GrantDelivery`] (the channel grant of one connection) and [`LeaseUse`] (what the node needs
-//! to check a freshness proof) are parts of a [`Slice`], not objects of their own.
+//! to check a freshness proof) are parts of a [`Slice`], not objects of their own. The edge
+//! endpoints a channel process dials are node configuration, not part of the signed state.
 //!
 //! ## How a node advances its chain
 //!
-//! The control plane has **no route that returns revision bundles or leases** (it answers the
-//! sealed slice, `number`, `head` and `lease_until` only). So the bundles travel in the slice:
-//! [`Chain`] holds, oldest first, every bundle after the last checkpoint (or from number 1), as
-//! `ct_topology::revision::Bundle::encode` bytes, so that a node that holds nothing yet can
-//! start from the genesis and replay. A node that holds number `n` skips what it has. A node
-//! must not act on a head without a valid freshness proof: [`LeaseUse::lease`] carries the newest
-//! proof at the time of sealing; a later proof has no route yet (open item, reported).
+//! A slice cannot carry the chain: revision `N` commits to its slices (`slices_root`), so slice
+//! `N` cannot hold the bundle, the head or a freshness proof of `N`. They travel beside it as
+//! [`ChainMaterial`], which is **not sealed** (everything in it is signed and checks by itself).
+//! The control plane of CADS-Tunnel 5fa41324 has **no route that returns it** (open item,
+//! reported to the lead): until it has, the node's chain source is a trait the node codes
+//! against. A node must not act on a head without a valid freshness proof.
 //!
 //! ## Format rules
 //!
@@ -44,6 +45,9 @@ const T_SLICE: u8 = 1;
 const T_CLAIM: u8 = 2;
 const T_REPORT: u8 = 3;
 const T_INVITE: u8 = 4;
+const T_CHAIN: u8 = 5;
+/// Longest chain material (bundles are bounded by [`MAX_BUNDLES`] and [`MAX_BUNDLE`] each; this caps the sum).
+pub const MAX_CHAIN: usize = 8 * 1024 * 1024;
 
 /// Longest slice plaintext (the largest sealed bucket minus the length prefix).
 pub const MAX_SLICE: usize = 1024 * 1024 - 4;
@@ -171,26 +175,71 @@ pub struct ChannelEntry {
     pub grant: GrantDelivery,
 }
 
-/// What a node needs to check the freshness proof of the head.
+/// What a node needs to check freshness proofs; known before the revision is signed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaseUse {
     /// The signed delegation of the lease key (`SignedDelegation::encode`, role lease).
     pub delegation: Vec<u8>,
-    /// The issuer's renewal delegation a proof may be presented with, if any.
-    pub issuer_renewal: Option<Vec<u8>>,
-    /// The newest `SignedLease::encode` at the time the slice was sealed.
-    pub lease: Option<Vec<u8>>,
     /// The signed `lease_secs` of the revision (also the grace of `CT_CHANNEL_GRANT_RECHECK_GRACE_SECS`).
     pub lease_secs: u64,
 }
 
-/// What the node has to replay to hold the revision this slice belongs to.
+/// What a node reads from the chain beside its slice. Unsealed and self-verifying: a reader
+/// feeds it to `ct_topology::revision::{apply_checkpoint, accept}` and
+/// `ct_topology::lease::verify_lease`; nothing in it is taken on the provider's word.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Chain {
-    /// `CheckpointBundle::encode`, when the keeper started after a checkpoint.
+pub struct ChainMaterial {
+    pub meta: Meta,
+    pub topology: [u8; 32],
+    /// `CheckpointBundle::encode` of the newest owner checkpoint the keeper started after.
     pub checkpoint: Option<Vec<u8>>,
-    /// `Bundle::encode`, oldest first, ending with the revision of the slice.
+    /// `Bundle::encode`, oldest first, strictly consecutive in number; ends with the head.
     pub bundles: Vec<Vec<u8>>,
+    /// `SignedLease::encode` for the head, if one was issued.
+    pub lease: Option<Vec<u8>>,
+    /// `SignedDelegation::encode` of the lease key.
+    pub lease_delegation: Vec<u8>,
+    /// The issuer's renewal delegation a proof may be presented with.
+    pub issuer_renewal: Option<Vec<u8>>,
+}
+
+impl ChainMaterial {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Enc::new();
+        head(&mut e, T_CHAIN, &self.meta);
+        e.raw(&self.topology);
+        enc_opt(&mut e, &self.checkpoint);
+        e.u32(self.bundles.len() as u32);
+        for b in &self.bundles {
+            e.bytes(b);
+        }
+        enc_opt(&mut e, &self.lease);
+        e.bytes(&self.lease_delegation);
+        enc_opt(&mut e, &self.issuer_renewal);
+        self.meta.put_tail(&mut e);
+        e.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut d = Dec::new(bytes);
+        if bytes.len() > MAX_CHAIN {
+            return Err(d.err("chain material is longer than allowed"));
+        }
+        let hd = read_head(&mut d, T_CHAIN)?;
+        let topology = d.array::<32>()?;
+        let checkpoint = dec_opt(&mut d, MAX_BUNDLE)?;
+        let n = d.count(MAX_BUNDLES, 4)?;
+        let mut bundles = Vec::with_capacity(n);
+        for i in 0..n {
+            bundles.push(d.within(format!("bundle {i}"), |d| Ok(d.bytes(MAX_BUNDLE)?.to_vec()))?);
+        }
+        let lease = dec_opt(&mut d, MAX_BUNDLE)?;
+        let lease_delegation = d.bytes(MAX_BUNDLE)?.to_vec();
+        let issuer_renewal = dec_opt(&mut d, MAX_BUNDLE)?;
+        let meta = Meta::read_tail(&mut d, hd)?;
+        d.finish()?;
+        Ok(ChainMaterial { meta, topology, checkpoint, bundles, lease, lease_delegation, issuer_renewal })
+    }
 }
 
 /// One observer a report is sealed to.
@@ -220,10 +269,12 @@ pub struct Slice {
     /// `api#0`, shown to the person only.
     pub label: String,
     pub epoch: u64,
-    /// Number and head hash of the revision this slice belongs to.
+    /// Number of the revision this slice belongs to. Not its head: the head hashes the body, and
+    /// the body commits to this slice.
     pub number: u64,
-    pub head: [u8; 32],
-    pub chain: Chain,
+    /// The Ed25519 key that signs the topology's channel grants (`CT_CHANNEL_OPERATOR_PUBKEY`).
+    /// It comes from signed state, never from the control plane.
+    pub grant_key: [u8; 32],
     pub lease: LeaseUse,
     /// Strictly ascending by channel id.
     pub channels: Vec<ChannelEntry>,
@@ -262,15 +313,8 @@ impl Slice {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
         head(&mut e, T_SLICE, &self.meta);
-        e.raw(&self.topology).raw(&self.slot).raw(&self.slot_key).str(&self.label).u64(self.epoch).u64(self.number).raw(&self.head);
-        enc_opt(&mut e, &self.chain.checkpoint);
-        e.u32(self.chain.bundles.len() as u32);
-        for b in &self.chain.bundles {
-            e.bytes(b);
-        }
+        e.raw(&self.topology).raw(&self.slot).raw(&self.slot_key).str(&self.label).u64(self.epoch).u64(self.number).raw(&self.grant_key);
         e.bytes(&self.lease.delegation);
-        enc_opt(&mut e, &self.lease.issuer_renewal);
-        enc_opt(&mut e, &self.lease.lease);
         e.u64(self.lease.lease_secs);
         e.u32(self.channels.len() as u32);
         for c in &self.channels {
@@ -309,16 +353,8 @@ impl Slice {
         let slot_key = d.array::<32>()?;
         let lbl = label(&mut d, MAX_LABEL)?;
         let (epoch, number) = (d.u64()?, d.u64()?);
-        let head_hash = d.array::<32>()?;
-        let checkpoint = dec_opt(&mut d, MAX_BUNDLE)?;
-        let n = d.count(MAX_BUNDLES, 4)?;
-        let mut bundles = Vec::with_capacity(n);
-        for i in 0..n {
-            bundles.push(d.within(format!("bundle {i}"), |d| Ok(d.bytes(MAX_BUNDLE)?.to_vec()))?);
-        }
+        let grant_key = d.array::<32>()?;
         let delegation = d.bytes(MAX_BUNDLE)?.to_vec();
-        let issuer_renewal = dec_opt(&mut d, MAX_BUNDLE)?;
-        let lease = dec_opt(&mut d, MAX_BUNDLE)?;
         let lease_secs = d.u64()?;
         let nc = d.count(MAX_CHANNELS, 100)?;
         let mut channels: Vec<ChannelEntry> = Vec::with_capacity(nc);
@@ -393,9 +429,8 @@ impl Slice {
             label: lbl,
             epoch,
             number,
-            head: head_hash,
-            chain: Chain { checkpoint, bundles },
-            lease: LeaseUse { delegation, issuer_renewal, lease, lease_secs },
+            grant_key,
+            lease: LeaseUse { delegation, lease_secs },
             channels,
             providers,
             report: ReportPlan { interval_secs, observers },
@@ -522,6 +557,21 @@ pub fn claim_mac(code_secret: &[u8; 32], claim: &Claim) -> [u8; 32] {
     let tag = ring::hmac::sign(&key, &claim.mac_input());
     let mut out = [0u8; 32];
     out.copy_from_slice(tag.as_ref());
+    out
+}
+
+/// The 64 secret bytes of the hybrid key a claim is sealed (signed) with, derived from the code
+/// secret. `seal::open` needs the author's *public key*, and the envelope carries only its
+/// fingerprint; a claim comes from a machine nobody knows yet, so the author key is one the
+/// keeper can re-derive from the invitation it issued (found by the ticket tag in the header).
+/// The machine's own keys travel inside the claim. Use as
+/// `HybridSigningKey::from_secret_bytes(&claim_seal_secret(&code_secret))`.
+pub fn claim_seal_secret(code_secret: &[u8; 32]) -> [u8; 64] {
+    use sha2::{Digest, Sha256};
+    let mut out = [0u8; 64];
+    for (i, half) in out.chunks_mut(32).enumerate() {
+        half.copy_from_slice(&Sha256::digest([&b"ct-join-1 claim seal"[..], &[i as u8], &code_secret[..]].concat()));
+    }
     out
 }
 
