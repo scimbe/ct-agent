@@ -63,6 +63,9 @@ mod soak;
 pub mod status;
 pub mod super_peer;
 pub mod task_guard;
+/// Signed topologies (preview, scaffold): the `topology` and `node` commands, the key files and
+/// the control-plane client they share. See `topology/mod.rs`.
+pub mod topology;
 pub mod transport;
 pub mod well_known;
 pub mod wrap;

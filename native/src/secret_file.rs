@@ -60,6 +60,37 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     replace_atomically(path, bytes, 0o600)
 }
 
+/// Create `path` holding `bytes` at `0600` -- and only if nothing at all is at `path`.
+///
+/// [`write_private`] replaces a file by design (re-provisioning). A key that must never be
+/// replaced silently (the signing keys of a topology: a second one is a different identity)
+/// needs the opposite, and "check, then write" is a race. This writes a temp sibling in full
+/// (exclusive, `0600`, `O_NOFOLLOW`, `fsync`), then `link(2)`s it to `path`: the name appears
+/// complete or not at all, and `link` fails with `AlreadyExists` for any entry already there --
+/// a file of any size, a damaged one, a symlink, a dangling symlink. The temp name is removed
+/// either way. Needs hard links on the file system; where there are none the call fails with
+/// the file system's own error and writes nothing.
+pub fn write_private_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = temp_sibling(path);
+    let linked = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::hard_link(&tmp, path)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    linked?;
+    sync_parent_dir(path)
+}
+
 /// [`write_private`]'s crash safety for a file that is not a secret (a certificate chain a
 /// web server under another user must read, an id file): created at `0644` minus the umask.
 pub fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -279,6 +310,40 @@ mod tests {
         let a = temp_sibling(&path);
         let b = temp_sibling(&path);
         assert_ne!(a, b, "two calls for the same path must get different temp names");
+    }
+
+    /// `write_private_new` is the create-only twin of `write_private`: whatever is at the path
+    /// stays exactly as it was, and nothing is left behind.
+    #[test]
+    fn write_private_new_never_replaces_what_is_there() {
+        let dir = scratch("new-exists");
+        let path = dir.join("key");
+        write_private_new(&path, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        let err = write_private_new(&path, b"second").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first", "the first content is untouched");
+        // A damaged (here: empty) file counts as existing as well.
+        let empty = dir.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(write_private_new(&empty, b"x").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&empty).unwrap(), b"");
+        let leftover = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover, "no temp file left behind, on success or on refusal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_new_refuses_a_symlink_even_a_dangling_one_and_creates_at_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("new-symlink");
+        let link = dir.join("key");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &link).unwrap();
+        assert_eq!(write_private_new(&link, b"x").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!dir.join("nowhere").exists(), "nothing was written through the link");
+        let fresh = dir.join("fresh");
+        write_private_new(&fresh, b"secret").unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[cfg(target_os = "linux")]

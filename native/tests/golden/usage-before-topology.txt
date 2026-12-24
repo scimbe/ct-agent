@@ -1,0 +1,314 @@
+ct-agent -- CADS Tunnel agent daemon
+
+USAGE:
+    ct-agent                    Serve using CT_AGENT_* env config (the default; no
+                                 subcommand needed if you already have a routing token)
+    ct-agent onboard            Redeem CT_AGENT_JOIN_TOKEN, then serve
+    ct-agent rotate             Rotate the origin key, keeping the routing token
+    ct-agent login              Log in via OIDC device grant (RFC 8628); the token is stored
+                                 locally and used automatically by `channel register`/`allowlist`
+    ct-agent signup <name>      Self-service tunnel creation (CT_AGENT_CP_URL), authenticated via
+                                 the stored `login` token; prints CT_AGENT_TOKEN for the next run
+    ct-agent update             Check for and install the latest release in place (host-native
+                                 installs only -- Docker installs update via a fresh image build)
+                                 Set CT_AGENT_AUTO_UPDATE=1 to do this automatically in the
+                                 background while serving (see below) -- requires a process
+                                 supervisor to actually restart into a newer build after a swap
+    ct-agent update --version V | --channel C | --rollback | --check
+                                 Install a named release (also a candidate such as
+                                 0.9.0-ctwrap.rc.1), the newest of a channel (stable, ct-wrap), or
+                                 put back the binary the last update replaced; see
+                                 `ct-agent update --help`
+    ct-agent expose <cmd>       Offer local TCP/UDP services over an end-to-end encrypted
+                                 channel (hybrid suite ct-e2e/1); see `ct-agent expose --help`
+    ct-agent wrap <cmd>         Reach the services of such a channel on local ports; see
+                                 `ct-agent wrap --help`
+    ct-agent status             Show a running agent's live status (needs CT_AGENT_METRICS_LISTEN
+                                 set to the same value the agent serves on), else the last 20
+                                 recorded events from the state dir's events.jsonl ring (see below)
+    ct-agent local-auth set <user> [-]   Set the local-auth gate credential explicitly; the
+                                password comes from stdin (prompted without echo on a
+                                terminal) or CT_LOCAL_AUTH_PASSWORD -- never from argv
+                                (an argv password still works for one release, with a warning)
+    ct-agent local-auth reset   Generate a fresh local-auth gate credential, printed once
+    ct-agent local-auth rotate  Alias for `reset` -- same operation, the name an operator
+                                 reaches for after a suspected leak
+    ct-agent local-auth link --ttl <1h|24h|7d|<n>s> [--once] [--label <text>]
+                                Mint a time-boxed share link for the gate: the token is
+                                 printed once; `?ct_link=<token>` on any URL sets a session
+                                 cookie for the link's lifetime (--once: the URL redeems once)
+    ct-agent local-auth links   List share links (ids, labels, expiry, state -- never tokens)
+    ct-agent local-auth link-revoke <id>   Revoke a share link (its cookie stops working too)
+    ct-agent certificate        Run the ACME DNS-01 certificate renewal loop
+    ct-agent relay-node         Run a Circuit-Relay v2 / DCUtR relay node
+    ct-agent mesh-pq keygen               Create this node's ML-KEM key file (CT_MESH_PQ_KEY) for the
+                                           hybrid suite ct-e2e/1 (CT_MESH_E2E / CT_TUNNEL_E2E)
+    ct-agent mesh-pq status [--json]      Show the end-to-end mode of channel sessions and tunnels as
+                                          this environment configures it: pq-required by default
+                                          once peers or clients are pinned; pq-accept / pq-prefer
+                                          are transitions with an end (CT_MESH_E2E_UNTIL,
+                                          CT_TUNNEL_E2E_UNTIL).
+    ct-agent mesh-pq descriptor [<noise-public-hex> | <capability file>]
+                                          Print this node's ct-mesh-pq-peer:v1 line for a peer's
+                                           CT_MESH_PQ_PEERS or a client's CT_CLIENT_PQ_ORIGIN: for the
+                                           given Noise public key, for the Origin Identity of the
+                                           capability file, or for the key of CT_CHANNEL_NOISE_KEY
+    ct-agent channel init                 Mint a fresh channel member identity
+    ct-agent channel operator-init        Mint a fresh channel operator identity
+    ct-agent channel member-material      Derive this member's channel_id/attestation
+    ct-agent channel join-pipeline-role   Derive a published pipeline role's channel_id
+    ct-agent channel grant                As operator, sign a member's channel grant
+    ct-agent channel grant-revoke         As operator, revoke one issued channel grant at the control plane
+    ct-agent channel invite               As operator, sign a cross-account channel invitation
+    ct-agent channel bind-topology        As operator, sign a Topology Editor operator-binding proof
+    ct-agent channel register [--rekey]   Register a channel authority with the CP (--rekey: rotate it)
+    ct-agent channel allowlist add|remove|list   Manage a channel's self-service allow-list
+    ct-agent channel agent-card           Write (and optionally register) this agent's card
+    ct-agent channel agent-card --verify <file>  Verify a card file's signature/expiry
+    ct-agent channel super-peer           Run as an opt-in LAN-local relay for same-network members
+    ct-agent channel health [readyz|healthz]
+                                Ask this container's running member on CT_CHANNEL_HEALTH_LISTEN;
+                                 exit 0 on 200, 1 otherwise, 2 on a usage error (an exec probe
+                                 without curl or python)
+    ct-agent channel                      Join a channel (CT_CHANNEL_* env config)
+    ct-agent manifest create              Print an UNSIGNED service manifest skeleton
+    ct-agent manifest sign                Sign a manifest skeleton with the holder key
+    ct-agent manifest publish             PUT a signed manifest to an object-storage URL
+    ct-agent manifest activate            Fetch, verify and install a signed manifest
+    ct-agent manifest plan                Dry-run: what `activate` would do on this host, and why it would refuse
+    ct-agent harness run                  Run a signed task against an installed manifest's bundle
+    ct-agent harness run --plan           Dry-run: the plan for the task's bundle, no model call
+    ct-agent harness backends             List installed agent CLIs usable via CT_HARNESS_BACKEND
+    ct-agent doctor sandbox [--json]      Can THIS host run sandboxed Binary activations (bwrap)? If not, what to fix
+    ct-agent ssh <hostname> [--port <n>] [--ca <pem-file>] [--connect-timeout <secs>] [--owner-key-file <file>]
+                                OpenSSH ProxyCommand: SSH over TLS through the tunnel (see below)
+    ct-agent ssh-config <hostname> [--user <name>] [--port <n>] [--ca <pem-file>] [--owner-key-file <file> | --owner-key <hex>]
+                                Print the ~/.ssh/config stanza that makes `ssh <hostname>` use it
+    ct-agent ssh-owner show|init  On the agent host: print / create the SSH owner key
+
+Every subcommand is configured entirely via CT_*/CT_AGENT_*/CT_CHANNEL_* environment
+variables, not flags -- see docs.bunsenbrenner.org for the full reference per command.
+
+`ct-agent channel` (joining a channel) ends on SIGTERM or SIGINT after a drain: it takes no new
+peers or connections, waits up to CT_CHANNEL_SHUTDOWN_DRAIN_SECS (default 5) for the sessions --
+for a forward, the forwarded streams -- still in flight, then exits with status 0 (a one-shot
+pipe or call whose transfer the drain cut: 143 for SIGTERM, 130 for SIGINT). Another signal 1 s
+or more after the first exits at once. CT_CHANNEL_HEALTH_LISTEN=<ip:port> (opt-in) serves GET
+/healthz (200 while the process runs) and GET /readyz (200 while a session is established or, on
+the accept side, while parked at the edge, and briefly after either; 503 otherwise and while
+shutting down) for probes.
+
+`login` (RFC 8628 OAuth 2.0 Device Authorization Grant, against the same Keycloak realm the
+portal login uses) reads CT_OIDC_ISSUER (the realm URL, e.g.
+https://auth.bunsenbrenner.org/realms/ct-demo) and optional CT_OIDC_CLI_CLIENT_ID (default
+ct-agent-cli, the realm's public device-grant-enabled CLI client -- no client secret). Prints a
+verification URL and code to open in any browser, waits for you to authorize, then stores the
+token at CT_AGENT_LOGIN_TOKEN_FILE (default <CT_AGENT_STATE_DIR>/oidc-token.json, or
+$HOME/.ct-agent/oidc-token.json with neither set). `channel register`/`channel allowlist` use
+this automatically whenever CT_OIDC_TOKEN is NOT set in the environment, refreshing it
+transparently when it is close to expiry -- CT_OIDC_TOKEN explicitly set always takes priority,
+so no existing script/CI usage changes. For an UNATTENDED agent (a sidecar nobody can re-login
+on), CT_OIDC_TOKEN_FILE names a file holding one long-lived bearer token (a service-account
+credential): it takes priority over the stored login, is re-read on every use so a rotated file
+is picked up without a restart, and an empty file counts as unset. `bridge/config` reports the
+stored login's state as oidc_credential (env | stored | stored-expired-refreshable |
+stored-expired | none); once it is expired and not refreshable the agent logs one line saying so.
+
+Operator forensics (ct-agent#178): the agent emits one structured event per state change
+that matters on call -- registered {edge, transport}, registration_failed {error},
+disconnected {reason}, transport_switch {from, to}, fallback_exhausted, direct_refused
+{reason}, channel_session {state, peer}, bridge_call {tool, ok}, manifest_install {status},
+manifest_plan {would_refuse, backend}, update_check {result}, update_applied {version},
+credential_degraded, doctor_sandbox {available, os}, origin_tls_terminated {sni} -- each stamped with
+ts, a per-process session id and a per-connection counter (conn). On stderr an event is one
+`ct-agent event: <kind> k=v ...` line next to the usual human line, or, with
+CT_AGENT_LOG_FORMAT=json, one JSON object per line (for a log shipper). Independently of the
+stderr format every event is appended as a JSON line to the ring file
+<CT_AGENT_STATE_DIR>/events.jsonl ($HOME/.ct-agent/events.jsonl with no state dir; no file
+with neither), mode 0600, rotated to events.jsonl.1 at 1 MiB -- so `ct-agent status` can show
+what happened after the fact. With CT_AGENT_METRICS_LISTEN set the metrics listener also
+serves GET /status (JSON: version, session, uptime_secs, transport, registered,
+registered_since, last_seen_secs_ago, reconnects, last_error, tasks_live, update_state,
+oidc_credential, masque_dropped_datagrams), GET /healthz (200 `ok` when registered and the
+edge was heard from within 90 s, else 503 with the reason -- a container/systemd probe
+target) and GET /events?n=100 (the last n ring lines as NDJSON, n in 1..=1000); /metrics
+gains ct_agent_registered, ct_agent_reconnects_total, ct_agent_transport{transport} and
+ct_agent_events_total{kind}.
+
+`CT_AGENT_AUTO_UPDATE` (2026-09-01, operator ask -- see ct_agent::self_update's module doc for
+the full rationale): set to 1/true to background-check for a newer release every
+CT_AGENT_AUTO_UPDATE_INTERVAL_SECS (default 86400 = daily, floored at 300 to protect the
+releases API from a misconfigured near-zero value) while the default (no-subcommand) serve
+path is running. On finding one, downloads it and swaps the on-disk binary, then exits(0) --
+this ONLY results in the new build actually running if something restarts the process on
+exit (ct-agent-supervisor, systemd Restart=always, Docker --restart=always). Off by default;
+enabling it without a supervisor trades "silently stale forever" for "silently stopped
+after the next release," so pair it with one. Every download (manual `update` too) is checked
+against the release's published <asset>.sha256 before it is written, under a 60 s timeout and a
+256 MiB size cap; a mismatch or a missing checksum file refuses the update. Set
+CT_AGENT_UPDATE_SKIP_VERIFY=1 to skip ONLY the checksum check for a private build that has
+none -- never on a fleet.
+
+Release provenance (#184): each release also publishes release-manifest.json (every asset's
+sha256 under one signed statement) and, once the maintainer's signing key exists, its
+ed25519 signature release-manifest.sig. This build pins the release public key(s) in
+self_update.rs's RELEASE_SIGNING_PUBKEYS; with a key pinned, `update` and auto-update
+REQUIRE a manifest that verifies and matches the asset (the per-asset .sha256 alone no
+longer suffices). While no key is pinned (the state until the maintainer creates one), a
+manifest is fetched and logged as "unverified: no release key pinned" and the per-asset
+check decides, exactly as before. CT_AGENT_RELEASE_PUBKEY=<64 hex> pins a private build's
+own key instead (it replaces the compiled-in list). CT_AGENT_UPDATE_SKIP_VERIFY=1 bypasses
+the manifest check as well, loudly.
+
+Hybrid release signature: a build that pins a hybrid release key (native/release-keys/hybrid.pub)
+additionally REQUIRES release-manifest.hybrid with release-manifest.hybrid.sig -- one statement
+of every asset's size and sha256 under an Ed25519 AND an ML-DSA-65 signature, both of which must
+verify -- and refuses a release without it. CT_AGENT_RELEASE_HYBRID_PUBKEY=<hex> pins a private
+build's own hybrid key instead; CT_AGENT_RELEASES_API and CT_AGENT_RELEASE_ROOT point `update`
+at a private release stream (what it serves is still held to the pinned keys). An update keeps
+the binary it replaces as <binary>.previous; `ct-agent update --rollback` exchanges the two.
+Neither happens without the command.
+
+`manifest` (CADS-agent-marketplace: Compose services since Phase 1, Binary executables since
+Phase 5 -- K8s remains a reserved, unexecuted schema slot) reads:
+    create    CT_MANIFEST_NAME, CT_MANIFEST_VERSION, CT_MANIFEST_BUNDLE_URL,
+              CT_MANIFEST_BUNDLE_SHA256 (64 hex), CT_MANIFEST_COMPOSE_FILE (path inside the
+              bundle to the compose file for Compose kind, or the executable for Binary kind),
+              CT_MANIFEST_VERIFY_SCRIPT, CT_MANIFEST_VERIFY_TIMEOUT_SECS; optional
+              CT_MANIFEST_KIND (compose|binary|k8s, default compose), CT_MANIFEST_ENV_VARS
+              (`;`-separated NAME:required:description, NAMES only -- never a secret value),
+              CT_MANIFEST_EXPIRES_IN_SECS (default 31536000) and CT_MANIFEST_ENVIRONMENT_JSON
+              (the manifest's environment contract as JSON, every field optional, `{}` = the
+              strictest profile: private loopback, no egress, 1 CPU / 1 GiB / 300 s; it is
+              validated here and signed by `sign` -- absent means that same strictest profile,
+              never "unrestricted"; #183).
+              Writes the unsigned JSON to stdout; needs no key and no network.
+    sign      CT_MANIFEST_HOLDER_KEY (64 hex ed25519 private key, same format as
+              CT_CHANNEL_HOLDER_KEY); manifest JSON from CT_MANIFEST_IN or stdin.
+              Writes the signed JSON to stdout; no network.
+    publish   Exactly one of: CT_MANIFEST_PUBLISH_URL (https:// object-storage PUT) or
+              CT_MANIFEST_REGISTRY_URL (Phase 3 registry POST -- also needs
+              CT_MANIFEST_BUNDLE_PATH, the local bundle tarball, and
+              CT_MANIFEST_REGISTRY_WRITE_TOKEN). Signed JSON from CT_MANIFEST_IN or stdin.
+    activate  CT_MANIFEST_URL (https:// URL or local path), CT_MANIFEST_PROJECT_NAME,
+              CT_MANIFEST_WORK_DIR, and exactly one of CT_MANIFEST_TRUST_ALLOWLIST
+              (comma-separated 64-hex publisher pubkeys) / CT_MANIFEST_TRUST_ALLOWLIST_FILE
+              (one per line); optional CT_MANIFEST_ENV_FILE (KEY=value secrets, supplied
+              locally, never from the manifest) and CT_MANIFEST_PROTECTED_NAMES (comma-
+              separated substrings this install must never collide with).
+              An env_template entry the env file does not set is read from the process
+              environment only if its name starts with CT_APP_ or is listed in
+              CT_MANIFEST_ENV_PASSTHROUGH (comma-separated, operator-set); other CT_* names
+              never. A manifest location on a private/loopback address is refused unless
+              CT_MANIFEST_ALLOW_PRIVATE_FETCH=1; a local bundle path named by the manifest must lie
+              inside the directory the manifest itself was loaded from (an https:// manifest
+              may only name an https:// bundle).
+              CT_MANIFEST_WORK_DIR is the PARENT directory: each activation unpacks into
+              <CT_MANIFEST_WORK_DIR>/<CT_MANIFEST_PROJECT_NAME>, which must not exist yet or
+              must be empty -- a bundle is never unpacked over existing files (#165) -- and
+              a successful activation leaves a .ct-agent-activation.json marker there naming
+              the manifest it came from. Writes the install report JSON (plus install_dir) to
+              stdout and exits non-zero unless the status is "ok". Optional Phase 3 registry
+              ledger mode: if CT_MANIFEST_REGISTRY_URL is set, a successful activation
+              additionally POSTs a ledger-only activation event (also needs
+              CT_MANIFEST_REGISTRY_WRITE_TOKEN and CT_MANIFEST_ACTIVATOR_PUBKEY, this agent's
+              own 64-hex holder pubkey). Binary kind (#183, phase 1): FAIL CLOSED -- when no
+              sandbox backend (bwrap) is usable on this host the activation is refused, naming
+              the probe's own failure; CT_ALLOW_UNSANDBOXED=1 is the operator's explicit opt-out
+              (the executable then runs unconfined behind a loud warning). The old
+              CT_REQUIRE_BINARY_SANDBOX=1 is still accepted and is a no-op. On Windows, binary
+              manifests are refused (decision B3); use compose manifests or `manifest plan`.
+    plan      The same variables as `activate` (nothing is installed, no directory is created,
+              the bundle is not fetched -- only the manifest), plus optional
+              CT_MANIFEST_COMPOSE_FILE: for `plan` a LOCAL path to the compose file's text, so
+              the static guardrail scan runs against it (absent: the scan is skipped and the
+              plan says so). Prints the plan JSON -- backend (the sandbox backend a Binary run
+              would use), argv_preview (secret values redacted), compose_overrides (the
+              hardening every service must carry) and refusals (EVERY reason `activate` would
+              reject it, signature/allowlist first) -- and exits 1 when refusals is non-empty,
+              so `manifest plan && manifest activate` means what it looks like it means.
+
+`harness run` (CADS-agent-marketplace Phase 2, bounded local-LLM bundle maintenance) reads:
+    CT_HARNESS_TASK_URL_OR_PATH, CT_HARNESS_MANIFEST_URL_OR_PATH (the same manifest reference
+    used at `manifest activate` time), CT_HARNESS_BUNDLE_DIR (that manifest's activation
+    directory, <CT_MANIFEST_WORK_DIR>/<project_name>; its .ct-agent-activation.json marker
+    must name this manifest -- an unmarked directory is refused unless
+    CT_HARNESS_ALLOW_UNMARKED_BUNDLE=1, #165), CT_HARNESS_LITELLM_URL,
+    CT_HARNESS_LITELLM_KEY_FILE (a budget-capped LiteLLM virtual key, in a file, never inline),
+    CT_HARNESS_ALLOWED_MODELS (comma-separated), and exactly one of CT_HARNESS_TRUST_ALLOWLIST /
+    CT_HARNESS_TRUST_ALLOWLIST_FILE. The harness may only read/write files inside
+    CT_HARNESS_BUNDLE_DIR and rebuild that bundle's own compose file -- no shell access, no
+    host-wide filesystem access. Writes the run report JSON to stdout and exits non-zero unless
+    the status is "ok". The run's transcript goes to <CT_AGENT_STATE_DIR>/harness/
+    <manifest_id>.transcript.jsonl ($HOME/.ct-agent with no state dir; refused with neither) --
+    outside the bundle, so the audit record is not among the files a task can edit (#183).
+    `harness run --plan` (or CT_HARNESS_PLAN=1) performs every pre-flight check, then prints the
+    plan for the bundle -- the same JSON as `manifest plan`, scanning the bundle's CURRENT
+    compose file -- and exits 1 if it lists a refusal, without calling the model.
+    CT_HARNESS_BACKEND=litellm|claude|codex|gemini|ollama|auto (default litellm = everything
+    above, unchanged) selects who runs the prompt. claude/codex/gemini launch the agent CLI the
+    customer installed and logged in themselves (their own subscription; no credential is read,
+    copied or sent -- only PATH lookup and `--version`; CT_HARNESS_LITELLM_* are then not needed,
+    and CT_HARNESS_ALLOWED_MODELS is optional); codex/gemini are experimental (explicit choice only). Every CLI runs inside the OS sandbox
+    (Seatbelt/bwrap; refused when none is available) with a throw-away HOME holding only that CLI's
+    login, outbound only; claude additionally runs --restricted. No host-side rebuild. The macOS
+    keychain is unreachable from the sandbox: for claude run `claude setup-token` once, store the
+    token in a 0600 file and set CT_HARNESS_CLAUDE_TOKEN_FILE=<that file> (Linux may instead use the
+    file-based ~/.claude/.credentials.json login). ollama talks to a
+    loopback server (CT_HARNESS_OLLAMA_URL, default http://127.0.0.1:11434/v1; needs
+    CT_HARNESS_ALLOWED_MODELS). auto = the first installed supported CLI. `harness backends`
+    prints what is detected.
+
+`doctor sandbox` (scimbe/ct-agent#183, decision C1) runs the same sandbox probe `manifest
+    activate` runs for a Binary manifest (bwrap: `--version`, then a real sandboxed exec with
+    user/pid/net namespaces) and prints `sandbox: available (bwrap)` or `sandbox: UNAVAILABLE`
+    with each candidate's failure reason. On Linux it then checks, one ok/FAIL line each with the
+    fix attached: bwrap on PATH, /proc/sys/kernel/apparmor_restrict_unprivileged_userns (Ubuntu
+    24.04+), /proc/sys/kernel/unprivileged_userns_clone (older Debian) and
+    /proc/sys/user/max_user_namespaces; a set CT_ALLOW_UNSANDBOXED=1 is shown as a WARNING. Exit
+    0 available, 1 unavailable, 2 on an OS without a Binary-manifest sandbox (compose manifests
+    and `manifest plan` only, decision B3). `--json` prints {sandbox_available, backend, tried,
+    findings, allow_unsandboxed, os} instead. No configuration; nothing is installed or changed.
+
+SSH through the tunnel (scimbe/ct-agent#204), like cloudflared's `access ssh`. Two halves:
+    Origin host: run the agent with CT_AGENT_MODE=browser, CT_AGENT_HOSTNAME=<hostname>,
+        CT_AGENT_ORIGIN=127.0.0.1:22 and CT_AGENT_ORIGIN_TLS=terminate. The agent then terminates
+        the client's TLS ITSELF with the hostname's own certificate (an sshd cannot) and forwards
+        the SSH plaintext to sshd. The pair is read from CT_AGENT_TLS_CERT / CT_AGENT_TLS_KEY,
+        defaulting to <CT_ACME_CERT_OUT_DIR or /shared/acme-cert>/fullchain.pem and privkey.pem
+        -- exactly what `ct-agent certificate` renews -- and reloaded when either file changes
+        (checked at most every 30 s; a failed reload keeps the previous pair and logs once). The
+        agent fails at startup if terminate is set and the pair cannot be loaded. Only a stream
+        that starts with a TLS ClientHello is terminated; plain bytes (an Edge that already
+        stripped TLS) are forwarded raw as before, so `passthrough` (the default) and an HTTPS
+        Origin are unaffected. Any other CT_AGENT_ORIGIN_TLS value is an error.
+    Owner authentication (scimbe/ct-agent#214) is ON by default: before any SSH byte reaches
+        sshd, the client must answer the agent's challenge with the owner key. The terminate-mode
+        agent keeps that key in <CT_AGENT_STATE_DIR>/ssh-owner.key, creating it on first start
+        (without a state dir it refuses to start); `ct-agent ssh-owner show` prints it, `init`
+        creates it if absent. CT_AGENT_SSH_OWNER_AUTH=off disables the check, leaving sshd's own
+        authentication as the only gate.
+    Client: `ct-agent ssh-config <hostname> [--user <name>] --owner-key <hex> >> ~/.ssh/config`
+        (the hex key from `ssh-owner show`; stored as ~/.ssh/ct-agent-<hostname>.owner, mode 0600;
+        or point at an existing file with --owner-key-file, or set CT_AGENT_SSH_OWNER_KEY), then
+        plain `ssh <hostname>`. ssh runs `ct-agent ssh <hostname>` as its ProxyCommand: TLS to
+        <hostname>:443 (SNI = hostname, TLS 1.3/1.2, no ALPN) trusting the public roots plus
+        every certificate in --ca, piping ssh's stdin/stdout through the session. Diagnostics go
+        to stderr prefixed `ct-agent ssh:`; stdout is the SSH byte stream and carries nothing else.
+    Agent key (scimbe/ct-agent#524): an edge that holds issuer keys can require that whoever registers
+        a tunnel proves it holds the key an issuer bound to that routing token (role 'V'); knowing the
+        token is then not enough. The key is in CT_AGENT_KEY_FILE and the issuer's signed binding in
+        CT_AGENT_KEY_BINDING_FILE (defaults <CT_AGENT_STATE_DIR>/agent-key.key and agent-key.binding;
+        both are re-read at every registration, so a renewed binding needs no restart). Without a key
+        the agent registers exactly as before. `ct-agent agent-key init` creates the key and prints its
+        public key (hex), which the issuer binds to the token; `agent-key show` prints it again;
+        `agent-key install <binding-file>` checks a binding against the key (and CT_AGENT_TOKEN, when
+        set) and stores it. An edge that does not know the proof, or does not trust the binding's
+        issuer, is served the old registration for 5 minutes before the proof is tried again.
+        After the owner resets the tunnel's key in the portal the old key is burned for good and the
+        portal shows a one-time code: `agent-key init --force` makes a new key (the old file is kept
+        beside it), then `agent-key enrol --reset-code-file <file>` (or `--reset-code-stdin`) binds
+        it with the code -- never a code on the command line. A container sets
+        CT_AGENT_KEY_RESET_CODE_FILE to a mounted file instead; the running agent uses it when its
+        plain request is refused.
+        Redundant agents of one token share one key file: the edge pins one key per tunnel.
