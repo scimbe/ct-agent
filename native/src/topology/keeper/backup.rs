@@ -12,7 +12,9 @@
 //! Format: `CTBK` ‖ 1 ‖ iterations (u32 BE) ‖ salt (16) ‖ nonce (12) ‖ ChaCha20-Poly1305 of the
 //! JSON, with the header as associated data. The key is PBKDF2-HMAC-SHA-256 of the passphrase.
 //! **PBKDF2 is not memory-hard**: a weak passphrase can be guessed at by whoever holds the file.
-//! A passphrase of at least 12 characters is required; the work factor is in the header.
+//! Because of that the default secret is not a passphrase: `topology backup` generates a recovery
+//! code of 128 bits from the system's generator, shows it once, and the KDF hardly matters. A
+//! passphrase of the person's own is taken only on request, with a minimum strength.
 
 use std::num::NonZeroU32;
 
@@ -34,7 +36,91 @@ use crate::topology::keys::{Role, Store};
 const MAGIC: &[u8; 4] = b"CTBK";
 pub const ITERATIONS: u32 = 600_000;
 const MIN_ITERATIONS: u32 = if cfg!(test) { 1_000 } else { 200_000 };
-pub const MIN_PASSPHRASE: usize = 12;
+pub const MIN_PASSPHRASE: usize = 20;
+
+const B32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+fn b32(bytes: &[u8], chars: usize) -> String {
+    let (mut acc, mut bits, mut out) = (0u32, 0u32, String::new());
+    for b in bytes {
+        acc = (acc << 8) | *b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(B32[((acc >> bits) & 31) as usize] as char);
+        }
+        acc &= (1 << bits) - 1;
+    }
+    if bits > 0 {
+        out.push(B32[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out.truncate(chars);
+    out
+}
+
+fn unb32(s: &str) -> Option<Vec<u8>> {
+    let (mut acc, mut bits, mut out) = (0u32, 0u32, Vec::new());
+    for c in s.bytes() {
+        let v = B32.iter().position(|x| *x == c)? as u32;
+        acc = (acc << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 255) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    // The spare bits are zero or it is not a code this program made.
+    (acc == 0).then_some(out)
+}
+
+fn code_check(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    b32(&Sha256::digest([&b"ct-agent backup code v1"[..], data].concat()), 4)
+}
+
+/// A new recovery code: 128 random bits, 26 characters, and 4 check characters that make a typing
+/// error noticed. Shown as groups of five.
+pub fn generate_code() -> String {
+    let mut raw = [0u8; 16];
+    OsRng.fill_bytes(&mut raw);
+    let all = format!("{}{}", b32(&raw, 26), code_check(&raw));
+    all.as_bytes().chunks(5).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join("-")
+}
+
+/// What the person types back, turned into the string the key is derived from. A recovery code
+/// is checked (case, dashes and spaces do not matter, a typing error is reported as one);
+/// anything else is the person's own passphrase and is used as it is.
+pub fn secret_from_input(input: &str) -> Result<String, String> {
+    let flat: String = input.chars().filter(|c| !matches!(c, '-' | ' ')).collect::<String>().to_ascii_lowercase();
+    if flat.len() == 30 && flat.bytes().all(|b| B32.contains(&b)) {
+        let data = unb32(&flat[..26]).filter(|d| d.len() == 16).ok_or("this is not a recovery code of this program: check what was typed")?;
+        if code_check(&data) != flat[26..] {
+            return Err("a typing error: the check characters of the recovery code do not match what was typed".into());
+        }
+        return Ok(flat[..26].to_string());
+    }
+    Ok(input.to_string())
+}
+
+/// How the backup is locked.
+pub enum Secret {
+    /// The code `generate_code` made, as shown.
+    Generated(String),
+    /// The person's own passphrase, asked for explicitly.
+    Own(String),
+}
+
+fn strong_enough(p: &str) -> Result<(), String> {
+    let distinct = p.chars().collect::<std::collections::BTreeSet<_>>().len();
+    if p.chars().count() < MIN_PASSPHRASE || distinct < 10 {
+        return Err(format!("an own passphrase needs at least {MIN_PASSPHRASE} characters, ten of them different (a recovery code made by the program is the better choice)"));
+    }
+    if secret_from_input(p).map(|s| s != p).unwrap_or(true) {
+        return Err("this passphrase looks like a recovery code: pick another".into());
+    }
+    Ok(())
+}
 const HEADER: usize = 4 + 1 + 4 + 16 + 12;
 
 /// What the person is told when a backup is made or asked for.
@@ -55,6 +141,8 @@ pub struct Summary {
     pub head: String,
     pub machines: usize,
     pub has_owner: bool,
+    /// The file is on the same disk as the keys: a lost disk takes both.
+    pub same_disk: bool,
 }
 
 fn derive(pass: &str, salt: &[u8], iters: u32) -> [u8; 32] {
@@ -119,8 +207,9 @@ fn gather(keys: &Store, scope: &str, s: &State) -> KResult<Plain> {
 
 /// Decrypt and *check*: the chain is replayed from its genesis, the keys must be the ones the
 /// delegations and the genesis name. Used for the trial restore and by `restore`.
-pub fn check(file: &[u8], pass: &str, now: u64) -> Result<Summary, String> {
-    let plain: Plain = serde_json::from_slice(&open_bytes(file, pass)?).map_err(|e| format!("the content is not a backup: {e}"))?;
+pub fn check(file: &[u8], input: &str, now: u64) -> Result<Summary, String> {
+    let pass = secret_from_input(input)?;
+    let plain: Plain = serde_json::from_slice(&open_bytes(file, &pass)?).map_err(|e| format!("the content is not a backup: {e}"))?;
     summarize(&plain, now)
 }
 
@@ -165,7 +254,7 @@ fn summarize(p: &Plain, now: u64) -> Result<Summary, String> {
     if decode_32(&s.naming_secret).is_none() {
         return Err("the naming secret is missing".into());
     }
-    Ok(Summary { epoch: s.epoch, number: s.number, head: s.head.clone(), machines: s.slots.len(), has_owner })
+    Ok(Summary { epoch: s.epoch, number: s.number, head: s.head.clone(), machines: s.slots.len(), has_owner, same_disk: false })
 }
 
 fn hex_head(st: &ct_topology::revision::ChainState) -> String {
@@ -174,10 +263,15 @@ fn hex_head(st: &ct_topology::revision::ChainState) -> String {
 
 /// Make the file, then try it: read it back, decrypt, replay, compare. Only a file that passes
 /// is recorded as the backup.
-pub async fn make<P: Provider>(ctx: &Ctx<'_, P>, path: &std::path::Path, pass: &str) -> KResult<Summary> {
-    if pass.chars().count() < MIN_PASSPHRASE {
-        return Err(KErr::Msg(format!("the passphrase needs at least {MIN_PASSPHRASE} characters")));
-    }
+pub async fn make<P: Provider>(ctx: &Ctx<'_, P>, path: &std::path::Path, secret: &Secret) -> KResult<Summary> {
+    let pass_owned = match secret {
+        Secret::Generated(code) => secret_from_input(code).map_err(KErr::Msg)?,
+        Secret::Own(p) => {
+            strong_enough(p).map_err(KErr::Msg)?;
+            p.clone()
+        }
+    };
+    let pass = pass_owned.as_str();
     let dir = ctx.dir();
     let _l = ctx_lock(ctx)?;
     let mut s = State::load(&dir)?;
@@ -192,13 +286,14 @@ pub async fn make<P: Provider>(ctx: &Ctx<'_, P>, path: &std::path::Path, pass: &
     write_private(path, &file).map_err(|e| KErr::Msg(format!("{}: {e}", path.display())))?;
     // Trial restore from what is on disk.
     let back = std::fs::read(path).map_err(|e| KErr::Msg(e.to_string()))?;
-    let sum = check(&back, pass, ctx.now).map_err(|e| KErr::Msg(format!("the trial restore failed, the file does not count: {e}")))?;
+    let mut sum = check(&back, pass, ctx.now).map_err(|e| KErr::Msg(format!("the trial restore failed, the file does not count: {e}")))?;
     if sum.number != s.number || sum.head != s.head {
         return Err(KErr::Msg("the trial restore found another chain than the state: the file does not count".into()));
     }
     s.backup_verified = true;
     s.backup_generation = Some(s.generation + 1);
     s.save(&dir)?;
+    sum.same_disk = same_disk(path, &dir);
     Ok(sum)
 }
 
@@ -208,8 +303,9 @@ fn ctx_lock<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<super::state::Lock> {
 
 /// Put a backup in place on an empty scope. The state is marked as restored: it signs nothing
 /// until `finish_recovery` has raised the epoch with the owner key.
-pub fn restore(keys: &Store, scope: &str, file: &[u8], pass: &str, now: u64) -> KResult<Summary> {
-    let plain: Plain = serde_json::from_slice(&open_bytes(file, pass).map_err(KErr::Msg)?).map_err(|e| KErr::Msg(format!("the content is not a backup: {e}")))?;
+pub fn restore(keys: &Store, scope: &str, file: &[u8], input: &str, now: u64) -> KResult<Summary> {
+    let pass = secret_from_input(input).map_err(KErr::Msg)?;
+    let plain: Plain = serde_json::from_slice(&open_bytes(file, &pass).map_err(KErr::Msg)?).map_err(|e| KErr::Msg(format!("the content is not a backup: {e}")))?;
     let sum = summarize(&plain, now).map_err(KErr::Msg)?;
     let dir = keys.root().join(scope);
     if State::exists(&dir) {
@@ -252,4 +348,19 @@ pub(super) fn open_for_test(file: &[u8], pass: &str) -> Vec<u8> {
 #[cfg(test)]
 pub(super) fn seal_for_test(plain: &[u8], pass: &str) -> Vec<u8> {
     seal_bytes(plain, pass, 1_000).unwrap()
+}
+
+/// Do the two paths live on one disk? A backup next to the keys is no backup against a lost disk.
+pub fn same_disk(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dev = |p: &std::path::Path| p.ancestors().find_map(|x| std::fs::metadata(x).ok()).map(|m| m.dev());
+        matches!((dev(a), dev(b)), (Some(x), Some(y)) if x == y)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
 }

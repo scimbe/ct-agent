@@ -181,17 +181,25 @@ pub fn plan_digest(number: u64, prev: &str, plan: &PlanData) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// What the person reads. Everything in it comes from [`Difference`].
+/// Whatever is not a plain printable ASCII character is shown as `?`: nothing in the screen can
+/// move the text around, hide a part of it or pass for another letter.
+pub fn safe(text: &str) -> String {
+    text.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect()
+}
+
+/// What the person reads. Everything in it comes from [`Difference`]; it is the verified chain
+/// and the plan, never what the provider says.
 pub fn render(d: &Difference, number: u64, digest: &[u8; 32]) -> String {
     let mut out = String::new();
-    out.push_str(&format!("Revision {number}. Plan digest {}\n", encode(digest)));
-    let fmt = |l: &Line| {
-        let mut s = format!("  {} [key {}] {} \"{}\"", l.machine, l.holder_fp, l.role, l.connection);
+    out.push_str(&format!("Plan {}\nIt becomes revision {number} and replaces what every machine holds now.\n\n", encode(digest)));
+    let fmt = |sign: char, l: &Line| {
+        let role = if l.role.starts_with("opens") { "can open sessions to" } else { "accepts sessions from others on" };
+        let mut s = format!("  {sign} {} [key {}] {role} connection \"{}\"", safe(&l.machine), safe(&l.holder_fp), safe(&l.connection));
         if !l.with.is_empty() {
-            s.push_str(&format!(" with {}", l.with.join(", ")));
+            s.push_str(&format!(" with {}", safe(&l.with.join(", "))));
         }
         if !l.services.is_empty() {
-            s.push_str(&format!("; services: {}", l.services.join(", ")));
+            s.push_str(&format!("; services: {}", safe(&l.services.join(", "))));
         }
         s.push('\n');
         s
@@ -200,26 +208,33 @@ pub fn render(d: &Difference, number: u64, digest: &[u8; 32]) -> String {
         out.push_str("Gains access: nobody.\n");
     } else {
         out.push_str(&format!("GAINS ACCESS ({}):\n", d.gains.len()));
-        d.gains.iter().for_each(|l| out.push_str(&fmt(l)));
+        d.gains.iter().for_each(|l| out.push_str(&fmt('+', l)));
     }
     if d.losses.is_empty() && d.newly_revoked.is_empty() {
         out.push_str("Loses access: nobody.\n");
     } else {
         out.push_str(&format!("LOSES ACCESS ({} lines, {} keys revoked for good):\n", d.losses.len(), d.newly_revoked.len()));
-        d.losses.iter().for_each(|l| out.push_str(&fmt(l)));
+        d.losses.iter().for_each(|l| out.push_str(&fmt('-', l)));
         for r in &d.newly_revoked {
-            out.push_str(&format!("  key {} is revoked and is never admitted again\n", &r[..12.min(r.len())]));
+            out.push_str(&format!("  - key {} is revoked\n", safe(&r[..12.min(r.len())])));
         }
     }
     if !d.changes.is_empty() {
         out.push_str("Changes to the topology:\n");
         for c in &d.changes {
-            out.push_str(&format!("  {:?} {}: {}{}\n", c.kind, c.element, c.detail, if c.widens { "  (widens)" } else { "" }));
+            out.push_str(&format!("  {:?} {}: {}{}\n", c.kind, safe(&c.element), safe(&c.detail), if c.widens { "  (widens what can talk to what)" } else { "" }));
         }
     }
     if d.is_unchanged() {
         out.push_str("Nothing changes except expiry dates.\n");
     }
+    if !d.newly_revoked.is_empty() {
+        out.push_str("\nCANNOT BE UNDONE:\n  * A revoked key is never admitted again, in this or any later plan. A machine that lost its\n    key must be admitted anew with a new code.\n");
+    }
+    if d.removes() {
+        out.push_str("  * Machines that lose access lose it when they next fetch this revision, not at this moment.\n");
+    }
+    out.push_str("  * A signed revision cannot be taken back; it can only be followed by another one.\n");
     out
 }
 

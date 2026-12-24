@@ -97,8 +97,21 @@ fn fixed_bytes(d: &mut Dec, n: usize, what: &'static str) -> Result<Vec<u8>, Dec
 
 fn label(d: &mut Dec, max: usize) -> Result<String, DecodeError> {
     let s = d.str(max)?;
-    if s.chars().any(|c| c.is_control()) {
-        return Err(d.err("control character in text"));
+    // Shown to a person who approves by reading it: only plain ASCII, so that no control
+    // character, direction mark, zero-width character or look-alike letter can make the text
+    // read differently from the bytes that are signed.
+    if !s.chars().all(|c| c.is_ascii_alphanumeric() || " -_.'()#@+:,".contains(c)) {
+        return Err(d.err("text outside the plain characters a person can read safely"));
+    }
+    Ok(s.to_string())
+}
+
+/// Text that is not shown for approval (an address, a service target, a report line): plain
+/// printable ASCII, no control character and nothing that is not ASCII.
+fn ascii_text(d: &mut Dec, max: usize) -> Result<String, DecodeError> {
+    let s = d.str(max)?;
+    if !s.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+        return Err(d.err("text outside plain printable ASCII"));
     }
     Ok(s.to_string())
 }
@@ -369,8 +382,8 @@ impl Slice {
                 let ns = d.count(MAX_SERVICES, 8)?;
                 let mut services: Vec<ServiceEntry> = Vec::with_capacity(ns);
                 for _ in 0..ns {
-                    let name = label(d, MAX_NAME)?;
-                    let host = label(d, MAX_HOST)?;
+                    let name = ascii_text(d, MAX_NAME)?;
+                    let host = ascii_text(d, MAX_HOST)?;
                     let port = d.u16()?;
                     if port == 0 {
                         return Err(d.err("service port is 0"));
@@ -405,7 +418,7 @@ impl Slice {
         let np = d.count(MAX_PROVIDERS, 4)?;
         let mut providers: Vec<String> = Vec::with_capacity(np);
         for _ in 0..np {
-            let p = label(&mut d, MAX_URL)?;
+            let p = ascii_text(&mut d, MAX_URL)?;
             if providers.last().is_some_and(|q| *q >= p) {
                 return Err(d.err("providers not strictly ascending"));
             }
@@ -669,7 +682,7 @@ impl Report {
         let n = d.count(MAX_EVENTS, 14)?;
         let mut events = Vec::with_capacity(n);
         for _ in 0..n {
-            events.push(Event { at: d.u64()?, code: d.u16()?, text: label(&mut d, MAX_EVENT_TEXT)? });
+            events.push(Event { at: d.u64()?, code: d.u16()?, text: ascii_text(&mut d, MAX_EVENT_TEXT)? });
         }
         let meta = Meta::read_tail(&mut d, hd)?;
         d.finish()?;
@@ -716,7 +729,7 @@ impl Invitation {
         let topology = d.array::<32>()?;
         let ticket = d.array::<32>()?;
         let code_secret = d.array::<32>()?;
-        let cp_url = label(&mut d, MAX_URL)?;
+        let cp_url = ascii_text(&mut d, MAX_URL)?;
         let keeper_x25519 = d.array::<32>()?;
         let keeper_mlkem = fixed_bytes(&mut d, MLKEM_PUB, "ML-KEM public key has the wrong length")?;
         let valid_until = d.u64()?;

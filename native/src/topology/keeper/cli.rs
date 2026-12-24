@@ -4,7 +4,7 @@
 //! from `CT_TOPOLOGY_LOGIN`, the backup passphrase from `CT_TOPOLOGY_BACKUP_PASSPHRASE`, and
 //! when a variable is not set, from one line of standard input.
 
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
 
 use super::backup;
@@ -21,18 +21,20 @@ struct Opts {
     url: Option<String>,
     file: Option<PathBuf>,
     keys: Option<PathBuf>,
+    confirm: Option<String>,
     flags: Vec<String>,
     rest: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, flags: vec![], rest: vec![] };
+    let mut o = Opts { scope: "default".into(), url: None, file: None, keys: None, confirm: None, flags: vec![], rest: vec![] };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--scope" => o.scope = it.next().ok_or("--scope needs a value")?.clone(),
             "--url" => o.url = Some(it.next().ok_or("--url needs a value")?.clone()),
             "--file" => o.file = Some(it.next().ok_or("--file needs a value")?.into()),
+            "--confirm" => o.confirm = Some(it.next().ok_or("--confirm needs a value")?.clone()),
             "--keys-dir" => o.keys = Some(it.next().ok_or("--keys-dir needs a value")?.into()),
             f if f.starts_with("--") => o.flags.push(f.to_string()),
             _ => o.rest.push(a.clone()),
@@ -55,6 +57,13 @@ fn secret(var: &str, what: &str) -> Result<String, String> {
         return Err(format!("no {what}"));
     }
     Ok(line)
+}
+
+/// The login the person has: the token `ct-agent login` (device grant) stored and refreshes, or
+/// `CT_OIDC_TOKEN` / `CT_OIDC_TOKEN_FILE`, exactly as the other commands that talk to the control
+/// plane take it. It is used for registering and erasing a topology, nothing else.
+async fn login_token() -> Result<String, Fail> {
+    crate::login::resolve_oidc_token().await.map_err(Fail::Other)
 }
 
 fn store(o: &Opts) -> Result<Store, String> {
@@ -117,7 +126,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
         "init" => {
             let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <topology file> is needed".into()))?;
             let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            let login = secret("CT_TOPOLOGY_LOGIN", "login token").map_err(Fail::Other)?;
+            let login = login_token().await?;
             let id = init(&ctx, &url, &text, &login).await?;
             println!("topology {} created (nothing is signed yet).", ct_common::hex::encode(&id));
             println!("Next: `topology backup --file <path>` makes the backup and tries it; then `topology approve` signs the first plan.");
@@ -142,7 +151,7 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
         }
         "retire" => {
             if word == Some("erase") {
-                let login = secret("CT_TOPOLOGY_LOGIN", "login token").map_err(Fail::Other)?;
+                let login = login_token().await?;
                 erase(&ctx, &login).await?;
                 println!("erased at the control plane.");
             } else {
@@ -157,7 +166,24 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
                 Some(d) => d.to_string(),
                 None => return usage("approve <digest of a plan>"),
             };
-            let n = approve(&ctx, &digest).await?;
+            let (full, screen) = approval_screen(&ctx, &digest)?;
+            if !screen.starts_with("This plan was signed already") {
+                print!("{screen}");
+                match &o.confirm {
+                    Some(c) if *c == full => {}
+                    Some(_) => return Err(Fail::Other("--confirm is not the digest of this plan: nothing was signed".into())),
+                    None if std::io::stdin().is_terminal() => {
+                        eprint!("To sign this, type the first 8 characters of the plan digest: ");
+                        let mut line = String::new();
+                        std::io::stdin().lock().read_line(&mut line).map_err(|e| Fail::Other(e.to_string()))?;
+                        if line.trim() != &full[..8] {
+                            return Err(Fail::Other("not confirmed. Nothing was signed.".into()));
+                        }
+                    }
+                    None => return Err(Fail::Other("there is no terminal to confirm on. Read the plan above; to sign from a script pass --confirm <the full plan digest>. Nothing was signed.".into())),
+                }
+            }
+            let n = approve(&ctx, &full).await?;
             println!("revision {n} signed and published.");
         }
         "rebind" => {
@@ -202,21 +228,31 @@ async fn go(command: &str, o: &Opts) -> Result<(), Fail> {
         "backup" => match word {
             Some("check") => {
                 let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <backup>".into()))?;
-                let pass = secret("CT_TOPOLOGY_BACKUP_PASSPHRASE", "backup passphrase").map_err(Fail::Other)?;
+                let pass = secret("CT_TOPOLOGY_BACKUP_PASSPHRASE", "recovery code or passphrase").map_err(Fail::Other)?;
                 let sum = backup::check(&std::fs::read(&file).map_err(|e| e.to_string())?, &pass, crate::topology::keeper::state::now_secs()).map_err(Fail::Other)?;
                 println!("the backup restores: epoch {}, revision {}, {} machine(s), owner key {}.", sum.epoch, sum.number, sum.machines, if sum.has_owner { "in it" } else { "not in it" });
             }
             _ if o.flags.iter().any(|f| f == "--restore") => {
                 let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <backup>".into()))?;
-                let pass = secret("CT_TOPOLOGY_BACKUP_PASSPHRASE", "backup passphrase").map_err(Fail::Other)?;
+                let pass = secret("CT_TOPOLOGY_BACKUP_PASSPHRASE", "recovery code or passphrase").map_err(Fail::Other)?;
                 let sum = backup::restore(&keys, &o.scope, &std::fs::read(&file).map_err(|e| e.to_string())?, &pass, crate::topology::keeper::state::now_secs())?;
                 println!("restored epoch {} revision {} ({} machines). Nothing is signed yet: run `topology keeper recover` with the owner key to raise the epoch.", sum.epoch, sum.number, sum.machines);
             }
             _ => {
                 let file = o.file.clone().ok_or_else(|| Fail::Usage("--file <where to write the backup>".into()))?;
-                let pass = secret("CT_TOPOLOGY_BACKUP_PASSPHRASE", "backup passphrase (at least 12 characters)").map_err(Fail::Other)?;
-                let sum = backup::make(&ctx, &file, &pass).await?;
+                let secret = if o.flags.iter().any(|f| f == "--own-passphrase") {
+                    eprintln!("WARNING: an own passphrase is only as strong as it is hard to guess; whoever gets the file can try guesses for as long as they like. The recovery code made by the program is the better choice.");
+                    backup::Secret::Own(secret("CT_TOPOLOGY_BACKUP_PASSPHRASE", "own backup passphrase (at least 20 characters)").map_err(Fail::Other)?)
+                } else {
+                    let code = backup::generate_code();
+                    println!("RECOVERY CODE (shown once, write it down now, keep it away from the backup file):\n\n    {code}\n");
+                    backup::Secret::Generated(code)
+                };
+                let sum = backup::make(&ctx, &file, &secret).await?;
                 println!("backup written to {} and tried: it restores revision {} at epoch {}.", file.display(), sum.number, sum.epoch);
+                if sum.same_disk {
+                    println!("WARNING: the backup is on the same disk as the keys. A lost disk takes both: copy the file somewhere else.");
+                }
                 println!("{}", backup::LOST_WITHOUT_BACKUP);
             }
         },

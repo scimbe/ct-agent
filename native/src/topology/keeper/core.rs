@@ -296,6 +296,25 @@ fn need_backup(s: &State) -> KResult<()> {
     Ok(())
 }
 
+/// The text a person reads before approving a stored plan, and its full digest. Computed from the
+/// keeper's verified chain and the stored plan; the provider is not asked.
+pub fn approval_screen(ctx: &Ctx<'_, impl Provider>, digest: &str) -> KResult<(String, String)> {
+    let s = State::load(&ctx.dir())?;
+    if let Some((d, n)) = s.done.iter().find(|(d, _)| !digest.is_empty() && d.starts_with(digest)) {
+        return Ok((d.clone(), format!("This plan was signed already as revision {n}.\n")));
+    }
+    let sp = s.plans.iter().find(|p| !digest.is_empty() && p.digest.starts_with(digest)).ok_or_else(|| KErr::Msg("no stored plan has this digest (it may be out of date: plan again)".into()))?;
+    if sp.number != s.number + 1 || sp.prev != s.head {
+        return msg("the chain moved since this plan was made: plan again");
+    }
+    let d = difference(&s, &sp.plan, ctx.now)?;
+    if hash_of_difference(&d) != sp.shown {
+        return msg("the difference is not the one that was shown: plan again");
+    }
+    let raw = decode_32(&sp.digest).ok_or_else(|| KErr::Msg("digest".into()))?;
+    Ok((sp.digest.clone(), render(&d, sp.number, &raw)))
+}
+
 /// Sign what a person approved. `digest` is the digest printed by the plan. The plan is checked
 /// against the current chain again; if anything moved, nothing is signed.
 pub async fn approve<P: Provider>(ctx: &Ctx<'_, P>, digest: &str) -> KResult<u64> {
@@ -333,6 +352,15 @@ async fn sign_plan<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State, sp: &StoredPlan
     // What was approved is what the chain says now, or nothing is signed.
     if sp.number != s.number + 1 || sp.prev != s.head || encode(&plan_digest(sp.number, &s.head, &sp.plan)) != sp.digest {
         return msg("the chain moved since this plan was made: plan again");
+    }
+    // The provider's word decides nothing, but it must not contradict the keeper's own record: a
+    // provider that serves an older or another state is not signed on top of.
+    let held = ctx.p.head(&topology_id(s)?.0).await?;
+    if held.epoch > s.epoch {
+        return msg(format!("the provider holds epoch {} and this keeper has epoch {}: another keeper took over; nothing was signed", held.epoch, s.epoch));
+    }
+    if s.number > 0 && (held.number != s.number || encode(&held.head) != s.head) {
+        return msg(format!("the provider shows revision {} where this keeper signed {} last: not signing on top of a state that is not its own", held.number, s.number));
     }
     let shown = difference(s, &sp.plan, ctx.now)?;
     if hash_of_difference(&shown) != sp.shown {
@@ -682,6 +710,10 @@ async fn admit_claim<P: Provider>(ctx: &Ctx<'_, P>, s: &mut State, aw: &Awaiting
     plan.slots.sort_by(|a, b| (&a.node, a.index).cmp(&(&b.node, b.index)));
     let d = difference(s, &plan, ctx.now)?;
     let holder = decode_32(&aw.holder).ok_or_else(|| KErr::Msg("holder".into()))?;
+    // With the topology text and the revoked keys left as they are, the plan can only add this
+    // machine's lines: `changes` stays empty and `newly_revoked` too. The remaining way for the
+    // difference to be more is a state that does not match its chain (a machine in `slots` whose
+    // lines the head does not hold); that is what this refuses, and a test builds it.
     if !d.losses.is_empty() || !d.newly_revoked.is_empty() || !d.changes.is_empty() || d.gained_keys.iter().any(|k| k.3 != holder) {
         return msg("admitting this machine would change more than its own lines: not signed unattended");
     }
@@ -726,6 +758,10 @@ pub async fn run_once<P: Provider>(ctx: &Ctx<'_, P>) -> KResult<RunReport> {
         let held = ctx.p.head(&id).await?;
         if held.epoch > s.epoch {
             rep.alerts.push(format!("the provider holds epoch {} and this keeper has epoch {}: another keeper took over; this one stops", held.epoch, s.epoch));
+            return Ok(rep);
+        }
+        if s.pending.is_none() && s.number > 0 && held.epoch == s.epoch && (held.number > s.number || (held.number == s.number && encode(&held.head) != s.head)) {
+            rep.alerts.push(format!("the provider holds revision {} that this keeper never signed: stopped; nothing is signed until you have looked", held.number));
             return Ok(rep);
         }
         if let Some(t) = held.delete_after {

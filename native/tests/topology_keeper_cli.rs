@@ -1,0 +1,200 @@
+//! The keeper commands as a person meets them: the built `ct-agent` binary, a real control plane
+//! (the signed-topology routes, switched on) on a loopback port, real files, no terminal.
+//!
+//! The control plane runs in this test's process (there is no control-plane binary in this
+//! crate's build); the agent is always a separate process.
+
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use base64::Engine;
+use ct_control_plane::oidc::{OidcVerifier, OidcVerifierHandle};
+use ct_control_plane::storage::SqliteChannelStore;
+
+const TOPO: &str = r#"{"format":"ct-topology/2","name":"demo","nodes":{"a":{"kind":"single"},"b":{"kind":"single","services":{"web":"127.0.0.1:8080"}}},"connections":{"c":{"from":"a","to":"b","use":["web"]}}}"#;
+const TOPO2: &str = r#"{"format":"ct-topology/2","name":"demo","nodes":{"a":{"kind":"single"},"b":{"kind":"single","services":{"web":"127.0.0.1:8080"}}}}"#;
+
+fn jwt() -> String {
+    let b = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let head = b(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let body = b(format!(r#"{{"sub":"cli-user","iss":"https://kc/realms/ct","exp":{},"iat":{now}}}"#, now + 3600).as_bytes());
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"realm-secret");
+    let sig = ring::hmac::sign(&key, format!("{head}.{body}").as_bytes());
+    format!("{head}.{body}.{}", b(sig.as_ref()))
+}
+
+struct Cp {
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+    _db: tempfile::TempDir,
+}
+
+async fn start_cp() -> Cp {
+    std::env::set_var("CT_CP_TOPOLOGY_V2", "1");
+    std::env::set_var("CT_CP_TOPOLOGY_V2_PEER_ADDR", "1");
+    let db = tempfile::tempdir().unwrap();
+    let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+    let verifier = OidcVerifierHandle::new(Some(Arc::new(OidcVerifier::from_hs_secret(b"realm-secret", "https://kc/realms/ct"))));
+    let app = ct_control_plane::topo_v2::router(&channels, &verifier, b"session-key-for-the-tests", db.path().join("cp.db").to_str().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+    });
+    Cp { url: format!("http://{addr}"), task, _db: db }
+}
+
+struct Run {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+fn agent(home: &Path, args: &[&str], env: &[(&str, &str)], stdin: Option<&str>) -> Run {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ct-agent"));
+    cmd.args(args).env_clear().env("HOME", home).env("PATH", "/usr/bin:/bin");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    if let Some(s) = stdin {
+        child.stdin.as_mut().unwrap().write_all(s.as_bytes()).unwrap();
+    }
+    drop(child.stdin.take());
+    let o = child.wait_with_output().unwrap();
+    Run { code: o.status.code().unwrap_or(-1), out: String::from_utf8_lossy(&o.stdout).into(), err: String::from_utf8_lossy(&o.stderr).into() }
+}
+
+async fn head_number(url: &str, id: &str) -> Option<u64> {
+    let r = reqwest::get(format!("{url}/topology/v2/{id}/head")).await.ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    r.json::<serde_json::Value>().await.ok()?["number"].as_u64()
+}
+
+fn line_after<'a>(text: &'a str, prefix: &str) -> &'a str {
+    text.lines().find_map(|l| l.strip_prefix(prefix)).unwrap_or_else(|| panic!("no line {prefix:?} in {text}")).trim()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_commands_in_order_out_of_order_without_a_terminal_and_without_a_network() {
+    let cp = start_cp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let keys = dir.path().join("keys");
+    let keys_s = keys.to_str().unwrap().to_string();
+    let f1 = dir.path().join("t1.json");
+    let f2 = dir.path().join("t2.json");
+    std::fs::write(&f1, TOPO).unwrap();
+    std::fs::write(&f2, TOPO2).unwrap();
+    let (f1s, f2s) = (f1.to_str().unwrap(), f2.to_str().unwrap());
+    let token_file = dir.path().join("token");
+    std::fs::write(&token_file, jwt()).unwrap();
+    let tf = token_file.to_str().unwrap();
+    let a = |args: &[&str], stdin: Option<&str>| agent(&home, args, &[("CT_OIDC_TOKEN_FILE", tf)], stdin);
+    let common = ["--scope", "s", "--keys-dir", &keys_s];
+    let run = |first: &[&str], extra: &[&str], stdin: Option<&str>| {
+        let mut v: Vec<String> = first.iter().map(|s| s.to_string()).collect();
+        v.extend(common.iter().map(|s| s.to_string()));
+        v.extend(extra.iter().map(|s| s.to_string()));
+        let r: Vec<&str> = v.iter().map(String::as_str).collect();
+        a(&r, stdin)
+    };
+
+    // Out of order: nothing exists yet. Each says so and fails; none creates anything.
+    for cmd in [vec!["topology", "plan"], vec!["topology", "approve", "abc"], vec!["topology", "backup"], vec!["topology", "codes", "a"], vec!["topology", "keeper", "--once"]] {
+        let extra: Vec<&str> = if cmd[1] == "plan" { vec!["--file", f1s] } else if cmd[1] == "backup" { vec!["--file", "/nonexistent/x"] } else { vec![] };
+        let r = run(&cmd, &extra, None);
+        assert_eq!(r.code, 1, "{cmd:?}: {}", r.err);
+        assert!(r.err.contains("no state here") || r.err.contains("keeper has no state"), "{cmd:?}: {}", r.err);
+    }
+    assert!(!keys.join("s").exists(), "a failed command created nothing");
+
+    // Without a login there is no start; the message names the way to log in.
+    let nologin = agent(&home, &["topology", "init", "--url", &cp.url, "--file", f1s, "--scope", "s", "--keys-dir", &keys_s], &[], None);
+    assert_eq!(nologin.code, 1);
+    assert!(nologin.err.contains("ct-agent login") || nologin.err.contains("CT_OIDC_TOKEN"), "{}", nologin.err);
+    assert!(!keys.join("s").exists());
+
+    // init
+    let r = run(&["topology", "init"], &["--url", &cp.url, "--file", f1s], None);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let id = r.out.split_whitespace().nth(1).unwrap().to_string();
+    let digest = line_after(&r.out, "first plan:").to_string();
+    assert_eq!(head_number(&cp.url, &id).await, Some(0));
+    // A second init does not touch what exists.
+    assert_eq!(run(&["topology", "init"], &["--url", &cp.url, "--file", f1s], None).code, 1);
+
+    // Wrong order: approve before the backup. Nothing is signed.
+    let r = run(&["topology", "approve", &digest], &["--confirm", &digest], None);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("backup"), "{}", r.err);
+    assert_eq!(head_number(&cp.url, &id).await, Some(0));
+
+    // The backup: a recovery code is made, shown once, and the file is tried.
+    let bak = dir.path().join("keeper.ctbk");
+    let r = run(&["topology", "backup"], &["--file", bak.to_str().unwrap()], None);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("RECOVERY CODE") && r.out.contains("same disk"), "{}", r.out);
+    let code = r.out.lines().find(|l| l.starts_with("    ") && l.trim().len() == 35).unwrap().trim().to_string();
+    assert!(r.out.contains("OWNER") || r.out.contains("owner key"));
+    // A typing error in the code is noticed as one; the right code works, in other spellings too.
+    let mut typo = code.clone().into_bytes();
+    typo[2] = if typo[2] == b'a' { b'b' } else { b'a' };
+    let r = a(&["topology", "backup", "check", "--file", bak.to_str().unwrap()], Some(&format!("{}\n", String::from_utf8(typo).unwrap())));
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("typing error"), "{}", r.err);
+    let r = a(&["topology", "backup", "check", "--file", bak.to_str().unwrap()], Some(&format!("{}\n", code.to_uppercase().replace('-', " "))));
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("the backup restores"));
+
+    // No terminal: the plan is shown and nothing is signed, with or without a wrong answer.
+    let r = run(&["topology", "approve", &digest], &[], None);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("no terminal"), "{}", r.err);
+    assert!(r.out.contains("It becomes revision 1") && r.out.contains("cannot be taken back"), "{}", r.out);
+    let r = run(&["topology", "approve", &digest], &["--confirm", "not-the-digest"], None);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("nothing was signed"), "{}", r.err);
+    assert_eq!(head_number(&cp.url, &id).await, Some(0));
+    // With the digest it signs.
+    let r = run(&["topology", "approve", &digest], &["--confirm", &digest], None);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(head_number(&cp.url, &id).await, Some(1));
+    // The same command again does nothing more.
+    assert_eq!(run(&["topology", "approve", &digest], &["--confirm", &digest], None).code, 0);
+    assert_eq!(head_number(&cp.url, &id).await, Some(1));
+
+    // A plan, a code, a status.
+    let r = run(&["topology", "plan"], &["--file", f2s], None);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("Approve with: topology approve"));
+    let r = run(&["topology", "codes", "a"], &[], None);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains("ct-join-1."));
+    let r = run(&["topology", "keeper", "status"], &[], None);
+    assert!(r.out.contains("revision 1"), "{}", r.out);
+    let r = run(&["topology", "keeper", "--once"], &[], None);
+    assert_eq!(r.code, 0, "{}", r.err);
+
+    // Broken network: the control plane goes away. The command says so, fails, and signs nothing.
+    let plan = run(&["topology", "plan"], &["--file", f2s], None);
+    let d2 = line_after(&plan.out, "Approve with: topology approve").to_string();
+    cp.task.abort();
+    let _ = cp.task.await;
+    let r = run(&["topology", "approve", &d2], &["--confirm", &d2], None);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("no answer from the control plane"), "{}", r.err);
+    let r = run(&["topology", "keeper", "status"], &[], None);
+    assert!(r.out.contains("revision 1") && r.out.contains("pending false"), "{}", r.out);
+    // And the keeper's pass reports the failure instead of dying silently.
+    let r = run(&["topology", "keeper", "--once"], &[], None);
+    assert!(r.err.contains("keeper:"), "{}", r.err);
+}

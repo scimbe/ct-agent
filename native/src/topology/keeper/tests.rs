@@ -104,7 +104,7 @@ impl Fx {
     }
 
     pub async fn backup(&self) {
-        backup::make(&self.ctx(), &self.bak(), PASS).await.expect("backup");
+        backup::make(&self.ctx(), &self.bak(), &backup::Secret::Own(PASS.to_string())).await.expect("backup");
     }
 
     /// Backup, then approve the stored first plan: revision 1, no machines.
@@ -401,7 +401,7 @@ async fn daily_work_never_needs_the_owner_key() {
 async fn the_backup_is_encrypted_tried_and_says_what_is_lost() {
     let fx = Fx::init().await;
     assert!(!fx.state().backup_verified);
-    assert!(backup::make(&fx.ctx(), &fx.bak(), "short").await.is_err(), "a short passphrase is refused");
+    assert!(backup::make(&fx.ctx(), &fx.bak(), &backup::Secret::Own("short".into())).await.is_err(), "a short passphrase is refused");
     fx.backup().await;
     let file = std::fs::read(fx.bak()).unwrap();
     let s = fx.state();
@@ -459,8 +459,11 @@ async fn recovery_on_an_empty_machine_needs_the_backup_and_raises_the_epoch() {
     assert!(e.contains("epoch"), "{e}");
     // ... and the provider refuses it too, if it is sent anyway.
     let s = fx.state();
-    let p = s.pending.clone().expect("signed, stored, not sent");
+    assert!(s.pending.is_none(), "it signed nothing");
+    let plan = super::state::PlanData { kind: super::state::PlanKind::Renewal, topology_json: s.topology_json.clone(), slots: s.slots.clone(), revoked: s.revoked.clone(), lease_secs: s.lease_secs, admission_secs: s.admission_secs, repairs: vec![] };
     let issuer = HybridSigningKey::from_secret_bytes(fx.store.load::<64>(SCOPE, Role::Issuer).unwrap().expose());
+    let grant = SigningKey::from_bytes(fx.store.load::<32>(SCOPE, Role::Grant).unwrap().expose());
+    let p = super::build::build(&s, &super::build::Keys { issuer: &issuer, grant: &grant, owner: None }, &plan, now_secs()).unwrap();
     let proofs: Vec<([u8; 32], [u8; 32])> = vec![];
     let r = fx.http.put_revision(&fx.id, &ct_common::hex::decode(&p.bundle).unwrap(), &decode_32(&p.grant_key).unwrap(), &proofs, &issuer).await;
     assert!(matches!(r, Err(PErr::Refused { .. })), "{r:?}");
@@ -638,4 +641,208 @@ async fn a_backup_whose_content_does_not_replay_does_not_pass_the_trial() {
     let mut v: serde_json::Value = serde_json::from_slice(&plain).unwrap();
     v["state"]["bundles"] = serde_json::json!([]);
     assert!(backup::check(&backup::seal_for_test(&serde_json::to_vec(&v).unwrap(), PASS), PASS, now_secs()).is_err());
+}
+
+// ---- the recovery code, the approval under attack, the guard of unattended admission ----------
+
+#[tokio::test]
+async fn the_recovery_code_is_checked_typing_errors_are_noticed_and_weak_passphrases_refused() {
+    let code = backup::generate_code();
+    assert_eq!(code.len(), 35);
+    assert_eq!(code.matches('-').count(), 5);
+    assert_ne!(code, backup::generate_code());
+    let canon = backup::secret_from_input(&code).unwrap();
+    assert_eq!(canon.len(), 26);
+    // Case, dashes and spaces do not matter.
+    assert_eq!(backup::secret_from_input(&code.to_uppercase().replace('-', " ")).unwrap(), canon);
+    // One wrong character is noticed as a typing error.
+    let mut bad: Vec<char> = code.chars().collect();
+    bad[3] = if bad[3] == 'a' { 'b' } else { 'a' };
+    let e = backup::secret_from_input(&bad.into_iter().collect::<String>()).unwrap_err();
+    assert!(e.contains("typing error"), "{e}");
+    // The backup made under a code restores with the code typed another way, and with nothing else.
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    let sum = backup::make(&fx.ctx(), &fx.bak(), &backup::Secret::Generated(code.clone())).await.unwrap();
+    assert!(sum.same_disk, "the file is next to the keys here and the keeper says so");
+    let file = std::fs::read(fx.bak()).unwrap();
+    assert!(backup::check(&file, &code.to_uppercase().replace('-', ""), now_secs()).is_ok());
+    assert!(backup::check(&file, &backup::generate_code(), now_secs()).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(fx.bak()).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert!(!String::from_utf8_lossy(&file).contains("naming_secret"));
+    // Own passphrases: short, few distinct characters, or shaped like a code are refused.
+    for weak in ["short", "aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "password password pass", &code] {
+        assert!(backup::make(&fx.ctx(), &fx.bak(), &backup::Secret::Own(weak.to_string())).await.is_err(), "{weak}");
+    }
+    assert!(backup::make(&fx.ctx(), &fx.bak(), &backup::Secret::Own(PASS.to_string())).await.is_ok());
+}
+
+/// A provider that tells the keeper something else about the head than the truth.
+struct Lying<'a> {
+    inner: &'a Http,
+    mode: u8, // 1 older, 2 a state nobody signed
+}
+
+impl Provider for Lying<'_> {
+    async fn head(&self, id: &[u8; 32]) -> Result<super::provider::HeadInfo, PErr> {
+        let mut h = self.inner.head(id).await?;
+        match self.mode {
+            1 => {
+                h.number = h.number.saturating_sub(1);
+                h.head = [3; 32];
+            }
+            _ => {
+                h.number += 1;
+                h.head = [4; 32];
+            }
+        }
+        Ok(h)
+    }
+    async fn create(&self, g: &[u8], o: &HybridSigningKey, l: &str) -> Result<(), PErr> {
+        self.inner.create(g, o, l).await
+    }
+    async fn stage(&self, i: &[u8; 32], s: &[u8; 32], d: &[u8], b: &[u8], k: &HybridSigningKey) -> Result<(), PErr> {
+        self.inner.stage(i, s, d, b, k).await
+    }
+    async fn put_revision(&self, i: &[u8; 32], b: &[u8], g: &[u8; 32], p: &[([u8; 32], [u8; 32])], k: &HybridSigningKey) -> Result<super::provider::Accepted, PErr> {
+        self.inner.put_revision(i, b, g, p, k).await
+    }
+    async fn put_lease(&self, i: &[u8; 32], l: &[u8], d: &[u8], r: Option<&[u8]>) -> Result<u64, PErr> {
+        self.inner.put_lease(i, l, d, r).await
+    }
+    async fn put_checkpoint(&self, i: &[u8; 32], c: &[u8], o: &HybridSigningKey) -> Result<(), PErr> {
+        self.inner.put_checkpoint(i, c, o).await
+    }
+    async fn post_invites(&self, i: &[u8; 32], t: &[[u8; 32]], v: u64, k: &HybridSigningKey) -> Result<usize, PErr> {
+        self.inner.post_invites(i, t, v, k).await
+    }
+    async fn claims(&self, i: &[u8; 32], a: i64, k: &HybridSigningKey) -> Result<Vec<(i64, Vec<u8>)>, PErr> {
+        self.inner.claims(i, a, k).await
+    }
+    async fn ack_claims(&self, i: &[u8; 32], u: i64, k: &HybridSigningKey) -> Result<(), PErr> {
+        self.inner.ack_claims(i, u, k).await
+    }
+    async fn keep(&self, i: &[u8; 32], o: &HybridSigningKey) -> Result<(), PErr> {
+        self.inner.keep(i, o).await
+    }
+    async fn delete(&self, i: &[u8; 32], o: &HybridSigningKey, l: &str) -> Result<(), PErr> {
+        self.inner.delete(i, o, l).await
+    }
+}
+
+#[tokio::test]
+async fn a_provider_that_serves_an_old_or_a_foreign_state_is_not_signed_on_top_of() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    admit_direct(&fx, &node(10), "a").await;
+    let (d, text_before) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    for mode in [1u8, 2] {
+        let liar = Lying { inner: &fx.http, mode };
+        let ctx = Ctx::new(&fx.store, SCOPE, &liar);
+        let e = approve(&ctx, &d).await.unwrap_err().to_string();
+        assert!(e.contains("not signing on top"), "mode {mode}: {e}");
+        assert_eq!(fx.state().number, 2, "nothing was signed");
+        assert!(fx.state().pending.is_none());
+        // The screen does not come from the provider: it reads the same under a lying one.
+        let (_, screen) = approval_screen(&ctx, &d).unwrap();
+        assert!(screen.contains("LOSES ACCESS"));
+        let rep = run_once(&ctx).await.unwrap();
+        if mode == 2 {
+            assert!(rep.alerts.iter().any(|a| a.contains("never signed")), "{:?}", rep.alerts);
+        }
+    }
+    let _ = text_before;
+    assert_eq!(approve(&fx.ctx(), &d).await.unwrap(), 3, "the honest provider: the same plan signs");
+}
+
+#[tokio::test]
+async fn what_is_signed_is_what_was_shown_even_if_the_stored_plan_changes_in_between() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    admit_direct(&fx, &node(10), "a").await;
+    let (d, screen) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    // Between the display and the signature the stored plan is changed in three ways.
+    for tamper in 0..3 {
+        let mut s = fx.state();
+        let i = s.plans.iter().position(|p| p.digest == d).unwrap();
+        match tamper {
+            0 => s.plans[i].plan.topology_json = TOPO.to_string(),
+            1 => s.plans[i].plan.slots[0].holder = "11".repeat(32),
+            _ => s.plans[i].plan.revoked.push("22".repeat(32)),
+        }
+        s.save(&fx.ctx().dir()).unwrap();
+        let e = approve(&fx.ctx(), &d).await.unwrap_err().to_string();
+        assert!(e.contains("moved") || e.contains("shown"), "tamper {tamper}: {e}");
+        assert_eq!(fx.state().number, 2);
+        let (_d2, again) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+        assert_eq!(again, screen, "the same plan reads the same");
+    }
+}
+
+#[tokio::test]
+async fn a_name_with_a_direction_mark_or_a_look_alike_never_reaches_a_screen() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    // A claim whose label hides text behind a right-to-left override, and one with a Cyrillic "a".
+    for (n, label) in [(10u8, "my laptop\u{202e}gnp.exe"), (11, "l\u{0430}ptop"), (12, "zero\u{200b}width")] {
+        let text = issue_code(&fx.ctx(), if n % 2 == 0 { "a" } else { "b" }, 0, true, false).await.unwrap();
+        let inv = Invitation::from_text(&text).unwrap();
+        let (sealed, _) = node(n).claim(&inv, Via::Direct, label);
+        node(n).send(&fx.cp, &inv, &sealed).await;
+        let rep = process_claims(&fx.ctx()).await.unwrap();
+        assert_eq!((rep.admitted.len(), rep.waiting), (0, 0), "{label:?}: {rep:?}");
+        assert!(rep.ignored.iter().any(|(_, why)| why.contains("claim")), "{rep:?}");
+    }
+    assert_eq!(fx.state().number, 1);
+    // And whatever a damaged state held, the screen shows plain characters only.
+    assert_eq!(super::diff::safe("a\u{202e}b\u{0430}\u{200b}c\n"), "a?b??c?");
+}
+
+#[tokio::test]
+async fn unattended_admission_refuses_when_it_would_do_more_than_add_the_machine() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    // A state that does not match its chain: it lists a machine at "b" whose lines the head
+    // does not hold. Admitting "a" would then also create b's lines: more than the machine's own.
+    let mut s = fx.state();
+    s.slots.push(super::state::Slot { node: "b".into(), index: 0, label: "ghost".into(), holder: "33".repeat(32), noise: "44".repeat(32), mlkem: encode(MlKemKeypair::from_seed(&[1; 64]).public().as_bytes()), author: encode(&node(9).author.public().encode()), joined: 1 });
+    s.save(&fx.ctx().dir()).unwrap();
+    let (_i, _c) = claim_one(&fx, &node(10), "a", true, Via::Direct).await;
+    let rep = process_claims(&fx.ctx()).await.unwrap();
+    assert!(rep.admitted.is_empty(), "{rep:?}");
+    assert!(rep.ignored.iter().any(|(_, why)| why.contains("more than its own lines")), "{rep:?}");
+    assert_eq!(fx.state().number, 1);
+}
+
+#[tokio::test]
+async fn a_clock_that_is_wrong_leaves_the_keeper_in_a_state_the_next_run_finishes() {
+    for skew in [-3 * 3600i64, 3 * 3600] {
+        let fx = Fx::init().await;
+        fx.backup().await;
+        let d = fx.state().plans[0].digest.clone();
+        let mut ctx = fx.ctx();
+        ctx.now = (now_secs() as i64 + skew) as u64;
+        let first = approve(&ctx, &d).await;
+        let s = State::load(&fx.ctx().dir()).unwrap();
+        assert!(s.number <= 1, "skew {skew}");
+        assert!(s.signed.len() <= 1, "skew {skew}: one number, at most one content");
+        // With the right clock the same command finishes the work, or (a revision dated in the
+        // future) it waits, stored unchanged, until the clock has caught up: it is never signed again.
+        let again = approve(&fx.ctx(), &d).await;
+        if skew < 0 {
+            first.unwrap();
+            again.unwrap();
+            assert_eq!(fx.http.head(&fx.id).await.unwrap().number, 1);
+        } else {
+            let e = first.unwrap_err().to_string() + &again.unwrap_err().to_string();
+            assert!(e.contains("future"), "{e}");
+            let s2 = State::load(&fx.ctx().dir()).unwrap();
+            assert_eq!(s2.pending.as_ref().map(|p| &p.head), s.pending.as_ref().map(|p| &p.head), "the same stored bytes");
+            assert_eq!(fx.http.head(&fx.id).await.unwrap().number, 0);
+        }
+    }
 }
