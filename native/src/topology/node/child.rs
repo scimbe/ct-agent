@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 
 use super::engine::Runner;
 use super::lifeline::{self, Lifeline};
-use super::reconcile::{ChannelId, ChannelSpec, Live};
+use super::reconcile::{ChannelId, ChannelSpec, Live, Side};
 use super::state::Dir;
 use super::config::{write_mesh_key, write_peers};
 use crate::reconnect::Backoff;
@@ -230,6 +230,7 @@ pub struct ProcRunner {
     cp_url: String,
     machine: Vec<(String, String)>,
     forwards: Vec<(String, u16)>,
+    chosen: BTreeMap<String, u16>,
     ready_after: u64,
     pace: Pace,
     handles: BTreeMap<ChannelId, Handle>,
@@ -249,6 +250,7 @@ impl ProcRunner {
             cp_url,
             machine,
             forwards: Vec::new(),
+            chosen: BTreeMap::new(),
             ready_after,
             pace: Pace::default(),
             handles: BTreeMap::new(),
@@ -305,7 +307,23 @@ impl Runner for ProcRunner {
         let peers_file = self.dir.peers_path(&id_hex);
         write_peers(&peers_file, spec.peers.iter().map(|p| (p.noise, p.mlkem.as_slice()))).map_err(|e| format!("peers file: {e}"))?;
         let mut env = super::config::child_env(spec, lease_secs, &self.cp_url, &self.machine, &mesh_key, &peers_file);
-        if let Some(f) = super::config::forward_setting(spec, &self.forwards)? {
+        // A connection with one service and no --forward for it still gets an address: a free
+        // local port, said out loud, the same for every restart of this run.
+        let mut forwards = self.forwards.clone();
+        if spec.side == Side::Initiate && spec.services.len() == 1 && !forwards.iter().any(|(n, _)| *n == spec.services[0].0) {
+            let name = spec.services[0].0.clone();
+            let port = match self.chosen.get(&name) {
+                Some(p) => *p,
+                None => {
+                    let p = super::config::free_loopback_port().ok_or("no free local port for the service")?;
+                    eprintln!("ct-agent node: service {name} will be reachable at 127.0.0.1:{p} (name another port with --forward {name}=<port>)");
+                    self.chosen.insert(name.clone(), p);
+                    p
+                }
+            };
+            forwards.push((name, port));
+        }
+        if let Some(f) = super::config::forward_setting(spec, &forwards)? {
             env.push(f);
         }
         let grant = Zeroizing::new(spec.grant.iter().map(|x| format!("{x:02x}")).collect::<String>());

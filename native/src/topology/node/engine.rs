@@ -429,7 +429,7 @@ impl<S: ChainSource, R: Runner> Engine<S, R> {
     /// the time as it is then. A provider that answers a byte at a time cannot delay it.
     async fn bounded_tick(&mut self, clock: &dyn Clock, now: u64) -> Result<Option<Exit>, EngineError> {
         let until = self.follower.proof_until();
-        let to_proof = if until > now { until - now } else { 0 };
+        let to_proof = until.saturating_sub(now);
         let budget = if to_proof > 0 { self.timing.tick_budget.min(to_proof) } else { self.timing.tick_budget }.max(1);
         let done = tokio::time::timeout(Duration::from_secs(budget), self.tick(now)).await;
         match done {

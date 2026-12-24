@@ -86,6 +86,12 @@ pub fn forward_setting(spec: &ChannelSpec, forwards: &[(String, u16)]) -> Result
     }
 }
 
+/// A free loopback port for a service the person named no port for: the system's choice at the
+/// moment of asking (the address is printed, and kept for later restarts of the same run).
+pub fn free_loopback_port() -> Option<u16> {
+    std::net::TcpListener::bind("127.0.0.1:0").ok().and_then(|l| l.local_addr().ok()).map(|a| a.port())
+}
+
 /// What a person says about this machine's way to the edge: the options `topology join` and
 /// `node run` share. Nothing here is trusted input; see [`edge_settings`].
 #[derive(Default, Debug)]
@@ -95,9 +101,27 @@ pub struct MachineOpts {
     pub relay: Option<String>,
     pub listen: Option<String>,
     pub advertise: Option<String>,
+    /// The edge's certificate as hex, from the owner's invitation (a hint; `--edge-cert-file` wins).
+    pub cert_hex: Option<String>,
 }
 
 impl MachineOpts {
+    /// Take the owner's route from an invitation where the person named no edge: a hint for the
+    /// way (where to connect, what certificate to expect), never a proof of who the peer is.
+    /// Whatever the person gave with options stays.
+    pub fn hint_from(&mut self, route: &crate::topology::messages::Route) {
+        if self.edge.is_some() || route.edge.is_empty() {
+            return;
+        }
+        self.edge = Some(route.edge.clone());
+        if self.relay.is_none() && !route.relay.is_empty() {
+            self.relay = Some(route.relay.clone());
+        }
+        if self.cert_file.is_none() && !route.edge_cert.is_empty() {
+            self.cert_hex = Some(route.edge_cert.iter().map(|b| format!("{b:02x}")).collect());
+        }
+    }
+
     /// The text of these options for a help page.
     pub const HELP: &'static str = "  --edge host:port         the edge this machine connects through (default: the CT_AGENT_EDGE variable)\n  --relay host:port        the edge's relay (default: the --edge port plus one)\n  --edge-cert-file <path>  the edge's certificate as hex text, so the connection to it is checked\n  --listen host:port       accept direct connections on this address (without it the machine uses the edge only)\n  --advertise host:port    the address others reach --listen at (default: the --listen address)";
 
@@ -137,7 +161,7 @@ impl MachineOpts {
         if let Some(edge) = edge {
             let cert = match &self.cert_file {
                 Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("the edge certificate file: {e}"))?),
-                None => None,
+                None => self.cert_hex.clone(),
             };
             for (k, v) in edge_settings(&edge, self.relay.as_deref(), cert.as_deref())? {
                 put(&mut machine, &k, v);
@@ -286,6 +310,31 @@ mod tests {
             services: vec![],
             grant_until: 0,
         }
+    }
+
+    #[test]
+    fn a_free_local_port_is_found_for_a_service_without_one() {
+        let p = free_loopback_port().unwrap();
+        assert!(p > 0);
+        assert!(std::net::TcpListener::bind(("127.0.0.1", p)).is_ok(), "it was free");
+    }
+
+    #[test]
+    fn the_route_of_an_invitation_is_a_hint_that_options_override() {
+        use crate::topology::messages::Route;
+        let route = Route { edge: "edge.example:4440".into(), relay: "edge.example:4450".into(), edge_cert: vec![0x30, 1, 2] };
+        let mut o = MachineOpts::default();
+        o.hint_from(&route);
+        let m = o.settings(&[]).unwrap();
+        assert_eq!(get(&m, "CT_CHANNEL_BROKER"), Some("edge.example:4440"));
+        assert_eq!(get(&m, "CT_CHANNEL_RELAY"), Some("edge.example:4450"));
+        assert_eq!(get(&m, "CT_CHANNEL_FRONT_DOOR_CERT"), Some("300102"));
+        let mut mine = MachineOpts { edge: Some("mine.example:1000".into()), ..MachineOpts::default() };
+        mine.hint_from(&route);
+        let m = mine.settings(&[]).unwrap();
+        assert_eq!(get(&m, "CT_CHANNEL_BROKER"), Some("mine.example:1000"));
+        assert_eq!(get(&m, "CT_CHANNEL_RELAY"), Some("mine.example:1001"), "nothing of the route mixes in");
+        assert_eq!(get(&m, "CT_CHANNEL_FRONT_DOOR_CERT"), None);
     }
 
     fn get<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {

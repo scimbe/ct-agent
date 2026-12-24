@@ -154,13 +154,6 @@ pub async fn run(args: &[String]) -> i32 {
         }
     }
     let label = label.unwrap_or_else(|| crate::topology::messages::label_from_host(&host_name()));
-    let channel_settings = match opts.settings(&[]) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("ct-agent topology join: {e}");
-            return crate::topology::EXIT_USAGE;
-        }
-    };
     let mut text = String::new();
     {
         use std::io::Read;
@@ -186,6 +179,14 @@ pub async fn run(args: &[String]) -> i32 {
         eprintln!("ct-agent topology join: {e}");
         return 1;
     }
+    opts.hint_from(&inv.route);
+    let channel_settings = match opts.settings(&[]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ct-agent topology join: {e}");
+            return crate::topology::EXIT_USAGE;
+        }
+    };
     let scope = scope.unwrap_or_else(|| topology_hex[..16].to_string());
     if !crate::topology::keys::valid_scope(&scope) {
         eprintln!("ct-agent topology join: the scope is a name of at most 64 characters: a-z, 0-9, -");
@@ -295,6 +296,7 @@ mod tests {
             keeper_x25519: keeper.noise_public(),
             keeper_mlkem: keeper.mlkem_public(),
             valid_until: u64::MAX,
+            route: Default::default(),
         }
     }
 
