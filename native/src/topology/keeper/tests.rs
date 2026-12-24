@@ -449,7 +449,8 @@ async fn recovery_on_an_empty_machine_needs_the_backup_and_raises_the_epoch() {
     let n = finish_recovery(&ctx2, false).await.unwrap();
     assert_eq!(n, 3);
     let h = fx.http.head(&fx.id).await.unwrap();
-    assert_eq!((h.epoch, h.number), (2, 3));
+    assert_eq!(h.number, 3);
+    assert!(h.epoch >= epoch_floor(now_secs()).saturating_sub(1) && h.epoch > 1, "the epoch is at least the floor from time: {}", h.epoch);
     // The first keeper, with the old epoch, is refused: it stops by itself ...
     let rep = run_once(&fx.ctx()).await.unwrap();
     assert!(rep.alerts.iter().any(|a| a.contains("another keeper")), "{:?}", rep.alerts);
@@ -467,7 +468,7 @@ async fn recovery_on_an_empty_machine_needs_the_backup_and_raises_the_epoch() {
     let proofs: Vec<([u8; 32], [u8; 32])> = vec![];
     let r = fx.http.put_revision(&fx.id, &ct_common::hex::decode(&p.bundle).unwrap(), &decode_32(&p.grant_key).unwrap(), &proofs, &issuer).await;
     assert!(matches!(r, Err(PErr::Refused { .. })), "{r:?}");
-    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, 2);
+    assert!(fx.http.head(&fx.id).await.unwrap().epoch > 1);
 }
 
 #[tokio::test]
@@ -486,7 +487,7 @@ async fn a_backup_older_than_the_provider_is_not_taken_without_saying_so() {
     assert!(e.contains("would be given up"), "{e}");
     assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, 1);
     assert_eq!(finish_recovery(&ctx2, true).await.unwrap(), 2);
-    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, 2);
+    assert!(fx.http.head(&fx.id).await.unwrap().epoch >= epoch_floor(now_secs()).saturating_sub(1));
 }
 
 #[tokio::test]
@@ -693,6 +694,8 @@ impl Provider for Lying<'_> {
         match self.mode {
             0 | 4 => {}
             3 => h.epoch = 1 << 62,
+            5 | 6 => h.epoch = 0,
+            7 => h.server_time = None,
             1 => {
                 h.number = h.number.saturating_sub(1);
                 h.head = [3; 32];
@@ -720,6 +723,9 @@ impl Provider for Lying<'_> {
         self.inner.put_checkpoint(i, c, o).await
     }
     async fn stored_checkpoint(&self, i: &[u8; 32], e: u64, k: &HybridSigningKey) -> Result<Option<Vec<u8>>, PErr> {
+        if self.mode == 6 {
+            return Ok(None);
+        }
         self.inner.stored_checkpoint(i, e, k).await
     }
     async fn post_invites(&self, i: &[u8; 32], t: &[[u8; 32]], v: u64, k: &HybridSigningKey) -> Result<usize, PErr> {
@@ -957,7 +963,7 @@ async fn a_clock_that_is_wrong_signs_nothing_and_the_right_clock_then_signs() {
         let mut ctx = fx.ctx();
         ctx.now = (now_secs() as i64 + skew) as u64;
         let e = approve(&ctx, &d).await.unwrap_err().to_string();
-        assert!(e.contains("clock") && e.contains("Nothing was signed"), "skew {skew}: {e}");
+        assert!(e.contains("clock") && e.contains("Nothing was signed") && e.contains("server's time"), "skew {skew}: {e}");
         let s = fx.state();
         assert!(s.number == 0 && s.pending.is_none() && s.signed.is_empty(), "skew {skew}");
         assert_eq!(fx.http.head(&fx.id).await.unwrap().number, 0);
@@ -1024,7 +1030,7 @@ async fn recovery_never_takes_the_epoch_from_the_unsigned_head() {
     assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, before.epoch, "the server's epoch did not move");
     // Without a lie the same recovery signs the backup's epoch plus one.
     finish_recovery(&Ctx::new(&store2, SCOPE, &fx.http), false).await.unwrap();
-    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, before.epoch + 1);
+    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, (before.epoch + 1).max(epoch_floor(now_secs())));
 }
 
 #[tokio::test]
@@ -1043,7 +1049,7 @@ async fn a_higher_epoch_is_accepted_only_with_the_owners_own_checkpoint_as_proof
     let e = finish_recovery(&Ctx::new(&store3, SCOPE, &fx.http), false).await.unwrap_err().to_string();
     assert!(e.contains("would be given up"), "{e}");
     finish_recovery(&Ctx::new(&store3, SCOPE, &fx.http), true).await.unwrap();
-    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, held + 1);
+    assert_eq!(fx.http.head(&fx.id).await.unwrap().epoch, held + 1, "above the proven epoch, not equal to it");
     assert_eq!(State::load(&Ctx::new(&store3, SCOPE, &fx.http).dir()).unwrap().epoch, held + 1);
     // A provider that names a number above the proof it can show is refused all the same.
     let (_r4, store4) = restored(&fx, &file).await;
@@ -1282,4 +1288,79 @@ async fn the_grant_lifetime_can_be_set_at_init_and_changed_by_a_plan_and_the_kee
     assert_eq!(approve(&ctx, &d2).await.unwrap(), 2);
     assert_eq!(State::load(&ctx.dir()).unwrap().admission_secs, 3600);
     assert!(plan_topology_full(&ctx, TOPO, None, Some(5)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_provider_that_lies_low_or_withholds_cannot_make_the_owner_sign_an_epoch_twice() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    fx.backup().await;
+    let file = std::fs::read(fx.bak()).unwrap();
+    // Another recovery has taken an epoch (the floor of this minute at least).
+    let (_r2, store2) = restored(&fx, &file).await;
+    finish_recovery(&Ctx::new(&store2, SCOPE, &fx.http), false).await.unwrap();
+    let taken = fx.http.head(&fx.id).await.unwrap().epoch;
+    assert!(taken >= epoch_floor(now_secs()).saturating_sub(1));
+
+    // A provider that says epoch 0 in `head` but shows the checkpoint it stores: the keeper asks
+    // anyway, and goes above it instead of signing the taken epoch again.
+    let (_r3, store3) = restored(&fx, &file).await;
+    let low = Lying { inner: &fx.http, mode: 5 };
+    finish_recovery(&Ctx::new(&store3, SCOPE, &low), true).await.unwrap();
+    let e3 = fx.http.head(&fx.id).await.unwrap().epoch;
+    assert_eq!(e3, taken + 1);
+
+    // A provider that lies low AND withholds the checkpoint: the floor from time still makes the
+    // epoch fresh in another minute; in the same minute the control plane refuses it. The refused
+    // checkpoint is not kept and the recovery can simply be run again, one epoch higher.
+    let (_r4, store4) = restored(&fx, &file).await;
+    let hide = Lying { inner: &fx.http, mode: 6 };
+    let ctx4 = Ctx::new(&store4, SCOPE, &hide);
+    let e = finish_recovery(&ctx4, true).await.unwrap_err().to_string();
+    assert!(e.contains("refused the checkpoint") && e.contains("can be run again"), "{e}");
+    let s4 = State::load(&ctx4.dir()).unwrap();
+    assert!(s4.recovered && !s4.checkpoint_unsent && s4.checkpoint.is_none(), "nothing of the refused checkpoint is kept");
+    assert!(s4.highest_checkpoint.unwrap_or(0) >= e3.min(epoch_floor(now_secs())), "the signed epoch is remembered");
+    let ctx5 = Ctx::new(&store4, SCOPE, &hide);
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match finish_recovery(&ctx5, true).await {
+            Ok(_) => break,
+            Err(e) => assert!(tries < 6 && e.to_string().contains("refused"), "{e}"),
+        }
+    }
+    assert!(fx.http.head(&fx.id).await.unwrap().epoch > e3);
+}
+
+#[tokio::test]
+async fn the_epoch_of_a_recovery_is_never_below_the_floor_from_time() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    fx.backup().await;
+    let file = std::fs::read(fx.bak()).unwrap();
+    let (_r, store) = restored(&fx, &file).await;
+    finish_recovery(&Ctx::new(&store, SCOPE, &fx.http), false).await.unwrap();
+    let e = State::load(&Ctx::new(&store, SCOPE, &fx.http).dir()).unwrap().epoch;
+    assert!(e >= epoch_floor(now_secs()).saturating_sub(1) && e > 1, "epoch {e}");
+    assert_eq!(epoch_floor(0), 0);
+    assert!(epoch_floor(1_767_225_600 + 3600) == 60);
+}
+
+#[tokio::test]
+async fn without_a_server_time_the_local_checks_are_tight_and_with_one_they_are_not() {
+    let fx = Fx::init().await;
+    fx.first_revision().await;
+    admit_direct(&fx, &node(10), "a").await;
+    let (d, _) = plan_topology(&fx.ctx(), TOPO_NO_CONN).await.unwrap();
+    let mut ctx = fx.ctx();
+    ctx.anchor = Some((std::time::Instant::now(), ctx.now - 120));
+    let nodate = Lying { inner: &fx.http, mode: 7 };
+    let mut c2 = Ctx::new(&fx.store, SCOPE, &nodate);
+    c2.anchor = ctx.anchor;
+    let e = approve(&c2, &d).await.unwrap_err().to_string();
+    assert!(e.contains("monotonic"), "{e}");
+    assert_eq!(fx.state().number, 2);
+    // The same jump with a server time to compare against is inside the wide limit.
+    assert_eq!(approve(&ctx, &d).await.unwrap(), 3);
 }

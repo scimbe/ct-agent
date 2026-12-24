@@ -153,6 +153,7 @@ impl<'a, P: Provider> Ctx<'a, P> {
 
 /// How far apart clocks may be before a keeper stops signing on its own: five minutes.
 const CLOCK_SKEW_SECS: u64 = 300;
+const NO_DATE_SKEW_SECS: u64 = 60;
 
 /// Before anything that carries a date is signed unattended: the clock must not be behind what
 /// was signed last, must not have jumped against the monotonic clock of this process, and must
@@ -160,22 +161,39 @@ const CLOCK_SKEW_SECS: u64 = 300;
 /// forward that a provider could keep a future-dated proof from is what this is about).
 /// Nothing is signed on a difference; the owner is told and decides.
 fn check_clock<P: Provider>(ctx: &Ctx<'_, P>, s: &State, server: Option<u64>) -> KResult<()> {
+    // Without a time from the server nothing outside this machine can be compared with its clock:
+    // that is said once, and the two local checks get a tight limit.
+    let skew = match server {
+        Some(_) => CLOCK_SKEW_SECS,
+        None => {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("note: the server sent no time (no Date header): the clock of this machine cannot be compared with it. Only the last signed time and the monotonic clock are checked, with a tight limit ({NO_DATE_SKEW_SECS} s).");
+            }
+            NO_DATE_SKEW_SECS
+        }
+    };
     let last = s.last_issued.max(s.lease_issued);
-    if ctx.now + CLOCK_SKEW_SECS < last {
+    if ctx.now + skew < last {
         return msg(format!("the clock is behind the last time this keeper signed something ({} s earlier): the clock may have been set back. Nothing was signed; set the clock right and run again", last - ctx.now));
     }
     if let Some((at, wall)) = ctx.anchor {
         let expected = wall + at.elapsed().as_secs();
-        if ctx.now.abs_diff(expected) > CLOCK_SKEW_SECS {
+        if ctx.now.abs_diff(expected) > skew {
             return msg(format!("the clock moved by {} s against the monotonic clock while this keeper was running. Nothing was signed; look at the clock and restart the keeper", ctx.now.abs_diff(expected)));
         }
     }
     if let Some(t) = server {
-        if ctx.now.abs_diff(t) > CLOCK_SKEW_SECS {
-            return msg(format!("this machine's clock differs by {} s from the time the server reports. Nothing was signed; a clock that is set forward would date proofs in the future. Set the clock right and run again", ctx.now.abs_diff(t)));
+        if ctx.now.abs_diff(t) > skew {
+            return msg(format!("this machine's clock and the time the server reports differ by {} s. Either this machine's clock is wrong (a clock set forward would date proofs in the future) or the server's time is (the server is not trusted). Nothing was signed; check the clock first, then run again", ctx.now.abs_diff(t)));
         }
     }
     Ok(())
+}
+
+/// The first epoch a recovery may use at `now`: one per minute since 2026-01-01 (0 before that).
+pub fn epoch_floor(now: u64) -> u64 {
+    now.saturating_sub(1_767_225_600) / 60
 }
 
 fn rnd32() -> [u8; 32] {
@@ -1001,25 +1019,34 @@ pub async fn finish_recovery<P: Provider>(ctx: &Ctx<'_, P>, accept_loss: bool) -
         if held.number > s.number && !accept_loss {
             return msg(format!("the provider holds revision {} and the backup ends at {}: {} revision(s) made after the backup would be given up. Run again with --accept-loss only if that is what you want", held.number, s.number, held.number - s.number));
         }
+        check_clock(ctx, &s, held.server_time)?;
         let st = chain_state(&s, ctx.now)?;
         // The new epoch comes from what this keeper knows: its own epoch (the backup's) and the
-        // highest checkpoint it signed. What the server's unsigned `head` says is not taken: an
-        // epoch rises only by a checkpoint the owner signed. If the server names a higher epoch,
-        // it must show the owner's own signed checkpoint for it (the chain route); this keeper
-        // checks its own signature on it and continues above it. A number without that proof stops
-        // the recovery before anything is signed.
+        // highest checkpoint it signed. What the provider's unsigned `head` says is not taken.
+        // Whatever `head` says, the provider is asked for the checkpoint it stores: one this
+        // keeper signed itself (its own signature is checked) raises the floor, and a `head` that
+        // names a higher epoch than any such checkpoint is refused as unproven. Nothing is signed
+        // before that.
         let mut known = s.epoch.max(s.highest_checkpoint.unwrap_or(0));
+        let stored = ctx.p.stored_checkpoint(&id.0, known, &owner).await?;
+        let proven = stored.and_then(|b| CheckpointBundle::decode(&b).ok()).and_then(|b| ct_topology::revision::apply_checkpoint_with(&st, &b, ctx.now, u64::MAX).ok().map(|_| b.checkpoint.body.epoch));
         if held.epoch > known {
-            let stored = ctx.p.stored_checkpoint(&id.0, known, &owner).await?;
-            let proven = stored.and_then(|b| CheckpointBundle::decode(&b).ok()).and_then(|b| ct_topology::revision::apply_checkpoint_with(&st, &b, ctx.now, u64::MAX).ok().map(|_| b.checkpoint.body.epoch));
             match proven {
-                Some(e) if e >= held.epoch => known = known.max(e),
+                Some(e) if e >= held.epoch => {}
                 Some(e) => return msg(format!("the provider says it holds epoch {} but the newest checkpoint it can show with your signature is epoch {e}: the number is not proven. Nothing was signed", held.epoch)),
                 None => return msg(format!("the provider says it holds epoch {} but shows no checkpoint signed with your owner key for it: the number is not proven. Nothing was signed", held.epoch)),
             }
         }
-        let epoch = known + 1;
-        let mut signer = CheckpointSigner::new(Some(known));
+        if let Some(e) = proven {
+            known = known.max(e);
+        }
+        // A provider can withhold the checkpoint it holds, and then asking proves nothing. The epoch
+        // is therefore also never below a floor that rises with time (one step per minute since a
+        // fixed date): a recovery in another minute than the last one cannot reuse its epoch, whatever
+        // the provider shows. Epochs only rise and a checkpoint may jump (ADR-0029 D11).
+        let epoch = (known + 1).max(epoch_floor(ctx.now));
+        let before = s.clone();
+        let mut signer = CheckpointSigner::new(Some(epoch - 1));
         let body = CheckpointBody {
             meta: Meta::current(),
             topology: id,
@@ -1044,16 +1071,27 @@ pub async fn finish_recovery<P: Provider>(ctx: &Ctx<'_, P>, accept_loss: bool) -
         s.highest_checkpoint = signer.highest();
         s.recovered = false;
         s.checkpoint_unsent = true;
+        s.recovery_before = Some(Box::new(before));
         s.save(&dir)?;
         ctx.crash("checkpoint_saved")?;
     }
     let cpb = decode(s.checkpoint.as_ref().ok_or_else(|| KErr::Msg("no checkpoint".into()))?).ok_or_else(|| KErr::Msg("checkpoint".into()))?;
     if let Err(e) = ctx.p.put_checkpoint(&id.0, &cpb, &owner).await {
         return match e {
-            PErr::Refused { .. } => msg(format!("the control plane refused the checkpoint for epoch {} ({e}). It may hold a higher epoch than the backup knows: another keeper may have taken over, or the backup is old. Nothing more was signed and the checkpoint is kept as it is; look at what the control plane holds before trying again", s.epoch)),
+            PErr::Refused { .. } => {
+                // A refused checkpoint is not kept: the recovery goes back to where it started, only
+                // remembering the epoch it signed (never signed twice), so it can be run again.
+                let signed = s.epoch;
+                if let Some(mut b) = s.recovery_before.take() {
+                    b.highest_checkpoint = Some(b.highest_checkpoint.unwrap_or(0).max(signed));
+                    b.save(&dir)?;
+                }
+                msg(format!("the control plane refused the checkpoint for epoch {signed} ({e}). It may hold a higher epoch than the backup knows: another keeper may have taken over, or the backup is old. The refused checkpoint was not kept; the recovery is where it was and can be run again (it will use a higher epoch). Look at what the control plane holds first"))
+            }
             e => Err(e.into()),
         };
     }
+    s.recovery_before = None;
     s.checkpoint_unsent = false;
     s.save(&dir)?;
     drop(_l);
@@ -1118,7 +1156,7 @@ pub fn export_owner_key(keys: &Store, scope: &str, to: &Store, remove_local: boo
     let local = keys.path(scope, Role::Owner)?;
     if remove_local {
         std::fs::remove_file(&local).map_err(|e| KErr::Msg(format!("{}: {e}", local.display())))?;
-        Ok(format!("the owner key was written to the other place, read back and found equal, and removed from this machine. A backup made here no longer holds the key. {OWNER_APART_WARNING}"))
+        Ok(format!("the owner key was written to the other place, read back and found equal, and removed from this machine. A backup made here no longer holds the key, but older backups still do: destroy them or keep them as safely as the key itself. {OWNER_APART_WARNING}"))
     } else {
         Ok("the owner key was written to the other place and read back: it is equal. It is still on this machine too; run again with --remove-local to remove it here.".into())
     }

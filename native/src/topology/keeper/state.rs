@@ -214,6 +214,11 @@ pub struct State {
     pub baseline: Option<String>,
     /// The checkpoint still has to reach the provider.
     pub checkpoint_unsent: bool,
+    /// The state as it was before a recovery signed its checkpoint. If the control plane refuses
+    /// that checkpoint, nothing of it is kept: this state comes back, with only the epoch that was
+    /// signed remembered, and the recovery can be run again.
+    #[serde(default)]
+    pub recovery_before: Option<Box<State>>,
     /// Digests of plans that were signed, with their number: approving one again is a no-op that
     /// finishes what is left (the proof), never a second signature.
     pub done: Vec<(String, u64)>,
