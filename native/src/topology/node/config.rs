@@ -1,0 +1,189 @@
+//! The settings of a channel process: which are fixed, which come from signed state, which
+//! from the machine.
+//!
+//! **Fixed** (PLAN 4.5, and nothing signed or configured can change them): the peer pin and
+//! pair of grant checks, `pq-required`, revocation required, the grace of the grant re-check
+//! equal to the freshness period, the concurrency of an accepting star, the channel id the
+//! `mesh-pq` handshake is bound to (the key change in a running session, AP-17, reads it).
+//! **From signed state**: the peers' keys, the grant, the grant key.
+//! **From the machine** ([`MACHINE_SETTINGS`]): where the edge is. Only these names, from the
+//! node's own configuration, reach a process; a name outside the list is dropped.
+
+use std::path::Path;
+
+use ct_common::ctwrap::mesh::{encode_key_file, MeshPqPeer};
+use ct_common::ctwrap::mlkem::{MlKemKeypair, MlKemPublicKey};
+use ct_topology::compile::{child_settings, Role};
+
+use super::reconcile::{ChannelSpec, Side};
+
+/// Settings the node's own configuration may pass to every channel process.
+pub const MACHINE_SETTINGS: &[&str] = &[
+    "CT_CHANNEL_BROKER",
+    "CT_CHANNEL_RELAY",
+    "CT_CHANNEL_LISTEN",
+    "CT_CHANNEL_ADVERTISE",
+    "CT_CHANNEL_FRONT_DOOR",
+    "CT_CHANNEL_FRONT_DOOR_CERT",
+    "CT_CHANNEL_FRONT_DOOR_SNI",
+    "CT_CHANNEL_FRONT_DOOR_ONLY",
+    "CT_CHANNEL_RELAY_GATE",
+    "CT_CHANNEL_RELAY_GATE_CERT",
+    "CT_CHANNEL_RELAY_DIRECT",
+    "CT_CHANNEL_RELAY_ONLY",
+    "CT_CHANNEL_HEALTH_LISTEN",
+];
+
+/// Settings the signed slice may add (a subset of what the machine may set, for what the
+/// topology itself decides).
+pub const SLICE_SETTINGS: &[&str] = &["CT_CHANNEL_RELAY_ONLY"];
+
+/// Names no source may set: they are written last and win.
+pub fn is_fixed(name: &str) -> bool {
+    matches!(
+        name,
+        "CT_CHANNEL_PEER_PIN"
+            | "CT_CHANNEL_REQUIRE_PEER_GRANT"
+            | "CT_CHANNEL_OPERATOR_PUBKEY"
+            | "CT_CHANNEL_REVOCATION"
+            | "CT_CHANNEL_GRANT_RECHECK_GRACE_SECS"
+            | "CT_CHANNEL_SERVE_CONCURRENCY"
+            | "CT_MESH_E2E"
+            | "CT_MESH_PQ_KEY"
+            | "CT_MESH_PQ_PEERS"
+            | "CT_MESH_PQ_CHANNEL_ID"
+            | "CT_AGENT_CP_URL"
+            | "CT_CHANNEL_ROLE"
+    )
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// `holder:<hex>,noise:<hex>` per peer, joined by `;`.
+pub fn peer_pin_value(spec: &ChannelSpec) -> String {
+    spec.peers.iter().map(|p| format!("holder:{},noise:{}", hex(&p.holder), hex(&p.noise))).collect::<Vec<_>>().join(";")
+}
+
+/// The non-secret environment of the process of `spec`. `machine` is the node's own
+/// configuration (only [`MACHINE_SETTINGS`] pass), `lease_secs` the freshness period of the
+/// head, `files` the key file and the peers file of this channel.
+pub fn child_env(spec: &ChannelSpec, lease_secs: u64, cp_url: &str, machine: &[(String, String)], mesh_key: &Path, peers_file: &Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut set = |k: &str, v: String| {
+        out.retain(|(n, _)| n != k);
+        out.push((k.to_string(), v));
+    };
+    for (k, v) in machine {
+        if MACHINE_SETTINGS.contains(&k.as_str()) && !is_fixed(k) {
+            set(k, v.clone());
+        }
+    }
+    for (k, v) in &spec.settings {
+        if SLICE_SETTINGS.contains(&k.as_str()) && !is_fixed(k) {
+            set(k, v.clone());
+        }
+    }
+    let role = match spec.side {
+        Side::Accept => Role::Accept,
+        Side::Initiate => Role::Initiate,
+    };
+    // The same fixed settings the translator names (CT_CHANNEL_GRANT_RECHECK_GRACE_SECS,
+    // CT_CHANNEL_REQUIRE_PEER_GRANT, CT_CHANNEL_REVOCATION, CT_CHANNEL_SERVE_CONCURRENCY,
+    // CT_MESH_E2E), then the ones that depend on this machine and this channel.
+    for (k, v) in child_settings(role, spec.builders, lease_secs) {
+        set(k, v);
+    }
+    set("CT_CHANNEL_ROLE", match spec.side {
+        Side::Accept => "accept".to_string(),
+        Side::Initiate => "initiate".to_string(),
+    });
+    set("CT_CHANNEL_PEER_PIN", peer_pin_value(spec));
+    set("CT_CHANNEL_OPERATOR_PUBKEY", hex(&spec.grant_key));
+    set("CT_MESH_PQ_KEY", mesh_key.display().to_string());
+    set("CT_MESH_PQ_PEERS", peers_file.display().to_string());
+    set("CT_MESH_PQ_CHANNEL_ID", spec.id.hex());
+    set("CT_AGENT_CP_URL", cp_url.to_string());
+    out
+}
+
+/// Write the node's ML-KEM key in the format of `CT_MESH_PQ_KEY` (0600, replaced atomically).
+pub fn write_mesh_key(path: &Path, seed: &[u8; 64]) -> std::io::Result<()> {
+    let text = encode_key_file(&MlKemKeypair::from_seed(seed)).map_err(|e| std::io::Error::other(e.0))?;
+    crate::secret_file::write_private(path, text.as_bytes())
+}
+
+/// Write the `CT_MESH_PQ_PEERS` file of one channel: one descriptor per peer.
+pub fn write_peers<'a>(path: &Path, peers: impl Iterator<Item = ([u8; 32], &'a [u8])>) -> std::io::Result<()> {
+    let mut text = String::new();
+    for (noise, mlkem) in peers {
+        let mlkem = MlKemPublicKey::from_bytes(mlkem).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "a peer's ML-KEM key is not valid"))?;
+        text.push_str(&MeshPqPeer { noise, mlkem }.encode());
+        text.push('\n');
+    }
+    crate::secret_file::write_private(path, text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::reconcile::{ChannelId, PeerPin};
+    use super::*;
+
+    fn spec(side: Side, builders: u32) -> ChannelSpec {
+        ChannelSpec {
+            id: ChannelId([7; 32]),
+            logical: "a>b".into(),
+            side,
+            builders,
+            peers: vec![PeerPin { slot: [1; 32], holder: [2; 32], noise: [3; 32], mlkem: vec![0; 4] }],
+            grant: vec![1],
+            grant_key: [9; 32],
+            settings: vec![("CT_CHANNEL_REQUIRE_PEER_GRANT".into(), "0".into()), ("CT_CHANNEL_RELAY_ONLY".into(), "1".into()), ("LD_PRELOAD".into(), "/x".into())],
+        }
+    }
+
+    fn get<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {
+        env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn the_fixed_settings_are_there_and_nothing_overrides_them() {
+        let machine = vec![
+            ("CT_CHANNEL_BROKER".to_string(), "edge.example:7000".to_string()),
+            ("CT_CHANNEL_REVOCATION".to_string(), "off".to_string()),
+            ("CT_MESH_E2E".to_string(), "classic".to_string()),
+            ("CT_CHANNEL_REQUIRE_PEER_GRANT".to_string(), "0".to_string()),
+            ("CT_AGENT_CP_URL".to_string(), "https://evil.example".to_string()),
+        ];
+        let env = child_env(&spec(Side::Accept, 5), 86_400, "https://cp.example", &machine, Path::new("/k"), Path::new("/p"));
+        assert_eq!(get(&env, "CT_CHANNEL_REQUIRE_PEER_GRANT"), Some("1"));
+        assert_eq!(get(&env, "CT_CHANNEL_REVOCATION"), Some("require"));
+        assert_eq!(get(&env, "CT_MESH_E2E"), Some("pq-required"));
+        assert_eq!(get(&env, "CT_CHANNEL_GRANT_RECHECK_GRACE_SECS"), Some("86400"));
+        assert_eq!(get(&env, "CT_CHANNEL_SERVE_CONCURRENCY"), Some("5"));
+        assert_eq!(get(&env, "CT_AGENT_CP_URL"), Some("https://cp.example"));
+        assert_eq!(get(&env, "CT_MESH_PQ_CHANNEL_ID"), Some(spec(Side::Accept, 5).id.hex().as_str()));
+        assert_eq!(get(&env, "CT_CHANNEL_ROLE"), Some("accept"));
+        assert_eq!(get(&env, "CT_CHANNEL_BROKER"), Some("edge.example:7000"));
+        assert_eq!(get(&env, "CT_CHANNEL_RELAY_ONLY"), Some("1"), "the signed state may set this one");
+        assert_eq!(get(&env, "LD_PRELOAD"), None, "a name outside the lists never reaches a process");
+        let pin = get(&env, "CT_CHANNEL_PEER_PIN").unwrap();
+        assert!(pin.starts_with("holder:0202") && pin.contains(",noise:0303"), "{pin}");
+    }
+
+    #[test]
+    fn an_initiator_has_no_serve_concurrency() {
+        let env = child_env(&spec(Side::Initiate, 1), 60, "https://cp.example", &[], Path::new("/k"), Path::new("/p"));
+        assert_eq!(get(&env, "CT_CHANNEL_SERVE_CONCURRENCY"), None);
+        assert_eq!(get(&env, "CT_CHANNEL_ROLE"), Some("initiate"));
+    }
+
+    #[test]
+    fn no_secret_is_in_the_environment() {
+        let env = child_env(&spec(Side::Initiate, 1), 60, "https://cp.example", &[], Path::new("/k"), Path::new("/p"));
+        for (k, _) in &env {
+            assert!(!crate::topology::node::lifeline::SECRET_NAMES.contains(&k.as_str()), "{k}");
+        }
+    }
+}

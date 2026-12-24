@@ -1,0 +1,184 @@
+//! Two inherited descriptors between the node and each channel process.
+//!
+//! * **Lifeline** (fd 3): one pipe for all children. The node keeps the write end and never
+//!   writes; every child keeps the read end open and a thread blocks on it. End of file means
+//!   the node is gone, however it went (a kill with `SIGKILL` included, which no signal
+//!   handler and no `PR_SET_PDEATHSIG` that follows the spawning thread can promise), and the
+//!   child exits at once. This works the same on Linux and macOS.
+//! * **Secrets** (fd 4): a pipe the node fills with the few secret settings of one child, and
+//!   closes. They never appear on a command line, in the environment the child starts with,
+//!   or in a file.
+//!
+//! Unix only. On Windows `ct-agent node run` does not start children (see `node::run`).
+
+#[cfg(unix)]
+mod imp {
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+    use zeroize::Zeroizing;
+
+    /// The descriptor numbers a child sees.
+    pub const LIFELINE_FD: RawFd = 3;
+    /// See module documentation.
+    pub const SECRETS_FD: RawFd = 4;
+    /// Environment variable that tells a child where its lifeline is.
+    pub const ENV_LIFELINE: &str = "CT_NODE_LIFELINE_FD";
+    /// Environment variable that tells a child where its secrets are.
+    pub const ENV_SECRETS: &str = "CT_NODE_SECRETS_FD";
+    /// A child whose node is gone ends with this status (sysexits `EX_OSERR`).
+    pub const EXIT_PARENT_GONE: i32 = 71;
+    /// The names a secrets pipe may carry. Anything else is refused on both ends.
+    pub const SECRET_NAMES: &[&str] = &["CT_CHANNEL_HOLDER_KEY", "CT_CHANNEL_NOISE_KEY", "CT_CHANNEL_GRANT"];
+    /// Most bytes a secrets pipe carries: one pipe buffer, so that writing never blocks.
+    pub const MAX_SECRETS: usize = 4096;
+
+    fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
+        if r < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(r)
+        }
+    }
+
+    /// A pipe with both ends close-on-exec.
+    pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid array of two ints, which is what pipe(2) writes.
+        cvt(unsafe { libc::pipe(fds.as_mut_ptr()) })?;
+        // SAFETY: both numbers were just returned by pipe(2) and nobody else owns them.
+        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [&r, &w] {
+            // SAFETY: fcntl on a descriptor we own.
+            cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        }
+        Ok((r, w))
+    }
+
+    /// A copy of `fd` at a number of 10 or more, so that placing it at 3 or 4 in the child can
+    /// never overwrite another source.
+    fn high(fd: &OwnedFd) -> io::Result<OwnedFd> {
+        // SAFETY: fcntl on a descriptor we own; the result is a new descriptor we then own.
+        let n = cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) })?;
+        // SAFETY: `n` is a fresh descriptor from fcntl.
+        Ok(unsafe { OwnedFd::from_raw_fd(n) })
+    }
+
+    /// The node's half of the lifeline.
+    pub struct Lifeline {
+        read: OwnedFd,
+        _write: OwnedFd,
+    }
+
+    impl Lifeline {
+        /// Make the pipe. Keep the value alive as long as the children should live.
+        pub fn new() -> io::Result<Self> {
+            let (read, write) = pipe()?;
+            Ok(Self { read: high(&read)?, _write: write })
+        }
+
+        /// The read end, for a spawn.
+        pub fn reader(&self) -> &OwnedFd {
+            &self.read
+        }
+    }
+
+    /// Fill a secrets pipe and return its read end. `items` are `(name, value)`; a name outside
+    /// [`SECRET_NAMES`] or more than [`MAX_SECRETS`] bytes is an error.
+    pub fn secrets_pipe(items: &[(&str, &Zeroizing<String>)]) -> io::Result<OwnedFd> {
+        let mut payload = Zeroizing::new(Vec::<u8>::new());
+        for (name, value) in items {
+            if !SECRET_NAMES.contains(name) || value.contains(['\n', '\0']) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "a secret with a name or value the pipe does not carry"));
+            }
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(b'=');
+            payload.extend_from_slice(value.as_bytes());
+            payload.push(b'\n');
+        }
+        if payload.len() > MAX_SECRETS {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the secrets do not fit one pipe buffer"));
+        }
+        let (r, w) = pipe()?;
+        let mut w = File::from(w);
+        w.write_all(&payload)?;
+        drop(w);
+        high(&r)
+    }
+
+    /// Place the two descriptors at 3 and 4 in a command's child, and name them.
+    ///
+    /// # Safety of the hook
+    /// The closure runs between fork and exec and only calls `dup2`, which is async-signal-safe.
+    pub fn attach(command: &mut tokio::process::Command, lifeline: &OwnedFd, secrets: &OwnedFd) {
+        let (l, s) = (lifeline.as_raw_fd(), secrets.as_raw_fd());
+        command.env(ENV_LIFELINE, LIFELINE_FD.to_string()).env(ENV_SECRETS, SECRETS_FD.to_string());
+        // SAFETY: see above; both numbers are open descriptors of this process (the caller keeps
+        // the `OwnedFd`s alive until the spawn returned) and dup2 clears close-on-exec on the copy.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(l, LIFELINE_FD) < 0 || libc::dup2(s, SECRETS_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// The child's half: end this process when the node's end of the lifeline closes. Returns
+    /// `false` when the descriptor is not there (the child was not started by a node).
+    pub fn watch(fd: RawFd) -> bool {
+        // SAFETY: fcntl(F_GETFD) only reads the descriptor's flags.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+            return false;
+        }
+        // SAFETY: the node handed this descriptor to us for this purpose and nothing else uses it.
+        let mut f = unsafe { File::from_raw_fd(fd) };
+        let started = std::thread::Builder::new().name("node-lifeline".into()).spawn(move || {
+            let mut b = [0u8; 1];
+            loop {
+                match f.read(&mut b) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            eprintln!("ct-agent node: the node process is gone; this channel process ends");
+            std::process::exit(EXIT_PARENT_GONE);
+        });
+        started.is_ok()
+    }
+
+    /// Read the secrets the node put on `fd`. Strict: only [`SECRET_NAMES`], one per line,
+    /// at most [`MAX_SECRETS`] bytes.
+    pub fn read_secrets(fd: RawFd) -> io::Result<Vec<(String, Zeroizing<String>)>> {
+        // SAFETY: as in `watch`.
+        let f = unsafe { File::from_raw_fd(fd) };
+        let mut buf = Zeroizing::new(Vec::<u8>::new());
+        f.take(MAX_SECRETS as u64 + 1).read_to_end(&mut buf)?;
+        parse_secrets(&buf)
+    }
+
+    /// The parser behind [`read_secrets`].
+    pub fn parse_secrets(buf: &[u8]) -> io::Result<Vec<(String, Zeroizing<String>)>> {
+        let bad = |m: &'static str| io::Error::new(io::ErrorKind::InvalidData, m);
+        if buf.len() > MAX_SECRETS {
+            return Err(bad("secrets longer than the pipe carries"));
+        }
+        let text = std::str::from_utf8(buf).map_err(|_| bad("secrets are not text"))?;
+        let mut out: Vec<(String, Zeroizing<String>)> = Vec::new();
+        for line in text.split_terminator('\n') {
+            let (name, value) = line.split_once('=').ok_or_else(|| bad("a secrets line without ="))?;
+            if !SECRET_NAMES.contains(&name) || out.iter().any(|(n, _)| n == name) {
+                return Err(bad("a secret name that is not allowed or appears twice"));
+            }
+            out.push((name.to_string(), Zeroizing::new(value.to_string())));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(unix)]
+pub use imp::*;
