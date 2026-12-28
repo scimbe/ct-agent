@@ -1297,6 +1297,19 @@ fn channel_grant_tool_env_override_restores_cross_channel_issuance_174() {
 }
 
 #[test]
+fn every_tool_a_channel_serves_declares_its_parameters() {
+    // MCP clients choose and build calls from `inputSchema`; a tool registered without one would
+    // be advertised as an open object and reach its handler unchecked.
+    let op = OperatorIdentity::generate();
+    let mut reg = ct_common::mcp::registry_with_card(serde_json::json!({}));
+    register_grant_tool(&mut reg, op.key.clone(), GrantScope::own([0x66u8; 32]), GrantIssuers::only(&[TEST_GRANT_ISSUER]));
+    register_bridge_tools(&mut reg, [0x42u8; 32]);
+    let names: Vec<&str> = reg.names().collect();
+    assert!(names.contains(&"channel/grant") && names.contains(&"bridge/manifest-plan"), "{names:?}");
+    assert!(reg.all_declared(), "a ct-agent tool came without a schema: {names:?}");
+}
+
+#[test]
 fn grant_scope_from_lookup_prefers_ct_channel_id_then_ct_grant_channel_174() {
     let lookup = |pairs: &[(&str, &str)]| {
         let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
