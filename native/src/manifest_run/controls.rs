@@ -1,0 +1,601 @@
+//! Run-time controls of the manifest pipeline (CADS-agent-marketplace ADR-0006, after hoop.dev):
+//!
+//! 1. **Audit before execution.** [`AuditLog`] appends one JSON line per decision, fsynced and
+//!    hash-chained (`prev` is the sha256 of the line before). `manifest activate` writes the
+//!    pre-execution record from inside `installer_engine::activate_gated`'s gate, so a record that
+//!    cannot be written refuses the activation: an unrecorded start is the one an attacker wants.
+//! 2. **Approval bound to the exact bytes, usable once.** [`Approval`] is an approver's ed25519
+//!    signature over `manifest_id`, bundle sha256, a random `approval_id` and an expiry. The gate
+//!    consumes it by creating `<work_dir>/.ct-agent-approvals/<approval_id>` exclusively.
+//! 3. (`requires`, in `manifest-core`/`installer-engine`.)
+//! 4. (`manifest reconcile`, in `super::reconcile`.)
+//! 5. **`CT_MANIFEST_STRICT=1`** turns what is silently tolerated today into errors
+//!    ([`strict_env_refusals`], unknown manifest keys).
+//!
+//! Nothing here has a default that loosens a control: approvals are off until
+//! `CT_MANIFEST_APPROVERS` names an approver, and then the scope is a required choice.
+
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::codec::{hex_decode, hex_encode};
+
+/// Path of the audit log; default `<CT_MANIFEST_WORK_DIR>/.ct-agent-audit.jsonl`.
+pub const AUDIT_LOG_ENV: &str = "CT_MANIFEST_AUDIT_LOG";
+/// Who acts, as the audit log names them; default the process's user.
+pub const PRINCIPAL_ENV: &str = "CT_MANIFEST_PRINCIPAL";
+/// Comma-separated 64-hex approver public keys. Unset: approvals are off.
+pub const APPROVERS_ENV: &str = "CT_MANIFEST_APPROVERS";
+/// `all` or `risky`; required once approvers are named.
+pub const APPROVAL_SCOPE_ENV: &str = "CT_MANIFEST_APPROVAL_SCOPE";
+/// Path to the approval JSON `manifest approve` printed.
+pub const APPROVAL_ENV: &str = "CT_MANIFEST_APPROVAL";
+/// `manifest approve`: the approver's 64-hex ed25519 private key.
+pub const APPROVER_KEY_ENV: &str = "CT_MANIFEST_APPROVER_KEY";
+/// `manifest approve`: how long the approval stays usable, in seconds.
+pub const APPROVAL_VALID_SECS_ENV: &str = "CT_MANIFEST_APPROVAL_VALID_SECS";
+/// `1` turns tolerated deviations into errors.
+pub const STRICT_ENV: &str = "CT_MANIFEST_STRICT";
+
+/// The audit log's file name under `CT_MANIFEST_WORK_DIR`.
+pub const AUDIT_FILE: &str = ".ct-agent-audit.jsonl";
+/// The directory of consumed approvals under `CT_MANIFEST_WORK_DIR`.
+pub const APPROVALS_DIR: &str = ".ct-agent-approvals";
+
+/// The longest an approval may stay usable: a week. An approval is for one activation soon.
+pub const MAX_APPROVAL_VALID_SECS: u64 = 7 * 24 * 3600;
+
+const APPROVAL_DOMAIN: &[u8] = b"ct-manifest-approval:v1\0";
+const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+// ---------------------------------------------------------------------------------------------
+// 5. Strict mode
+// ---------------------------------------------------------------------------------------------
+
+/// `CT_MANIFEST_STRICT`: unset, empty or `0` is off, `1` is on, anything else is an error -- the
+/// switch that makes misreadings errors must not itself be misread.
+pub fn strict_from(f: &impl Fn(&str) -> Option<String>) -> Result<bool, String> {
+    match f(STRICT_ENV).map(|v| v.trim().to_string()).as_deref() {
+        None | Some("") | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!("{STRICT_ENV}={other:?} is neither 1 nor 0")),
+    }
+}
+
+/// What strict mode refuses in the environment of a manifest command (`harness` adds the harness
+/// switches). Each entry names the variable and what it is read as today.
+pub fn strict_env_refusals(f: &impl Fn(&str) -> Option<String>, harness: bool) -> Vec<String> {
+    let mut refusals = Vec::new();
+    let val = |k: &str| f(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if let Some(v) = val("CT_REQUIRE_BINARY_SANDBOX") {
+        refusals.push(format!(
+            "CT_REQUIRE_BINARY_SANDBOX={v:?} is deprecated (fail-closed is the default since #183; set to 1 it silently \
+             overrides CT_ALLOW_UNSANDBOXED=1); remove it"
+        ));
+    }
+    // Read by installer-engine as exactly `1`; anything else is silently off.
+    let mut exact = vec![installer_engine::ALLOW_UNSANDBOXED_ENV];
+    if harness {
+        exact.extend(["CT_HARNESS_PLAN", "CT_HARNESS_ALLOW_UNMARKED_BUNDLE"]);
+    }
+    for k in exact {
+        if let Some(v) = val(k) {
+            if v != "1" && v != "0" {
+                refusals.push(format!("{k}={v:?} is read as off (only exactly 1 turns it on)"));
+            }
+        }
+    }
+    if let Some(v) = val("CT_MANIFEST_ALLOW_LOCAL_PATH") {
+        if crate::envflag::parse(Some(&v)).is_none() {
+            refusals.push(format!("CT_MANIFEST_ALLOW_LOCAL_PATH={v:?} is not a recognized on/off value and is read as off"));
+        }
+    }
+    if harness && val("CT_HARNESS_ALLOW_UNMARKED_BUNDLE").as_deref() == Some("1") {
+        refusals.push(
+            "CT_HARNESS_ALLOW_UNMARKED_BUNDLE=1 runs a bundle directory no activation marker binds to its manifest"
+                .to_string(),
+        );
+    }
+    refusals
+}
+
+/// The strict-mode check of a command's environment as one error.
+pub fn check_strict_env(f: &impl Fn(&str) -> Option<String>, harness: bool) -> Result<bool, String> {
+    let strict = strict_from(f)?;
+    if strict {
+        let refusals = strict_env_refusals(f, harness);
+        if !refusals.is_empty() {
+            return Err(format!("{STRICT_ENV}=1 refuses: {}", refusals.join("; ")));
+        }
+    }
+    Ok(strict)
+}
+
+/// Strict mode's word on manifest keys this build does not read.
+pub fn strict_unknown_fields_refusal(strict: bool, unknown: &[String]) -> Option<String> {
+    (strict && !unknown.is_empty()).then(|| {
+        format!(
+            "{STRICT_ENV}=1 refuses a manifest with keys this build does not read: {unknown:?} (outside the signature, \
+             so ignored otherwise)"
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Audit log
+// ---------------------------------------------------------------------------------------------
+
+/// Who acts and how that was established.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    pub name: String,
+    /// `env:CT_MANIFEST_PRINCIPAL`, `os_user` or `unknown`.
+    pub source: &'static str,
+}
+
+/// `CT_MANIFEST_PRINCIPAL`, else the process's user (`USER`, `USERNAME`), else `unknown`.
+pub fn principal_from(f: &impl Fn(&str) -> Option<String>) -> Principal {
+    let val = |k: &str| f(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if let Some(name) = val(PRINCIPAL_ENV) {
+        return Principal { name, source: "env:CT_MANIFEST_PRINCIPAL" };
+    }
+    if let Some(name) = val("USER").or_else(|| val("USERNAME")) {
+        return Principal { name, source: "os_user" };
+    }
+    Principal { name: "unknown".to_string(), source: "unknown" }
+}
+
+/// `CT_MANIFEST_AUDIT_LOG`, else `<work_dir>/.ct-agent-audit.jsonl`.
+pub fn audit_path_from(f: &impl Fn(&str) -> Option<String>, work_dir: &Path) -> PathBuf {
+    match f(AUDIT_LOG_ENV).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => work_dir.join(AUDIT_FILE),
+    }
+}
+
+/// An append-only, hash-chained JSON-lines log. Every [`AuditLog::append`] takes an exclusive
+/// lock on the file, reads the last line, and writes the next with `seq` and `prev` (sha256 of
+/// the previous line, all zeros for the first) before `fsync`. The chain shows a removed or edited
+/// line; it does not protect against replacing the whole file, which needs the log to leave the
+/// host.
+#[derive(Debug, Clone)]
+pub struct AuditLog {
+    path: PathBuf,
+}
+
+impl AuditLog {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Append `record` (an object; `seq`, `prev` and `ts` are set here). Errors name the path.
+    pub fn append(&self, mut record: serde_json::Value, now: u64) -> Result<(), String> {
+        let at = || format!("audit log {}", self.path.display());
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: create directory: {e}", at()))?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&self.path).map_err(|e| format!("{}: open: {e}", at()))?;
+        file.lock().map_err(|e| format!("{}: lock: {e}", at()))?;
+        let (seq, prev) = last_link(&mut file).map_err(|e| format!("{}: {e}", at()))?;
+        let obj = record.as_object_mut().ok_or_else(|| format!("{}: a record must be a JSON object", at()))?;
+        obj.insert("seq".into(), serde_json::json!(seq));
+        obj.insert("prev".into(), serde_json::json!(prev));
+        obj.insert("ts".into(), serde_json::json!(now));
+        let mut line = serde_json::to_vec(&record).map_err(|e| format!("{}: serialize: {e}", at()))?;
+        line.push(b'\n');
+        file.write_all(&line).map_err(|e| format!("{}: write: {e}", at()))?;
+        file.sync_data().map_err(|e| format!("{}: fsync: {e}", at()))?;
+        Ok(())
+    }
+}
+
+/// The `seq` and `prev` the next line gets: read the tail of the file for its last line.
+fn last_link(file: &mut std::fs::File) -> Result<(u64, String), String> {
+    const TAIL: u64 = 64 * 1024;
+    let len = file.seek(SeekFrom::End(0)).map_err(|e| format!("seek: {e}"))?;
+    if len == 0 {
+        return Ok((0, GENESIS.to_string()));
+    }
+    let start = len.saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(start)).map_err(|e| format!("seek: {e}"))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).map_err(|e| format!("read: {e}"))?;
+    let body = tail.strip_suffix(b"\n").ok_or("the last line is incomplete (no trailing newline)")?;
+    let last = match body.iter().rposition(|b| *b == b'\n') {
+        Some(i) => &body[i + 1..],
+        None if start == 0 => body,
+        None => return Err("the last line is longer than 64 KiB".to_string()),
+    };
+    let seq = serde_json::from_slice::<serde_json::Value>(last)
+        .ok()
+        .and_then(|v| v.get("seq").and_then(|s| s.as_u64()))
+        .ok_or("the last line is not an audit record")?;
+    Ok((seq + 1, hex_encode(&Sha256::digest(last))))
+}
+
+/// Check a log's chain: every line's `seq` counts up from 0 and its `prev` is the sha256 of the
+/// line before. Returns the number of records.
+pub fn verify_audit_chain(path: &Path) -> Result<u64, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut prev = GENESIS.to_string();
+    let mut n = 0u64;
+    for line in raw.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let v: serde_json::Value = serde_json::from_slice(line).map_err(|e| format!("record {n}: {e}"))?;
+        if v.get("seq").and_then(|s| s.as_u64()) != Some(n) {
+            return Err(format!("record {n}: seq is {:?}", v.get("seq")));
+        }
+        if v.get("prev").and_then(|p| p.as_str()) != Some(prev.as_str()) {
+            return Err(format!("record {n}: prev does not match the line before"));
+        }
+        prev = hex_encode(&Sha256::digest(line));
+        n += 1;
+    }
+    Ok(n)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Approvals
+// ---------------------------------------------------------------------------------------------
+
+/// What `manifest approve` prints and `CT_MANIFEST_APPROVAL` points at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    /// 32-hex random identifier; consumed once.
+    pub approval_id: String,
+    /// 64-hex `manifest_id` approved.
+    pub manifest_id: String,
+    /// 64-hex sha256 of the bundle approved.
+    pub bundle_sha256: String,
+    /// Unix seconds after which the approval is void.
+    pub expires_at: u64,
+    /// 64-hex public key of the approver.
+    pub approver_pubkey: String,
+    /// 128-hex ed25519 signature over the approval's preimage.
+    pub signature: String,
+}
+
+fn approval_preimage(approval_id: &[u8; 16], manifest_id: &[u8; 32], bundle_sha256: &[u8; 32], expires_at: u64) -> Vec<u8> {
+    let mut p = Vec::with_capacity(APPROVAL_DOMAIN.len() + 16 + 32 + 32 + 8);
+    p.extend_from_slice(APPROVAL_DOMAIN);
+    p.extend_from_slice(approval_id);
+    p.extend_from_slice(manifest_id);
+    p.extend_from_slice(bundle_sha256);
+    p.extend_from_slice(&expires_at.to_be_bytes());
+    p
+}
+
+/// Sign an approval of exactly `manifest_id` with exactly `bundle_sha256`.
+pub fn sign_approval(
+    key: &SigningKey,
+    approval_id: [u8; 16],
+    manifest_id: &[u8; 32],
+    bundle_sha256: &[u8; 32],
+    expires_at: u64,
+) -> Approval {
+    let sig = key.sign(&approval_preimage(&approval_id, manifest_id, bundle_sha256, expires_at));
+    Approval {
+        approval_id: hex_encode(&approval_id),
+        manifest_id: hex_encode(manifest_id),
+        bundle_sha256: hex_encode(bundle_sha256),
+        expires_at,
+        approver_pubkey: hex_encode(&key.verifying_key().to_bytes()),
+        signature: hex_encode(&sig.to_bytes()),
+    }
+}
+
+/// Check `approval` for `manifest_id_hex` with `bundle_sha256_hex` at `now`, signed by one of
+/// `approvers`. Does not consume it.
+pub fn verify_approval(
+    approval: &Approval,
+    approvers: &[[u8; 32]],
+    manifest_id_hex: &str,
+    bundle_sha256_hex: &str,
+    now: u64,
+) -> Result<(), String> {
+    let id: [u8; 16] = hex_decode(&approval.approval_id).ok_or("approval_id is not 32 hex")?;
+    let manifest_id: [u8; 32] = hex_decode(&approval.manifest_id).ok_or("manifest_id is not 64 hex")?;
+    let bundle: [u8; 32] = hex_decode(&approval.bundle_sha256).ok_or("bundle_sha256 is not 64 hex")?;
+    let approver: [u8; 32] = hex_decode(&approval.approver_pubkey).ok_or("approver_pubkey is not 64 hex")?;
+    let sig: [u8; 64] = hex_decode(&approval.signature).ok_or("signature is not 128 hex")?;
+    if !approvers.contains(&approver) {
+        return Err(format!("approver {} is not in {APPROVERS_ENV}", approval.approver_pubkey));
+    }
+    if !approval.manifest_id.eq_ignore_ascii_case(manifest_id_hex) {
+        return Err(format!("the approval is for manifest {}, not {manifest_id_hex}", approval.manifest_id));
+    }
+    if !approval.bundle_sha256.eq_ignore_ascii_case(bundle_sha256_hex) {
+        return Err(format!("the approval is for bundle {}, not {bundle_sha256_hex}", approval.bundle_sha256));
+    }
+    if now >= approval.expires_at {
+        return Err(format!("the approval expired at {}", approval.expires_at));
+    }
+    let vk = VerifyingKey::from_bytes(&approver).map_err(|_| "approver_pubkey is not a valid ed25519 key")?;
+    vk.verify(&approval_preimage(&id, &manifest_id, &bundle, approval.expires_at), &Signature::from_bytes(&sig))
+        .map_err(|_| "the approval's signature does not verify".to_string())
+}
+
+/// Consume `approval_id` under `approvals_dir`: exclusive create, so a second use fails.
+pub fn consume_approval(approvals_dir: &Path, approval: &Approval, now: u64) -> Result<(), String> {
+    let id: [u8; 16] = hex_decode(&approval.approval_id).ok_or("approval_id is not 32 hex")?;
+    std::fs::create_dir_all(approvals_dir).map_err(|e| format!("create {}: {e}", approvals_dir.display()))?;
+    let path = approvals_dir.join(hex_encode(&id));
+    let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("approval {} was already used (each approval admits one activation)", approval.approval_id))
+        }
+        Err(e) => return Err(format!("record approval {}: {e}", path.display())),
+    };
+    let body = serde_json::json!({ "manifest_id": approval.manifest_id, "used_at": now });
+    file.write_all(body.to_string().as_bytes())
+        .and_then(|_| file.sync_data())
+        .map_err(|e| format!("record approval {}: {e}", path.display()))
+}
+
+/// Which activations need an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalScope {
+    /// Every activation.
+    All,
+    /// Activations `installer_engine::approval_reasons` names a reason for.
+    Risky,
+}
+
+/// The approval configuration of an activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalPolicy {
+    /// No approvers named: no approval is asked for (the audit log says so).
+    NotConfigured,
+    Required { approvers: Vec<[u8; 32]>, scope: ApprovalScope, approval: Option<PathBuf> },
+}
+
+/// Read the approval configuration. A scope or an approval without approvers is an error: it
+/// would be ignored.
+pub fn approval_policy_from(f: &impl Fn(&str) -> Option<String>) -> Result<ApprovalPolicy, String> {
+    let val = |k: &str| f(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let Some(list) = val(APPROVERS_ENV) else {
+        for k in [APPROVAL_SCOPE_ENV, APPROVAL_ENV] {
+            if val(k).is_some() {
+                return Err(format!("{k} is set but {APPROVERS_ENV} is not -- name the approvers, or unset {k}"));
+            }
+        }
+        return Ok(ApprovalPolicy::NotConfigured);
+    };
+    let mut approvers = Vec::new();
+    for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        approvers.push(hex_decode::<32>(item).ok_or_else(|| format!("{APPROVERS_ENV}: {item:?} is not 64 hex"))?);
+    }
+    if approvers.is_empty() {
+        return Err(format!("{APPROVERS_ENV} names no approver"));
+    }
+    let scope = match val(APPROVAL_SCOPE_ENV).as_deref() {
+        Some("all") => ApprovalScope::All,
+        Some("risky") => ApprovalScope::Risky,
+        Some(other) => return Err(format!("{APPROVAL_SCOPE_ENV}={other:?} is neither all nor risky")),
+        None => {
+            return Err(format!(
+                "{APPROVAL_SCOPE_ENV} required once {APPROVERS_ENV} is set (all: every activation; risky: those \
+                 installer-engine names a reason for, today Binary manifests)"
+            ))
+        }
+    };
+    Ok(ApprovalPolicy::Required { approvers, scope, approval: val(APPROVAL_ENV).map(PathBuf::from) })
+}
+
+/// What the gate concluded about approval, for the audit record.
+#[derive(Debug, Clone)]
+pub struct ApprovalCheck {
+    /// The audit record's `approval` object.
+    pub record: serde_json::Value,
+    /// The approval to consume when the activation goes ahead.
+    pub to_consume: Option<Approval>,
+}
+
+/// Decide approval for an activation of `manifest_id_hex` with `bundle_sha256_hex`, given the
+/// engine's `reasons`. `Err` is the refusal. Consumes nothing.
+pub fn check_approval(
+    policy: &ApprovalPolicy,
+    reasons: &[String],
+    manifest_id_hex: &str,
+    bundle_sha256_hex: &str,
+    now: u64,
+) -> Result<ApprovalCheck, String> {
+    let ApprovalPolicy::Required { approvers, scope, approval } = policy else {
+        return Ok(ApprovalCheck { record: serde_json::json!({ "mode": "not_configured" }), to_consume: None });
+    };
+    let scope_word = if *scope == ApprovalScope::All { "all" } else { "risky" };
+    if *scope == ApprovalScope::Risky && reasons.is_empty() {
+        return Ok(ApprovalCheck {
+            record: serde_json::json!({ "mode": "not_needed", "scope": scope_word }),
+            to_consume: None,
+        });
+    }
+    let why = if reasons.is_empty() { format!("{APPROVAL_SCOPE_ENV}=all") } else { reasons.join(", ") };
+    let Some(path) = approval else {
+        return Err(format!(
+            "approval required ({why}) but {APPROVAL_ENV} is not set -- an approver runs `ct-agent manifest approve` \
+             for manifest {manifest_id_hex} with bundle {bundle_sha256_hex}"
+        ));
+    };
+    let raw = std::fs::read(path).map_err(|e| format!("read {APPROVAL_ENV} {}: {e}", path.display()))?;
+    let parsed: Approval =
+        serde_json::from_slice(&raw).map_err(|e| format!("{APPROVAL_ENV} {} is not an approval: {e}", path.display()))?;
+    verify_approval(&parsed, approvers, manifest_id_hex, bundle_sha256_hex, now)
+        .map_err(|e| format!("approval refused ({why}): {e}"))?;
+    Ok(ApprovalCheck {
+        record: serde_json::json!({
+            "mode": "approved",
+            "scope": scope_word,
+            "approval_id": parsed.approval_id,
+            "approver": parsed.approver_pubkey,
+        }),
+        to_consume: Some(parsed),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |k: &str| m.get(k).cloned()
+    }
+
+    #[test]
+    fn strict_is_one_or_zero_and_names_each_misreading() {
+        assert!(!strict_from(&env(&[])).unwrap());
+        assert!(strict_from(&env(&[(STRICT_ENV, "1")])).unwrap());
+        assert!(!strict_from(&env(&[(STRICT_ENV, "0")])).unwrap());
+        assert!(strict_from(&env(&[(STRICT_ENV, "yes")])).is_err());
+        let f = env(&[
+            (STRICT_ENV, "1"),
+            ("CT_REQUIRE_BINARY_SANDBOX", "1"),
+            ("CT_ALLOW_UNSANDBOXED", "true"),
+            ("CT_MANIFEST_ALLOW_LOCAL_PATH", "maybe"),
+        ]);
+        let r = strict_env_refusals(&f, false);
+        assert_eq!(r.len(), 3, "{r:?}");
+        assert!(check_strict_env(&f, false).unwrap_err().contains("CT_ALLOW_UNSANDBOXED=\"true\" is read as off"));
+        let explicit = env(&[(STRICT_ENV, "1"), ("CT_ALLOW_UNSANDBOXED", "1"), ("CT_MANIFEST_ALLOW_LOCAL_PATH", "1")]);
+        assert!(check_strict_env(&explicit, false).unwrap(), "explicit decisions stay allowed");
+        let unmarked = env(&[(STRICT_ENV, "1"), ("CT_HARNESS_ALLOW_UNMARKED_BUNDLE", "1")]);
+        assert!(check_strict_env(&unmarked, false).is_ok(), "only the harness reads it");
+        assert!(check_strict_env(&unmarked, true).unwrap_err().contains("no activation marker"));
+        assert!(check_strict_env(&env(&[("CT_ALLOW_UNSANDBOXED", "true")]), false).is_ok(), "without strict: as before");
+    }
+
+    #[test]
+    fn the_audit_log_chains_every_record_and_a_change_breaks_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("sub").join("audit.jsonl"));
+        for i in 0..3 {
+            log.append(serde_json::json!({ "event": "test", "i": i }), 100 + i).unwrap();
+        }
+        assert_eq!(verify_audit_chain(log.path()).unwrap(), 3);
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(first["prev"], GENESIS);
+        assert_eq!(first["seq"], 0);
+        std::fs::write(log.path(), text.replacen("\"i\":1", "\"i\":9", 1)).unwrap();
+        assert!(verify_audit_chain(log.path()).unwrap_err().contains("record 2"), "an edited line breaks the next link");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_audit_log_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let log = AuditLog::new(blocker.join("audit.jsonl"));
+        assert!(log.append(serde_json::json!({}), 1).unwrap_err().contains("audit log"));
+    }
+
+    #[test]
+    fn concurrent_appends_keep_one_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let log = AuditLog::new(path.clone());
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        log.append(serde_json::json!({ "t": t, "i": i }), 1).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(verify_audit_chain(&path).unwrap(), 80);
+    }
+
+    #[test]
+    fn principal_and_audit_path_defaults() {
+        assert_eq!(principal_from(&env(&[(PRINCIPAL_ENV, "ops@site"), ("USER", "root")])).source, "env:CT_MANIFEST_PRINCIPAL");
+        assert_eq!(principal_from(&env(&[("USER", "root")])), Principal { name: "root".into(), source: "os_user" });
+        assert_eq!(principal_from(&env(&[])).source, "unknown");
+        assert_eq!(audit_path_from(&env(&[]), Path::new("/w")), Path::new("/w").join(AUDIT_FILE));
+        assert_eq!(audit_path_from(&env(&[(AUDIT_LOG_ENV, "/var/log/a")]), Path::new("/w")), Path::new("/var/log/a"));
+    }
+
+    fn approver() -> SigningKey {
+        SigningKey::from_bytes(&[0x61; 32])
+    }
+
+    #[test]
+    fn an_approval_admits_exactly_its_manifest_and_bundle_once() {
+        let key = approver();
+        let approvers = [key.verifying_key().to_bytes()];
+        let (mid, bundle) = ([0x01; 32], [0x02; 32]);
+        let a = sign_approval(&key, [0x03; 16], &mid, &bundle, 1_000);
+        let (mid_hex, bundle_hex) = (hex_encode(&mid), hex_encode(&bundle));
+        verify_approval(&a, &approvers, &mid_hex, &bundle_hex, 999).unwrap();
+        assert!(verify_approval(&a, &approvers, &hex_encode(&[0x09; 32]), &bundle_hex, 999).unwrap_err().contains("manifest"));
+        assert!(verify_approval(&a, &approvers, &mid_hex, &hex_encode(&[0x09; 32]), 999).unwrap_err().contains("bundle"));
+        assert!(verify_approval(&a, &approvers, &mid_hex, &bundle_hex, 1_000).unwrap_err().contains("expired"));
+        assert!(verify_approval(&a, &[[0x77; 32]], &mid_hex, &bundle_hex, 999).unwrap_err().contains("not in"));
+        let mut forged = a.clone();
+        forged.expires_at = 5_000;
+        assert!(verify_approval(&forged, &approvers, &mid_hex, &bundle_hex, 999).unwrap_err().contains("signature"));
+
+        let dir = tempfile::tempdir().unwrap();
+        consume_approval(dir.path(), &a, 999).unwrap();
+        assert!(consume_approval(dir.path(), &a, 999).unwrap_err().contains("already used"));
+    }
+
+    #[test]
+    fn the_policy_needs_approvers_and_an_explicit_scope() {
+        assert_eq!(approval_policy_from(&env(&[])).unwrap(), ApprovalPolicy::NotConfigured);
+        assert!(approval_policy_from(&env(&[(APPROVAL_ENV, "/a.json")])).unwrap_err().contains(APPROVERS_ENV));
+        let hexkey = hex_encode(&approver().verifying_key().to_bytes());
+        assert!(approval_policy_from(&env(&[(APPROVERS_ENV, &hexkey)])).unwrap_err().contains(APPROVAL_SCOPE_ENV));
+        assert!(approval_policy_from(&env(&[(APPROVERS_ENV, "zz"), (APPROVAL_SCOPE_ENV, "all")])).is_err());
+        let p = approval_policy_from(&env(&[(APPROVERS_ENV, &hexkey), (APPROVAL_SCOPE_ENV, "risky")])).unwrap();
+        assert!(matches!(p, ApprovalPolicy::Required { scope: ApprovalScope::Risky, approval: None, .. }));
+    }
+
+    #[test]
+    fn check_approval_by_scope() {
+        let key = approver();
+        let approvers = vec![key.verifying_key().to_bytes()];
+        let (mid, bundle) = ([0x11; 32], [0x12; 32]);
+        let (mid_hex, bundle_hex) = (hex_encode(&mid), hex_encode(&bundle));
+        let binary = vec!["binary_executable".to_string()];
+
+        let off = check_approval(&ApprovalPolicy::NotConfigured, &binary, &mid_hex, &bundle_hex, 1).unwrap();
+        assert_eq!(off.record["mode"], "not_configured");
+
+        let risky = ApprovalPolicy::Required { approvers: approvers.clone(), scope: ApprovalScope::Risky, approval: None };
+        assert_eq!(check_approval(&risky, &[], &mid_hex, &bundle_hex, 1).unwrap().record["mode"], "not_needed");
+        let missing = check_approval(&risky, &binary, &mid_hex, &bundle_hex, 1).unwrap_err();
+        assert!(missing.contains("binary_executable") && missing.contains("manifest approve"), "{missing}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval.json");
+        std::fs::write(&path, serde_json::to_vec(&sign_approval(&key, [0x13; 16], &mid, &bundle, 100)).unwrap()).unwrap();
+        let all = ApprovalPolicy::Required { approvers, scope: ApprovalScope::All, approval: Some(path) };
+        let ok = check_approval(&all, &[], &mid_hex, &bundle_hex, 1).unwrap();
+        assert_eq!(ok.record["mode"], "approved");
+        assert!(ok.to_consume.is_some());
+        assert!(check_approval(&all, &[], &hex_encode(&[0x99; 32]), &bundle_hex, 1).unwrap_err().contains("approval refused"));
+    }
+}

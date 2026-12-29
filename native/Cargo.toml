@@ -39,8 +39,8 @@ ct-topology = { git = "https://github.com/scimbe/CADS-Tunnel", rev = "71f196d5bf
 # v0.4.4-phase5 (ct-agent#183 decision B3): installer-engine refuses Binary manifests on Windows
 # fail-closed in activate() and plan() ("unsupported_platform: ..."); compose manifests and
 # `manifest plan` stay available there. Also ships the strict-scan-clean litellm-proof bundle.
-manifest-core = { git = "https://github.com/scimbe/CADS-agent-marketplace", rev = "a4240fd4077db168755e2e49875b13affc60da4a" }
-installer-engine = { git = "https://github.com/scimbe/CADS-agent-marketplace", rev = "a4240fd4077db168755e2e49875b13affc60da4a", default-features = false }
+manifest-core = { git = "https://github.com/scimbe/CADS-agent-marketplace", rev = "1f58019beebbc3bf981ce3d6b06d70b1876900ac" }
+installer-engine = { git = "https://github.com/scimbe/CADS-agent-marketplace", rev = "1f58019beebbc3bf981ce3d6b06d70b1876900ac", default-features = false }
 # CADS-agent-marketplace Phase 2: the bounded local-LLM code-maintenance agent loop behind
 # `ct-agent harness run` -- same pinned-tag style as the two deps directly above (all three come
 # from the same repo/tag together, never mixed across tags). v0.4.2-phase5 bump: harness-core's
@@ -50,7 +50,7 @@ installer-engine = { git = "https://github.com/scimbe/CADS-agent-marketplace", r
 # until now) predates the fix (CADS-agent-marketplace#9/#10); v0.4.2-phase5 is the first tag with
 # the MAX_TASK_TURNS=200 ceiling in place. v0.5.0-phase5: harness-core's AgentBackend (BYO agent
 # CLIs run inside the installer-engine OS sandbox, ct-agent#336).
-harness-core = { git = "https://github.com/scimbe/CADS-agent-marketplace", rev = "a4240fd4077db168755e2e49875b13affc60da4a" }
+harness-core = { git = "https://github.com/scimbe/CADS-agent-marketplace", rev = "1f58019beebbc3bf981ce3d6b06d70b1876900ac" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 # ADR-0024 M3 (crate::masque): the RFC 9298 CONNECT-UDP client dial -- HTTP/2
 # Extended CONNECT (RFC 9220) plus RFC 9297 capsule framing, the same primitives

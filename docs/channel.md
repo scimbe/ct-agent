@@ -1063,7 +1063,7 @@ an absent agent card: the auction tools simply stay off, not an error.
 
 ## Environment variables (`ct-agent manifest` subsystem, CADS-agent-marketplace Phase 1)
 
-`ct-agent manifest {create,sign,publish,activate}` authors, signs, publishes and
+`ct-agent manifest {create,sign,publish,activate,plan,approve,reconcile}` authors, signs, publishes and
 installs a docker-compose-only `ServiceManifest`. Every parser fails LOUDLY — a missing
 or malformed value is an error naming the variable, never a guessed default — and
 nothing security-relevant (a key, a trust allowlist, a compose project name) has a
@@ -1087,6 +1087,21 @@ needed exactly once, at `sign`, so an operator can review the unsigned skeleton 
 | `activate` | `CT_MANIFEST_WORK_DIR` | parent directory of per-activation bundle directories: this activation unpacks into `<CT_MANIFEST_WORK_DIR>/<CT_MANIFEST_PROJECT_NAME>`, which must not exist yet or must be empty — a bundle is never unpacked over existing files ([#165]). A successful activation leaves a `.ct-agent-activation.json` marker there naming the manifest it came from; `harness run` checks it |
 | `activate` | `CT_MANIFEST_ENV_FILE` | optional; local `KEY=value` secrets file supplied to the installed service — never read from the manifest itself |
 | `activate` | `CT_MANIFEST_PROTECTED_NAMES` | optional, comma-separated substrings this install's resources must never collide with |
+| `activate` / `plan` / `approve` / `reconcile` | `CT_MANIFEST_AUDIT_LOG` | optional, default `<CT_MANIFEST_WORK_DIR>/.ct-agent-audit.jsonl`: the append-only, fsynced, hash-chained (`prev` = sha256 of the line before) audit log. `activate` writes its pre-execution record **before** anything runs; a record that cannot be written refuses the activation. A second record holds the result. The chain shows an edited or removed line, not a replaced file: ship the log off the host for that (CADS-agent-marketplace ADR-0006) |
+| `activate` / `reconcile` | `CT_MANIFEST_PRINCIPAL` | optional, default the OS user (`USER`): who acts, as every audit record names them, together with how that was established (`principal_source`) |
+| `activate` / `plan` | `CT_MANIFEST_APPROVERS` | optional; comma-separated 64-hex approver pubkeys. Unset: no approval is asked for (the audit record says `not_configured`). Set: `CT_MANIFEST_APPROVAL_SCOPE` is required |
+| `activate` / `plan` | `CT_MANIFEST_APPROVAL_SCOPE` | `all` (every activation needs an approval) or `risky` (only those `installer-engine` names a reason for: today a Binary manifest, plus `unsandboxed_allowed` under `CT_ALLOW_UNSANDBOXED=1`). No default |
+| `activate` / `plan` | `CT_MANIFEST_APPROVAL` | path to the approval JSON `manifest approve` printed. It admits exactly the `manifest_id` and bundle sha256 it was signed for, until its expiry, **once**: `activate` consumes it (exclusive create under `<CT_MANIFEST_WORK_DIR>/.ct-agent-approvals/`) before it writes the audit record; it stays spent if the activation then fails. `plan` checks it and never consumes it |
+| `approve` | `CT_MANIFEST_URL`, the trust allowlist | the manifest to approve; it is verified (signature, expiry, requirements) before anything is signed |
+| `approve` | `CT_MANIFEST_APPROVER_KEY` | 64-hex ed25519 approver PRIVATE key. SECRET |
+| `approve` | `CT_MANIFEST_APPROVAL_VALID_SECS` | required, 1 to 604800 (a week); never past the manifest's own expiry |
+| `reconcile` | `CT_MANIFEST_ON_EXPIRY` | required, `stop` or `flag`, no default. `reconcile` checks every Compose activation under `CT_MANIFEST_WORK_DIR` against its manifest's `expires_at` and the **current** trust allowlist; `stop` runs `docker compose -p <project> down` (volumes kept), `flag` leaves it running. Outcomes `valid`, `stopped`, `flagged`, `retry` (the stop failed), `unknown` (a marker from before this release, or a corrupt one), `not_running` (Binary/Wasm). Exit 1 on `retry`, 2 on `flagged`/`unknown`, else 0 -- run it from a timer |
+| all | `CT_MANIFEST_STRICT` | `1` turns tolerated deviations into errors: manifest keys this build does not read (outside the signature), the deprecated `CT_REQUIRE_BINARY_SANDBOX`, `CT_ALLOW_UNSANDBOXED` (and, for `harness run`, `CT_HARNESS_PLAN`) set to anything but `1`/`0`, an unrecognized `CT_MANIFEST_ALLOW_LOCAL_PATH`, `CT_HARNESS_ALLOW_UNMARKED_BUNDLE=1`, and activations of `unknown` state in `reconcile`. Explicit opt-outs like `CT_ALLOW_UNSANDBOXED=1` stay allowed. Any value but `1`, `0` or empty is an error |
+
+A manifest may name `requires`: capabilities it needs from the activating build. A build that
+does not know one refuses the manifest with `unsupported_requirements: [...] -- ... update
+ct-agent`, before the signature check, instead of a bare signature failure. This build knows
+none (`SUPPORTED_REQUIREMENTS` is empty).
 
 [#16]: https://github.com/scimbe/ct-agent/issues/16
 [#165]: https://github.com/scimbe/ct-agent/issues/165
