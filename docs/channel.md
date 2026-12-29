@@ -288,9 +288,11 @@ picture first.
   drives a pair-and-die storm at native RTT speed. Any session that succeeds or simply lives
   ≥500 ms resets the streak (real arena rounds run ~85 ms *inside* an already-held session; a
   fresh session that does real work runs well past 500 ms).
-- **`forward session ended -- unacknowledged data and no frame from the peer for 30 s (dead peer)`**
-  ([#502]) — data sent over a forward waited 30 s for an acknowledgement and the peer sent no frame
-  at all. The engine closes every forwarded stream and the **session ends with it** (the pump gets a
+- **`forward session ended -- unacknowledged data and no frame from the peer for 5 s (dead peer)`**
+  ([#502]) — data sent over a forward waited 5 s (`CT_CHANNEL_DEAD_PEER_SECS`, 1–30; 30 s before
+  this release) for an acknowledgement and the peer sent no frame at all. Any frame of the peer
+  counts, so a slow but live path is not taken for dead; raise the value only for paths slower
+  than about 30 kbit/s, where one 16 KiB frame takes longer than that. The engine closes every forwarded stream and the **session ends with it** (the pump gets a
   read error `dead peer: ...`, the peer gets 2 s to close, then at most 2 s of drain), so a forward
   initiator admits again after its backoff and its listener serves the next connection within
   seconds. Until v0.9.0-ctwrap.rc.3 the session only lost its engine and waited for the peer (or for
@@ -849,7 +851,8 @@ concerns the direct-connect path `serve_direct`, not the forward.)
 
 | Variable | Meaning |
 |---|---|
-| `CT_CHANNEL_GRANT_RECHECK_SECS` | Re-check interval of a forward session (default 30, minimum 5) |
+| `CT_CHANNEL_DEAD_PEER_SECS` | Dead-peer bound of a forward session: unacknowledged data and no frame from the peer for this long ends the session, and the reconnect replaces it (default 5, 1 to 30) |
+| `CT_CHANNEL_GRANT_RECHECK_SECS` | Re-check interval of a forward session against a control plane that does not hold the answer (default 30, minimum 5). A control plane that holds it (`wait_secs`, up to 25 s) answers a revocation or removal the moment it is written, and the agent asks again at once; the interval then does not apply |
 | `CT_CHANNEL_GRANT_RECHECK_GRACE_SECS` | The grace for an answer that **cannot be read** (timeout, `5xx`, `405`, TLS error, garbage): the session ends when no valid answer has come for this long (default 90, at least one interval). It does not apply to a definite answer: `revoked` or `not-member` ends the session at once, `valid` resets the clock |
 
 ### When this member's own grant ends: exit status 77 ([#308])

@@ -742,26 +742,62 @@ fn session_window_from_env() -> usize {
 
 /// The receiver acknowledges at the latest this long after the first unacknowledged byte.
 const SESSION_ACK_DELAY: Duration = Duration::from_millis(100);
-/// Dead-peer detection of a session with a session window: stream data is
-/// unacknowledged and NO frame came from the peer for this long. Any frame counts, not only an
-/// acknowledgement: on a slow path the acknowledgement waits behind up to a window of the peer's
-/// own data, and a peer that still sends is not dead. A peer that reads acknowledges within
-/// [`SESSION_ACK_DELAY`] of every Data frame it takes, so only a peer (or a path) that passes
-/// less than one frame in this time is taken for dead. What ends is the SESSION, with every
-/// stream on it; the reconnect loop dials a new one.
-pub(crate) const SESSION_DEAD_AFTER: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+/// Dead-peer detection of a session with a session window: stream data is unacknowledged and
+/// NO frame came from the peer for this long. Any frame counts, not only an acknowledgement: on
+/// a slow path the acknowledgement waits behind the peer's own data, but that data arrives as
+/// frames, and a peer that still sends is not dead. So the bound only has to cover one frame
+/// (at most [`DATA_CHUNK_LEN`] of data, about 2.6 s at 50 kbit/s), [`SESSION_ACK_DELAY`] and a
+/// lost packet's first two retransmission timeouts (1 s + 2 s) on the transport below. What
+/// ends is the SESSION, with every stream on it; the reconnect loop dials a new one -- so a
+/// failed agent is replaced in seconds. `CT_CHANNEL_DEAD_PEER_SECS` sets it (1 to 30; raise it
+/// for paths slower than about 30 kbit/s).
+pub(crate) const SESSION_DEAD_AFTER: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 5 });
+/// Environment variable for [`SESSION_DEAD_AFTER`], seconds.
+pub(crate) const DEAD_PEER_SECS_ENV: &str = "CT_CHANNEL_DEAD_PEER_SECS";
+/// The longest dead-peer bound that can be set: the fixed bound before it could be.
+const SESSION_DEAD_CEILING: Duration = Duration::from_secs(30);
+/// How often the dead-peer check looks: what it adds on top of the bound, at most.
+const DEAD_PEER_TICK: Duration = Duration::from_millis(500);
 
-/// One step of the dead-peer check (every quarter of [`SESSION_DEAD_AFTER`]): `true` when stream
-/// data has been unacknowledged since `since` for the whole time. `since` is cleared by every
-/// frame from the peer (see the engines) and whenever nothing is unacknowledged.
+/// The dead-peer bound from `CT_CHANNEL_DEAD_PEER_SECS`: whole seconds, 1 to 30; an absent or
+/// unusable value is the default, said once.
+fn dead_peer_after_from(value: Option<&str>) -> Duration {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => SESSION_DEAD_AFTER,
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) if (1..=SESSION_DEAD_CEILING.as_secs()).contains(&n) => Duration::from_secs(n),
+            _ => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    eprintln!(
+                        "ct-agent channel: {DEAD_PEER_SECS_ENV}={v:?} is not a whole number of seconds from 1 to {}; using {}",
+                        SESSION_DEAD_CEILING.as_secs(),
+                        SESSION_DEAD_AFTER.as_secs()
+                    )
+                });
+                SESSION_DEAD_AFTER
+            }
+        },
+    }
+}
+
+/// [`dead_peer_after_from`] on the process environment.
+fn dead_peer_after_from_env() -> Duration {
+    dead_peer_after_from(std::env::var(DEAD_PEER_SECS_ENV).ok().as_deref())
+}
+
+/// One step of the dead-peer check (every [`DEAD_PEER_TICK`]): `true` when stream data has been
+/// unacknowledged since `since` for `after`. `since` is cleared by every frame from the peer
+/// (see the engines) and whenever nothing is unacknowledged.
 fn session_is_dead(
     send: Option<&Arc<SessionSend>>,
     since: &mut Option<tokio::time::Instant>,
+    after: Duration,
 ) -> bool {
     match send {
         Some(s) if s.unacknowledged() > 0 => {
             let from = *since.get_or_insert_with(tokio::time::Instant::now);
-            from.elapsed() >= SESSION_DEAD_AFTER
+            from.elapsed() >= after
         }
         _ => {
             *since = None;
@@ -1575,7 +1611,8 @@ async fn run_forward_initiate_engine_ending(
     // stop is refused as well).
     let mut stopping = false;
     let mut unacked_since: Option<tokio::time::Instant> = None;
-    let mut dead_check = tokio::time::interval(SESSION_DEAD_AFTER / 4);
+    let dead_after = dead_peer_after_from_env();
+    let mut dead_check = tokio::time::interval(DEAD_PEER_TICK);
     let mut peer_speaks_fc = false;
     // The peer's session window; set only by a HELLO that arrives before the first stream, so
     // both ends count the same bytes from the first one on.
@@ -1816,9 +1853,9 @@ async fn run_forward_initiate_engine_ending(
                 }
             }
             _ = dead_check.tick(), if session_send.is_some() => {
-                if session_is_dead(session_send.as_ref(), &mut unacked_since) {
+                if session_is_dead(session_send.as_ref(), &mut unacked_since, dead_after) {
                     streams.abort_all();
-                    eprintln!("ct-agent channel: forward session ended -- unacknowledged data and no frame from the peer for {} s (dead peer) -- closed every forwarded stream", SESSION_DEAD_AFTER.as_secs());
+                    eprintln!("ct-agent channel: forward session ended -- unacknowledged data and no frame from the peer for {} s (dead peer) -- closed every forwarded stream", dead_after.as_secs());
                     end_reason = Some(ENGINE_DEAD_PEER);
                     break;
                 }
@@ -1913,7 +1950,8 @@ async fn run_forward_accept_engine_ending(
     let mut session_send: Option<Arc<SessionSend>> = None;
     let mut opened = false;
     let mut unacked_since: Option<tokio::time::Instant> = None;
-    let mut dead_check = tokio::time::interval(SESSION_DEAD_AFTER / 4);
+    let dead_after = dead_peer_after_from_env();
+    let mut dead_check = tokio::time::interval(DEAD_PEER_TICK);
     // The accept side logs the session's mode too (live run of #274: in operation either node must
     // show whether a session runs with credit): "on" when the peer's HELLO arrives, "off" when the
     // first stream opens without it (older agent).
@@ -2110,9 +2148,9 @@ async fn run_forward_accept_engine_ending(
                 }
             }
             _ = dead_check.tick(), if session_send.is_some() => {
-                if session_is_dead(session_send.as_ref(), &mut unacked_since) {
+                if session_is_dead(session_send.as_ref(), &mut unacked_since, dead_after) {
                     streams.abort_all();
-                    eprintln!("ct-agent channel: forward session ended -- unacknowledged data and no frame from the peer for {} s (dead peer) -- closed every forwarded stream to its target", SESSION_DEAD_AFTER.as_secs());
+                    eprintln!("ct-agent channel: forward session ended -- unacknowledged data and no frame from the peer for {} s (dead peer) -- closed every forwarded stream to its target", dead_after.as_secs());
                     end_reason = Some(ENGINE_DEAD_PEER);
                     break;
                 }
@@ -2176,6 +2214,17 @@ async fn dial_and_pump_forward_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dead_peer_bound_is_read_and_bounded() {
+        assert_eq!(dead_peer_after_from(None), SESSION_DEAD_AFTER);
+        assert_eq!(dead_peer_after_from(Some("")), SESSION_DEAD_AFTER);
+        assert_eq!(dead_peer_after_from(Some(" 2 ")), Duration::from_secs(2));
+        assert_eq!(dead_peer_after_from(Some("30")), Duration::from_secs(30));
+        for bad in ["0", "31", "1.5", "-1", "x"] {
+            assert_eq!(dead_peer_after_from(Some(bad)), SESSION_DEAD_AFTER, "{bad}");
+        }
+    }
 
     // T4: a peer that sends more than its credit resets only that stream -- the
     // engine sees `deliver` refuse instead of waiting (no session end, no stall).
