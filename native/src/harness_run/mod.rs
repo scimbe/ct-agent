@@ -71,6 +71,9 @@ pub struct HarnessCliConfig {
     /// `--plan` / `CT_HARNESS_PLAN=1`: run every pre-flight check, then print the plan for this
     /// bundle instead of calling the model (scimbe/ct-agent#183).
     pub plan: bool,
+    /// `CT_MANIFEST_STRICT=1` (ADR-0006): checked against the environment in `from_lookup`; here
+    /// it additionally refuses manifest keys this build does not read.
+    pub strict: bool,
     /// Same derivation as `manifest activate`'s (`installer_engine::require_binary_sandbox_from_env`,
     /// opt-out `CT_ALLOW_UNSANDBOXED=1`); only the plan reads it -- the harness's own tools run
     /// `docker compose build`, never a Binary entrypoint.
@@ -115,6 +118,7 @@ impl HarnessCliConfig {
     }
 
     pub fn from_lookup(f: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let strict = crate::manifest_run::controls::check_strict_env(&f, true)?;
         let inline = opt(&f, "CT_HARNESS_TRUST_ALLOWLIST");
         let file = opt(&f, "CT_HARNESS_TRUST_ALLOWLIST_FILE");
         let allowlist = match (inline, file) {
@@ -201,6 +205,7 @@ impl HarnessCliConfig {
             allow_unmarked_bundle: opt(&f, "CT_HARNESS_ALLOW_UNMARKED_BUNDLE").as_deref() == Some("1"),
             state_dir,
             plan: opt(&f, "CT_HARNESS_PLAN").as_deref() == Some("1"),
+            strict,
             require_binary_sandbox: installer_engine::require_binary_sandbox_from_env(&f),
         })
     }
@@ -232,10 +237,23 @@ fn run_harness_blocking(cfg: HarnessCliConfig) -> Result<HarnessRun, String> {
     let task: SignedTask =
         serde_json::from_slice(&task_bytes).map_err(|e| format!("task at {} is not valid JSON: {e}", cfg.task_location))?;
 
-    let manifest = installer_engine::fetch::fetch_manifest(&cfg.manifest_location)
+    let (manifest, unknown_fields) = installer_engine::fetch::fetch_manifest_with_unknown_fields(&cfg.manifest_location)
         .map_err(|e| format!("fetch manifest: {e}"))?;
 
     let now = crate::manifest_run::unix_now()?;
+
+    // ADR-0006: a requirement this build does not know means the manifest was written for a
+    // newer build -- same refusal as activation's step 1b; strict mode adds unknown keys.
+    let unsupported = manifest.unsupported_requirements();
+    if !unsupported.is_empty() {
+        return Err(format!(
+            "unsupported_requirements: {unsupported:?} -- the manifest at CT_HARNESS_MANIFEST_URL_OR_PATH was written \
+             for a newer build; update ct-agent"
+        ));
+    }
+    if let Some(r) = crate::manifest_run::controls::strict_unknown_fields_refusal(cfg.strict, &unknown_fields) {
+        return Err(r);
+    }
 
     // Same two checks `installer_engine::activate` performs immediately after its own
     // `fetch_manifest` call (steps 2-3 of the activate flow) -- `fetch_manifest` is plain JSON
@@ -562,6 +580,7 @@ mod tests {
             state_dir: dir.join("state"),
             plan: false,
             require_binary_sandbox: true,
+            strict: false,
         }
     }
 
@@ -573,6 +592,9 @@ mod tests {
             project_name: "harness-proof".to_string(),
             activated_at: 1_700_000_000,
             ct_agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            expires_at: None,
+            installer_kind: None,
+            bundle_sha256: None,
         };
         crate::manifest_run::write_activation_marker(dir, &marker).unwrap();
     }

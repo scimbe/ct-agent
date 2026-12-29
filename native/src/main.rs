@@ -120,6 +120,8 @@ USAGE:
     ct-agent manifest publish             PUT a signed manifest to an object-storage URL
     ct-agent manifest activate            Fetch, verify and install a signed manifest
     ct-agent manifest plan                Dry-run: what `activate` would do on this host, and why it would refuse
+    ct-agent manifest approve             Sign a one-time approval of exactly one manifest and bundle
+    ct-agent manifest reconcile           Re-check running activations against expiry and the trust allowlist
     ct-agent harness run                  Run a signed task against an installed manifest's bundle
     ct-agent harness run --plan           Dry-run: the plan for the task's bundle, no model call
     ct-agent harness backends             List installed agent CLIs usable via CT_HARNESS_BACKEND
@@ -273,6 +275,20 @@ Phase 5 -- K8s remains a reserved, unexecuted schema slot) reads:
               hardening every service must carry) and refusals (EVERY reason `activate` would
               reject it, signature/allowlist first) -- and exits 1 when refusals is non-empty,
               so `manifest plan && manifest activate` means what it looks like it means.
+    Run-time controls (CADS-agent-marketplace ADR-0006), for activate/plan/approve/reconcile:
+              every activation appends a hash-chained record to CT_MANIFEST_AUDIT_LOG (default
+              <CT_MANIFEST_WORK_DIR>/.ct-agent-audit.jsonl) BEFORE anything runs, naming
+              CT_MANIFEST_PRINCIPAL (default the OS user); a record that cannot be written refuses
+              the activation. CT_MANIFEST_APPROVERS (comma-separated 64-hex pubkeys) turns
+              approvals on; CT_MANIFEST_APPROVAL_SCOPE=all|risky is then required, and
+              CT_MANIFEST_APPROVAL names the approval file, consumed once. CT_MANIFEST_STRICT=1
+              refuses unknown manifest keys, the deprecated CT_REQUIRE_BINARY_SANDBOX, switches
+              set to anything but 1, and (reconcile) activations of unknown state.
+    approve   CT_MANIFEST_URL, the trust allowlist, CT_MANIFEST_APPROVER_KEY (64-hex private key)
+              and CT_MANIFEST_APPROVAL_VALID_SECS (at most a week). Prints the approval JSON.
+    reconcile CT_MANIFEST_WORK_DIR, the trust allowlist and CT_MANIFEST_ON_EXPIRY=stop|flag.
+              Prints one outcome per activation (valid|stopped|flagged|retry|unknown|not_running);
+              exits 1 if a stop failed, 2 if anything is flagged or unknown, else 0.
 
 `harness run` (CADS-agent-marketplace Phase 2, bounded local-LLM bundle maintenance) reads:
     CT_HARNESS_TASK_URL_OR_PATH, CT_HARNESS_MANIFEST_URL_OR_PATH (the same manifest reference
@@ -1414,6 +1430,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
                 return Ok(());
             }
+            Some("approve") => {
+                let json = tokio::task::spawn_blocking(|| {
+                    ct_agent::manifest_run::run_approve_blocking(|k| std::env::var(k).ok())
+                })
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                println!("{json}");
+                return Ok(());
+            }
+            Some("reconcile") => {
+                use ct_agent::manifest_run::reconcile;
+                let cfg = reconcile::ReconcileConfig::from_env()
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                let results = tokio::task::spawn_blocking(move || {
+                    reconcile::run_reconcile(&cfg, &reconcile::docker_compose_down)
+                })
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                let json: Vec<_> = results.iter().map(reconcile::Reconciled::to_json).collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "activations": json }))
+                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?
+                );
+                let code = reconcile::exit_code(&results);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
             Some("activate") => {
                 let cfg = ct_agent::manifest_run::ActivateCliConfig::from_env()
                     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
@@ -1442,7 +1490,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 std::process::exit(1);
             }
             None => {
-                eprintln!("ct-agent: `manifest` requires a subcommand (create|sign|publish|activate|plan)\n");
+                eprintln!("ct-agent: `manifest` requires a subcommand (create|sign|publish|activate|plan|approve|reconcile)\n");
                 eprint!("{USAGE}");
                 std::process::exit(1);
             }

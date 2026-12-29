@@ -29,7 +29,13 @@
 //! semantics lives); and `plan` computes what `activate` WOULD do on this host -- backend, argv
 //! preview, compose hardening, every refusal -- without fetching a bundle or running anything.
 
+pub mod controls;
+#[cfg(all(test, unix))]
+mod controls_e2e_tests;
+pub mod reconcile;
+
 use crate::codec::hex_encode;
+use controls::{ApprovalPolicy, Principal};
 use ed25519_dalek::SigningKey;
 use installer_engine::allowlist::TrustAllowlist;
 use installer_engine::{ActivateOptions, GuardrailPolicy, InstallReport, Plan, PlanOptions};
@@ -560,6 +566,15 @@ pub struct ActivateCliConfig {
     /// `CT_REQUIRE_BINARY_SANDBOX=1` as a no-op), never set by hand, so ct-agent cannot drift
     /// from the marketplace's own semantics.
     pub require_binary_sandbox: bool,
+    /// `CT_MANIFEST_STRICT=1` (ADR-0006, pattern 5): checked against the environment in
+    /// `from_lookup`; here it additionally refuses manifest keys this build does not read.
+    pub strict: bool,
+    /// ADR-0006, pattern 2: which activations need an approval, and the approval offered.
+    pub approval: ApprovalPolicy,
+    /// ADR-0006, pattern 1: the audit log the pre-execution record goes to.
+    pub audit_log: PathBuf,
+    /// Who acts, as the audit log names them.
+    pub principal: Principal,
 }
 
 pub struct RegistryActivationConfig {
@@ -589,33 +604,9 @@ impl ActivateCliConfig {
     }
 
     pub fn from_lookup(f: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let inline = opt(&f, "CT_MANIFEST_TRUST_ALLOWLIST");
-        let file = opt(&f, "CT_MANIFEST_TRUST_ALLOWLIST_FILE");
-        // An empty allowlist trusts NOTHING (installer-engine's deliberate choice), so an absent
-        // one would reject every manifest with a confusing "publisher_not_on_trust_allowlist".
-        // Say what is actually missing instead. Both set is ambiguous about which one is in
-        // force -- for the one input that decides whether foreign code runs on this host, refuse
-        // to guess.
-        let allowlist = match (inline, file) {
-            (Some(_), Some(_)) => {
-                return Err("set exactly one of CT_MANIFEST_TRUST_ALLOWLIST or \
-                            CT_MANIFEST_TRUST_ALLOWLIST_FILE, not both"
-                    .to_string())
-            }
-            (Some(csv), None) => TrustAllowlist::parse(&csv)?,
-            (None, Some(path)) => TrustAllowlist::load_file(std::path::Path::new(&path))?,
-            (None, None) => {
-                return Err("CT_MANIFEST_TRUST_ALLOWLIST (comma-separated 64-hex publisher \
-                            pubkeys) or CT_MANIFEST_TRUST_ALLOWLIST_FILE (one per line) required \
-                            -- activation trusts no publisher unless you name it explicitly"
-                    .to_string())
-            }
-        };
-        if allowlist.is_empty() {
-            return Err("the configured publisher trust allowlist is empty -- it would reject \
-                        every manifest; name at least one 64-hex publisher pubkey"
-                .to_string());
-        }
+        let strict = controls::check_strict_env(&f, false)?;
+        let approval = controls::approval_policy_from(&f)?;
+        let allowlist = allowlist_from(&f)?;
         let registry_url = opt(&f, "CT_MANIFEST_REGISTRY_URL");
         let registry = match registry_url {
             None => None,
@@ -646,6 +637,13 @@ impl ActivateCliConfig {
              CT_MANIFEST_ALLOW_LOCAL_PATH=1 set on this agent)",
         )?;
         require_manifest_location(&manifest_location, flag_set(opt(&f, "CT_MANIFEST_ALLOW_LOCAL_PATH")))?;
+        let work_dir = PathBuf::from(req(
+            &f,
+            "CT_MANIFEST_WORK_DIR",
+            "the parent directory of per-activation bundle directories; this activation unpacks \
+             into <CT_MANIFEST_WORK_DIR>/<CT_MANIFEST_PROJECT_NAME>, which must not exist yet or \
+             must be empty",
+        )?);
         Ok(Self {
             manifest_location,
             allowlist,
@@ -660,17 +658,48 @@ impl ActivateCliConfig {
             protected_name_substrings: split_csv(
                 &opt(&f, "CT_MANIFEST_PROTECTED_NAMES").unwrap_or_default(),
             ),
-            work_dir: PathBuf::from(req(
-                &f,
-                "CT_MANIFEST_WORK_DIR",
-                "the parent directory of per-activation bundle directories; this activation unpacks \
-                 into <CT_MANIFEST_WORK_DIR>/<CT_MANIFEST_PROJECT_NAME>, which must not exist yet or \
-                 must be empty",
-            )?),
+            audit_log: controls::audit_path_from(&f, &work_dir),
+            work_dir,
             registry,
             require_binary_sandbox: installer_engine::require_binary_sandbox_from_env(&f),
+            strict,
+            approval,
+            principal: controls::principal_from(&f),
         })
     }
+}
+
+/// The publisher trust allowlist of a manifest command: exactly one of
+/// `CT_MANIFEST_TRUST_ALLOWLIST` (inline) or `CT_MANIFEST_TRUST_ALLOWLIST_FILE`, and not empty.
+pub(crate) fn allowlist_from(f: &impl Fn(&str) -> Option<String>) -> Result<TrustAllowlist, String> {
+    let inline = opt(f, "CT_MANIFEST_TRUST_ALLOWLIST");
+    let file = opt(f, "CT_MANIFEST_TRUST_ALLOWLIST_FILE");
+    // An empty allowlist trusts NOTHING (installer-engine's deliberate choice), so an absent
+    // one would reject every manifest with a confusing "publisher_not_on_trust_allowlist".
+    // Say what is actually missing instead. Both set is ambiguous about which one is in
+    // force -- for the one input that decides whether foreign code runs on this host, refuse
+    // to guess.
+    let allowlist = match (inline, file) {
+        (Some(_), Some(_)) => {
+            return Err("set exactly one of CT_MANIFEST_TRUST_ALLOWLIST or \
+                        CT_MANIFEST_TRUST_ALLOWLIST_FILE, not both"
+                .to_string())
+        }
+        (Some(csv), None) => TrustAllowlist::parse(&csv)?,
+        (None, Some(path)) => TrustAllowlist::load_file(std::path::Path::new(&path))?,
+        (None, None) => {
+            return Err("CT_MANIFEST_TRUST_ALLOWLIST (comma-separated 64-hex publisher \
+                        pubkeys) or CT_MANIFEST_TRUST_ALLOWLIST_FILE (one per line) required \
+                        -- activation trusts no publisher unless you name it explicitly"
+                .to_string())
+        }
+    };
+    if allowlist.is_empty() {
+        return Err("the configured publisher trust allowlist is empty -- it would reject \
+                    every manifest; name at least one 64-hex publisher pubkey"
+            .to_string());
+    }
+    Ok(allowlist)
 }
 
 /// File `run_activate` writes into the per-activation directory once `installer_engine::activate`
@@ -696,6 +725,97 @@ pub struct ActivationMarker {
     pub activated_at: u64,
     /// `CARGO_PKG_VERSION` of the ct-agent that wrote the marker.
     pub ct_agent_version: String,
+    /// The manifest's `expires_at` (ADR-0006, pattern 4: `manifest reconcile` checks it). `None`
+    /// in a marker written before ADR-0006.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    /// `compose`, `binary` or `wasm`: only a Compose activation leaves a service running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer_kind: Option<String>,
+    /// 64-hex sha256 of the bundle the directory was unpacked from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_sha256: Option<String>,
+}
+
+/// What the pre-execution gate learned about the verified manifest, for the marker.
+#[derive(Debug, Clone, Default)]
+struct GateSeen {
+    expires_at: Option<u64>,
+    installer_kind: Option<String>,
+    bundle_sha256: Option<String>,
+}
+
+/// The installer kind as the marker and the audit log spell it.
+pub(crate) fn kind_word(kind: InstallerKind) -> &'static str {
+    match kind {
+        InstallerKind::Compose => "compose",
+        InstallerKind::Binary => "binary",
+        InstallerKind::Wasm => "wasm",
+        InstallerKind::K8s => "k8s",
+    }
+}
+
+/// The pre-execution gate of `manifest activate` (ADR-0006): strict mode's word on unknown keys,
+/// the approval check and its consumption, then the audit record -- and only when that record is
+/// on disk may the activation run. The approval is consumed BEFORE the record, so the record never
+/// says `allow` for an approval that turned out to be spent; an approval consumed for a record
+/// that then fails to write stays spent (ADR-0006: consumed means consumed). A refusal is recorded
+/// too (best effort: the refusal stands whether or not its record could be written).
+#[allow(clippy::too_many_arguments)]
+fn pre_execution_gate(
+    pre: &installer_engine::PreExecution<'_>,
+    strict: bool,
+    approval: &ApprovalPolicy,
+    audit: &controls::AuditLog,
+    principal: &Principal,
+    approvals_dir: &Path,
+    now: u64,
+    seen: &std::sync::Mutex<GateSeen>,
+) -> Result<(), String> {
+    let m = pre.manifest;
+    let mut record = serde_json::json!({
+        "event": "manifest_activate",
+        "phase": "pre_execution",
+        "principal": principal.name,
+        "principal_source": principal.source,
+        "manifest_id": pre.manifest_id,
+        "manifest_name": m.name,
+        "manifest_version": m.version,
+        "installer_kind": kind_word(m.installer_kind),
+        "publisher_pubkey": pre.publisher_pubkey,
+        "bundle_sha256": pre.bundle_sha256,
+        "project_name": pre.project_name,
+        "approval_reasons": pre.approval_reasons,
+        "unknown_fields": pre.unknown_fields,
+        "ct_agent_version": env!("CARGO_PKG_VERSION"),
+    });
+    let decision = controls::strict_unknown_fields_refusal(strict, pre.unknown_fields)
+        .map_or(Ok(()), Err)
+        .and_then(|()| controls::check_approval(approval, &pre.approval_reasons, pre.manifest_id, &pre.bundle_sha256, now))
+        .and_then(|check| match &check.to_consume {
+            Some(a) => controls::consume_approval(approvals_dir, a, now).map(|()| check),
+            None => Ok(check),
+        });
+    let check = match decision {
+        Ok(check) => check,
+        Err(reason) => {
+            record["verdict"] = "deny".into();
+            record["reason"] = reason.clone().into();
+            if let Err(e) = audit.append(record, now) {
+                eprintln!("ct-agent manifest: the refusal could not be recorded: {e}");
+            }
+            return Err(reason);
+        }
+    };
+    record["verdict"] = "allow".into();
+    record["approval"] = check.record;
+    audit.append(record, now).map_err(|e| format!("audit record not written, activation refused: {e}"))?;
+    *seen.lock().unwrap_or_else(|p| p.into_inner()) = GateSeen {
+        expires_at: Some(m.expires_at),
+        installer_kind: Some(kind_word(m.installer_kind).to_string()),
+        bundle_sha256: Some(pre.bundle_sha256.clone()),
+    };
+    Ok(())
 }
 
 /// The product of [`run_activate`]: `installer-engine`'s own report plus the directory the bundle
@@ -845,6 +965,14 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
     let now = unix_now()?;
     let install_dir = prepare_activation_dir(&cfg.work_dir, &cfg.project_name)?;
     let registry = cfg.registry;
+    let audit = controls::AuditLog::new(cfg.audit_log.clone());
+    let principal = cfg.principal.clone();
+    let (strict, approval) = (cfg.strict, cfg.approval.clone());
+    let approvals_dir = cfg.work_dir.join(controls::APPROVALS_DIR);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(GateSeen::default()));
+    let gate_seen = seen.clone();
+    let gate_audit = audit.clone();
+    let gate_principal = principal.clone();
     let opts = ActivateOptions {
         manifest_location: cfg.manifest_location,
         allowlist: cfg.allowlist,
@@ -855,9 +983,39 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
         now,
         require_binary_sandbox: cfg.require_binary_sandbox,
     };
-    let report = tokio::task::spawn_blocking(move || installer_engine::activate(opts))
-        .await
-        .map_err(|e| format!("activation task failed: {e}"))?;
+    let project = opts.project_name.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        installer_engine::activate_gated(opts, &|pre| {
+            pre_execution_gate(pre, strict, &approval, &gate_audit, &gate_principal, &approvals_dir, now, &gate_seen)
+        })
+    })
+    .await
+    .map_err(|e| format!("activation task failed: {e}"))?;
+    // ADR-0006: the result goes to the audit log as well, whatever the verdict (a refusal before
+    // the gate has no pre-execution record, so this is its only one).
+    let mut result = serde_json::json!({
+        "event": "manifest_activate",
+        "phase": "result",
+        "status": report_status_str(&report),
+        "principal": principal.name,
+        "principal_source": principal.source,
+        "project_name": project,
+    });
+    match &report {
+        InstallReport::Rejected { reason, manifest_id } => {
+            result["reason"] = reason.clone().into();
+            result["manifest_id"] = manifest_id.clone().into();
+        }
+        InstallReport::Failed { manifest_id, step, detail, .. } => {
+            result["manifest_id"] = manifest_id.clone().into();
+            result["step"] = step.clone().into();
+            result["detail"] = detail.chars().take(500).collect::<String>().into();
+        }
+        InstallReport::Ok { manifest_id, .. } => result["manifest_id"] = manifest_id.clone().into(),
+    }
+    if let Err(e) = audit.append(result, unix_now().unwrap_or(now)) {
+        eprintln!("warning: the activation's result could not be recorded in the audit log: {e}");
+    }
     // ct-agent#178: one structured line per activation, whatever its verdict.
     crate::events::emit(
         crate::events::MANIFEST_INSTALL,
@@ -870,12 +1028,16 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
     // that cannot be written is a failed activation, even though the service itself is up -- the
     // operator gets the path and the reason, and decides.
     if let InstallReport::Ok { manifest_id, publisher_pubkey, project_name, .. } = &report {
+        let seen = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let marker = ActivationMarker {
             manifest_id: manifest_id.clone(),
             publisher_pubkey: publisher_pubkey.clone(),
             project_name: project_name.clone(),
             activated_at: unix_now().unwrap_or(now),
             ct_agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            expires_at: seen.expires_at,
+            installer_kind: seen.installer_kind,
+            bundle_sha256: seen.bundle_sha256,
         };
         write_activation_marker(&install_dir, &marker).map_err(|e| {
             format!(
@@ -997,6 +1159,12 @@ pub fn plan_exit_code(plan: &Plan) -> i32 {
 /// the rest of it. The `reason` wording matches the engine's `InstallReport::Rejected` reasons.
 pub fn pre_activation_refusals(allowlist: &TrustAllowlist, manifest: &ServiceManifest, now: u64) -> Vec<String> {
     let mut refusals = Vec::new();
+    let unsupported = manifest.unsupported_requirements();
+    if !unsupported.is_empty() {
+        refusals.push(format!(
+            "unsupported_requirements: {unsupported:?} -- the manifest was written for a newer build; update ct-agent"
+        ));
+    }
     if !manifest.is_valid(now) {
         refusals.push(
             "manifest_invalid_or_expired: the signature does not verify or the manifest has expired".to_string(),
@@ -1066,8 +1234,9 @@ pub fn build_plan_options(target: &PlanTarget<'_>, manifest: &ServiceManifest, c
 /// only thing that runs is the sandbox backend probe for a Binary manifest.
 pub fn run_plan_blocking(cfg: PlanCliConfig) -> Result<Planned, String> {
     let now = unix_now()?;
-    let manifest = installer_engine::fetch::fetch_manifest(&cfg.activate.manifest_location)
-        .map_err(|e| format!("fetch manifest: {e}"))?;
+    let (manifest, unknown_fields) =
+        installer_engine::fetch::fetch_manifest_with_unknown_fields(&cfg.activate.manifest_location)
+            .map_err(|e| format!("fetch manifest: {e}"))?;
     let compose_yaml = cfg
         .compose_file
         .as_ref()
@@ -1076,16 +1245,39 @@ pub fn run_plan_blocking(cfg: PlanCliConfig) -> Result<Planned, String> {
         })
         .transpose()?;
     let target = plan_target_for(&cfg.activate)?;
-    Ok(plan_for_manifest(target, &manifest, compose_yaml, now))
+    // ADR-0006: what the pre-execution gate would refuse, so the plan names it too. The approval
+    // is checked, never consumed.
+    let mut extra = Vec::new();
+    if let Some(r) = controls::strict_unknown_fields_refusal(cfg.activate.strict, &unknown_fields) {
+        extra.push(r);
+    }
+    let reasons = installer_engine::approval_reasons(&manifest, target.require_binary_sandbox);
+    let bundle = hex_encode(&manifest.bundle.sha256);
+    if let Err(e) = controls::check_approval(&cfg.activate.approval, &reasons, &hex_encode(&manifest.manifest_id), &bundle, now) {
+        extra.push(format!("approval: {e}"));
+    }
+    Ok(plan_for_manifest_with(target, &manifest, compose_yaml, now, extra))
 }
 
 /// [`run_plan_blocking`] minus the fetch: the plan for an already-held manifest at `target`, the
 /// pre-activation refusals first, one `manifest_plan` event emitted. Shared with
 /// `harness run --plan`, which holds the manifest it verified for its bundle.
 pub fn plan_for_manifest(target: PlanTarget<'_>, manifest: &ServiceManifest, compose_yaml: Option<String>, now: u64) -> Planned {
+    plan_for_manifest_with(target, manifest, compose_yaml, now, Vec::new())
+}
+
+/// [`plan_for_manifest`] with `extra` refusals appended after the pre-activation ones.
+pub fn plan_for_manifest_with(
+    target: PlanTarget<'_>,
+    manifest: &ServiceManifest,
+    compose_yaml: Option<String>,
+    now: u64,
+    extra: Vec<String>,
+) -> Planned {
     let opts = build_plan_options(&target, manifest, compose_yaml);
     let mut plan = installer_engine::plan(opts);
-    let pre = pre_activation_refusals(target.allowlist, manifest, now);
+    let mut pre = pre_activation_refusals(target.allowlist, manifest, now);
+    pre.extend(extra);
     if !pre.is_empty() {
         plan.refusals.splice(0..0, pre);
     }
@@ -1095,6 +1287,63 @@ pub fn plan_for_manifest(target: PlanTarget<'_>, manifest: &ServiceManifest, com
         serde_json::json!({ "would_refuse": plan.would_refuse(), "backend": plan.backend }),
     );
     Planned { plan, install_dir: target.install_dir, manifest_id: hex_encode(&manifest.manifest_id) }
+}
+
+/// `ct-agent manifest approve` (ADR-0006, pattern 2): fetch and verify the manifest at
+/// `CT_MANIFEST_URL`, then sign an approval of exactly its `manifest_id` and bundle sha256 with
+/// `CT_MANIFEST_APPROVER_KEY`, usable once until `CT_MANIFEST_APPROVAL_VALID_SECS` from now (at
+/// most a week, and never past the manifest's own expiry). Returns the approval JSON; what is
+/// approved goes to stderr for the approver to read.
+pub fn run_approve_blocking(f: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    use rand::RngCore;
+    let strict = controls::check_strict_env(&f, false)?;
+    let location = req(
+        &f,
+        "CT_MANIFEST_URL",
+        "the manifest to approve: https://, or a local path with CT_MANIFEST_ALLOW_LOCAL_PATH=1",
+    )?;
+    require_manifest_location(&location, flag_set(opt(&f, "CT_MANIFEST_ALLOW_LOCAL_PATH")))?;
+    let key = req(&f, controls::APPROVER_KEY_ENV, "64 hex; the approver's ed25519 PRIVATE key")?;
+    let key = SigningKey::from_bytes(
+        &hex32(&key).ok_or_else(|| format!("{} must be exactly 64 ASCII hex characters", controls::APPROVER_KEY_ENV))?,
+    );
+    let secs = req_u64(&f, controls::APPROVAL_VALID_SECS_ENV, "how long the approval stays usable, in seconds")?;
+    if secs == 0 || secs > controls::MAX_APPROVAL_VALID_SECS {
+        return Err(format!(
+            "{} must be 1 to {} (a week)",
+            controls::APPROVAL_VALID_SECS_ENV,
+            controls::MAX_APPROVAL_VALID_SECS
+        ));
+    }
+    let now = unix_now()?;
+    let (manifest, unknown) = installer_engine::fetch::fetch_manifest_with_unknown_fields(&location)
+        .map_err(|e| format!("fetch manifest: {e}"))?;
+    let unsupported = manifest.unsupported_requirements();
+    if !unsupported.is_empty() {
+        return Err(format!("refusing to approve: the manifest requires {unsupported:?}, which this build does not support"));
+    }
+    if !manifest.is_valid(now) {
+        return Err("refusing to approve: the manifest's signature does not verify or it has expired".to_string());
+    }
+    if let Some(r) = controls::strict_unknown_fields_refusal(strict, &unknown) {
+        return Err(r);
+    }
+    let mut id = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut id);
+    let expires_at = now.saturating_add(secs).min(manifest.expires_at);
+    let approval = controls::sign_approval(&key, id, &manifest.manifest_id, &manifest.bundle.sha256, expires_at);
+    let reasons = installer_engine::approval_reasons(&manifest, installer_engine::require_binary_sandbox_from_env(&f));
+    eprintln!(
+        "approving manifest {} '{}' {} ({}) from publisher {}, bundle {}, once, until {expires_at}; reasons: {}",
+        approval.manifest_id,
+        manifest.name,
+        manifest.version,
+        kind_word(manifest.installer_kind),
+        hex_encode(&manifest.publisher_pubkey),
+        approval.bundle_sha256,
+        if reasons.is_empty() { "none".to_string() } else { reasons.join(", ") },
+    );
+    serde_json::to_string_pretty(&approval).map_err(|e| format!("serialize approval: {e}"))
 }
 
 /// `ct-agent manifest plan`. Blocking HTTP and the backend probe go on the blocking pool, same as
@@ -1510,6 +1759,9 @@ mod tests {
             project_name: "proj".to_string(),
             activated_at: 1_000,
             ct_agent_version: "0.0.0".to_string(),
+            expires_at: None,
+            installer_kind: None,
+            bundle_sha256: None,
         };
         write_activation_marker(&install_dir, &marker).unwrap();
         std::fs::write(install_dir.join("docker-compose.yml"), "services: {}").unwrap();
@@ -1556,6 +1808,9 @@ mod tests {
             project_name: "proj".to_string(),
             activated_at: 1_700_000_000,
             ct_agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            expires_at: None,
+            installer_kind: None,
+            bundle_sha256: None,
         };
         write_activation_marker(tmp.path(), &marker).unwrap();
         assert!(tmp.path().join(ACTIVATION_MARKER_FILE).is_file());
