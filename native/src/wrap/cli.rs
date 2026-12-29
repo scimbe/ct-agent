@@ -217,6 +217,11 @@ EXIT CODES:
 
 type Outcome = Result<(), (i32, String)>;
 
+/// `ct-agent channel open|join|call|tools` and `ct-agent mcp`: the first channel, with one
+/// command per side, on this plane.
+mod first;
+pub use first::command as first_channel_command;
+
 fn usage(msg: impl Into<String>) -> (i32, String) {
     (EXIT_USAGE, msg.into())
 }
@@ -1086,6 +1091,9 @@ async fn serve_expose(name: &str, observe: bool, first_invite: Option<&str>, dra
 
 /// The service a one-command `expose` names: `PORT` (on this host) or `HOST:PORT`.
 fn quick_target(arg: &str) -> Option<(String, u16)> {
+    if arg == super::policy::BUILTIN_MCP {
+        return Some((arg.to_string(), 0));
+    }
     if let Ok(port) = arg.parse::<u16>() {
         return (port != 0).then(|| (format!("127.0.0.1:{port}"), port));
     }
@@ -1138,6 +1146,9 @@ async fn expose_quick(args: &[String]) -> Outcome {
                     init.extend([format!("--{key}"), v.clone()]);
                 }
             }
+        } else if target == super::policy::BUILTIN_MCP {
+            // Members ask for the tools by the service's fixed name, whatever the channel's.
+            init.extend(["--service".into(), format!("{}={target}", super::mcp::SERVICE)]);
         } else {
             init.extend(["--service".into(), format!("{name}={target}")]);
         }
@@ -1512,6 +1523,11 @@ pub(crate) async fn redeem(join: &mut JoinState, plane: &PlaneClient) -> Result<
 }
 
 async fn wrap_join(args: &[String]) -> Outcome {
+    join_with_code(args, |name| format!("start with: ct-agent wrap run {name}")).await
+}
+
+/// Join with an invite code; `next` says what to run once the channel is joined.
+async fn join_with_code(args: &[String], next: impl Fn(&str) -> String) -> Outcome {
     let args = Args::parse(args, &[], &["name", "fingerprint"])?;
     let code_text = args.positional.first().ok_or_else(|| usage("wrap join <invite-code>"))?;
     let code = InviteCode::parse(code_text.trim()).map_err(|e| usage(format!("invite code: {e}")))?;
@@ -1534,7 +1550,7 @@ async fn wrap_join(args: &[String]) -> Outcome {
                 println!("compare this fingerprint with the one the provider shows (`ct-agent expose show`): {fingerprint}");
             }
             list_services(&join);
-            println!("start with: ct-agent wrap run {name}");
+            println!("{}", next(&name));
             Ok(())
         }
         Ok(false) => {
@@ -1594,6 +1610,11 @@ async fn wrap_quick(args: &[String]) -> Outcome {
 fn list_services(join: &JoinState) {
     if let Some(manifest) = join.stored_manifest() {
         for s in &manifest.body.services {
+            if s.name == super::mcp::SERVICE && s.port == 0 && s.proto == ServiceProto::Tcp {
+                // The built-in tools: reached from inside `ct-agent mcp`, never on a port.
+                println!("service      {} (the channel's MCP tools, no local port)", s.name);
+                continue;
+            }
             println!("service      {} ({}) at 127.0.0.1:{}", s.name, if s.proto == ServiceProto::Udp { "udp" } else { "tcp" }, s.port);
         }
     }

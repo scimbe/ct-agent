@@ -16,6 +16,7 @@ pub mod cli;
 pub mod fwd;
 pub mod fwd_wire;
 pub mod ingress;
+pub mod mcp;
 pub mod plane;
 pub mod policy;
 pub mod release;
@@ -96,8 +97,10 @@ mod isolation {
             match name.as_str() {
                 // The declaration.
                 "lib.rs" => assert_eq!(text.matches("pub mod wrap;").count(), 1),
-                // The dispatch of the three commands, and nothing else.
-                "main.rs" => assert_eq!(text.matches("ct_agent::wrap::").count(), 3, "main.rs reaches ct-wrap only through the command dispatch"),
+                // The dispatch of the commands, and nothing else: `expose`, `wrap`,
+                // `release-manifest`, and the first channel (`channel open|join|call|tools`
+                // and `mcp`), which is a channel of this plane with a built-in service.
+                "main.rs" => assert_eq!(text.matches("ct_agent::wrap::").count(), 4, "main.rs reaches ct-wrap only through the command dispatch"),
                 _ => assert_eq!(uses, 0, "{name} refers to the ct-wrap module"),
             }
             if name != "lib.rs" && name != "main.rs" {

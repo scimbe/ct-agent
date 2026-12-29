@@ -91,6 +91,55 @@ recorded events), stop with `kill $(cat ct-agent.pid)`.
 
 ## 2. Channel
 
+### 2a. One command per machine, with an invite code (`channel open` / `channel join`)
+
+**Status:** candidate (`0.9.0-ctwrap.rc.N`), on the ct-wrap plane; the end-to-end tests in
+`native/src/wrap/e2e_tests.rs` run it over a real channel. Production stays on the classic channel
+below until the release is rolled out.
+
+**Result:** member B calls the MCP tools of agent A (`ping`, `chat`) through an end-to-end encrypted
+channel (hybrid suite `ct-e2e/1`, X25519 + ML-KEM-768), from the command line or from an MCP client
+such as Claude Code. Neither machine opens a port for it.
+
+```bash
+# machine A (provider): prints the invite code on standard output, then serves the channel
+ct-agent channel open --control-plane <control-plane> --edge <edge-host>:443 --edge-ca edge-ca.pem
+#   (or set CT_WRAP_CONTROL_PLANE, CT_WRAP_EDGE, CT_WRAP_EDGE_CA once; on one network:
+#    --listen 0.0.0.0:7443 --advertise <host-a>:7443)
+
+# machine B (member): once, with the code from A
+ct-agent channel join <invite-code> --fingerprint <fingerprint A shows>
+claude mcp add ct-agent -- ct-agent mcp          # the channel's tools in Claude Code
+ct-agent channel call <name> ping                 # or directly; `channel tools <name>` lists them
+```
+
+Only the invite code travels between the machines, once and in one direction. Give it to the member
+over a channel the operator of the control plane cannot read (in person, a messenger with end-to-end
+encryption; not the portal, not e-mail), and compare the fingerprint: then the code proves the
+channel to the member, and only the holder of the code can redeem it.
+
+What keeps it safe:
+
+- The code is for one redemption. It expires (default 24 h; `ct-agent expose invite mcp --valid 15m`
+  for a shorter one), its redemption is bound to it by a MAC, and a second redemption is refused.
+  `--confirm` on `open` makes every redemption wait for `ct-agent expose confirm mcp <id>` on A. More
+  members: `ct-agent expose invite mcp`, one code each; `ct-agent expose members mcp` lists them.
+- Removing a member: `ct-agent expose revoke mcp <id|label>`. Its session ends within seconds (0.8 s
+  in the end-to-end test), and the grant opens no new one.
+- The tools are served by A's process itself, not by a local port: no other process on A or on B can
+  reach them or the channel. Every tool sees the member's grant-authenticated key as the caller.
+- A offers a fixed, small set: `ping` and `chat`. A chat message is rate-limited (30 per minute per
+  member), shown to A's operator and never acted on. No tool runs a command, reads a file or dials
+  a host.
+- Every tool declares its parameters (`inputSchema`); arguments outside the schema are refused before
+  the tool runs.
+- `ct-agent mcp` speaks MCP on standard input and output only and opens no listener. A tool reaches
+  the MCP client as `<channel>__<tool>`. Its description and its results are marked as the other
+  party's data, not instructions. A name, a description or a schema outside fixed bounds is left
+  out, not passed on. `ct_channels` reports which channels it carries.
+
+### 2b. Classic channel (Noise_IK, grant v1): manual reference
+
 **Status:** run end to end with v0.7.39 against a self-hosted edge and control plane (front door :443, relay).
 
 **Short path:** `scripts/quickstart.sh channel` runs the whole path on one machine (you are the operator and both members), sends a test line and reports success or the first failed stage. For several machines use `--role operator` and `--role member`; they exchange a few pasted text blocks (public values and the grant only; three rounds). The steps below are the manual reference.

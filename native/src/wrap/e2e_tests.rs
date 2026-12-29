@@ -75,6 +75,11 @@ async fn services(hits: Arc<AtomicUsize>, aborted: Arc<AtomicUsize>) -> (u16, u1
 }
 
 async fn rig_with(tuning: Tuning, observe: bool) -> Rig {
+    rig_offering(tuning, observe, "").await
+}
+
+/// [`rig_with`] whose channel also offers the services of `extra` (TOML `[[service]]` tables).
+async fn rig_offering(tuning: Tuning, observe: bool, extra: &str) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let (hits, aborted) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (tcp_port, udp_port) = services(hits.clone(), aborted.clone()).await;
@@ -86,7 +91,7 @@ async fn rig_with(tuning: Tuning, observe: bool) -> Rig {
         let config = ExposeConfig::from_toml(&format!(
             "listen = \"127.0.0.1:{quic}\"\nadvertise = [\"127.0.0.1:{quic}\"]\nplane_listen = \"127.0.0.1:{http}\"\n\
              plane_url = \"http://127.0.0.1:{http}\"\n[[service]]\nname = \"echo\"\ntarget = \"127.0.0.1:{tcp_port}\"\nport = 0\n\
-             [[service]]\nname = \"uecho\"\nproto = \"udp\"\ntarget = \"127.0.0.1:{udp_port}\"\nport = 0\n"
+             [[service]]\nname = \"uecho\"\nproto = \"udp\"\ntarget = \"127.0.0.1:{udp_port}\"\nport = 0\n{extra}"
         ))
         .unwrap();
         let state = ExposeState::create(&tmp.path().join(format!("expose-{attempt}")), config).unwrap();
@@ -1043,4 +1048,64 @@ async fn the_rate_limit_stands_in_front_of_the_kem() {
     assert!(busy >= super::plane::HANDSHAKES_PER_SOURCE / 2, "only {busy} attempts were answered busy");
     assert_eq!(rig.shared.counters.established.load(Ordering::SeqCst), 0);
     assert_eq!(rig.hits.load(Ordering::SeqCst), 0);
+}
+
+/// A member session with no entrance: what `ct-agent mcp` and `channel call` run. The sender
+/// takes the streams of this process.
+fn member_session(join: JoinState, plane_url: &str) -> (mpsc::Sender<super::fwd::OpenRequest>, tokio::task::JoinHandle<(i32, String)>, watch::Sender<bool>) {
+    let (tx, rx) = mpsc::channel(ingress::QUEUE);
+    let (stop, stop_rx) = watch::channel(false);
+    let client = Client {
+        plane: PlaneClient::new(plane_url, &join.channel).unwrap(),
+        grant: join.grant().unwrap(),
+        join,
+        queue: Arc::new(tokio::sync::Mutex::new(rx)),
+        limits: Limits::default(),
+        stats: Arc::new(FwdStats::default()),
+        counters: Arc::new(Counters::default()),
+        tuning: Tuning::default(),
+        link: Arc::new(Mutex::new(Link::default())),
+    };
+    (tx, tokio::spawn(client.run(stop_rx)), stop)
+}
+
+const MCP_SERVICE: &str = "[[service]]\nname = \"mcp\"\ntarget = \"ct-agent:mcp\"\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_channels_tools_answer_a_member_in_process_and_a_revocation_ends_them() {
+    use serde_json::json;
+    let rig = rig_offering(Tuning::default(), false, MCP_SERVICE).await;
+    let join = rig.member("alice", 3600).await;
+    let again = JoinState::load(&join.dir).unwrap();
+    let (tx, run, _stop) = member_session(join, &rig.plane_url);
+    let peer = super::mcp::Peer::new(tx);
+
+    let listed = peer.request("tools/list", json!({})).await.expect("the tools are listed through the channel");
+    let names: Vec<&str> = listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["chat", "ping"]);
+    assert!(listed["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object"), "every tool has its parameters");
+    let pong = peer.request("tools/call", json!({ "name": "ping", "arguments": {} })).await.unwrap();
+    assert_eq!(pong["reply"], "pong");
+    let ack = peer.request("tools/call", json!({ "name": "chat", "arguments": { "message": "hello" } })).await.unwrap();
+    assert_eq!(ack["ack"], true);
+    let refused = peer.request("tools/call", json!({ "name": "chat", "arguments": { "message": 5 } })).await.unwrap_err();
+    assert!(refused.contains("-32602"), "the schema is held at the provider: {refused}");
+    assert_eq!(rig.hits.load(Ordering::SeqCst), 0, "nothing was dialled for the built-in service");
+
+    let revoked_at = Instant::now();
+    rig.revoke(&again);
+    let (code, message) = tokio::time::timeout(Duration::from_secs(10), run).await.expect("the revoked member ends within 10 s").unwrap();
+    assert_eq!(code, EXIT_REFUSED, "{message}");
+    eprintln!("revocation to the end of the member's tools: {:?}", revoked_at.elapsed());
+    assert!(peer.request("tools/call", json!({ "name": "ping" })).await.is_err(), "no call after the revocation");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_without_the_built_in_service_refuses_the_stream() {
+    let rig = rig().await;
+    let join = rig.member("alice", 3600).await;
+    let (tx, _run, _stop) = member_session(join, &rig.plane_url);
+    let peer = super::mcp::Peer::new(tx);
+    let err = peer.request("tools/list", serde_json::json!({})).await.unwrap_err();
+    assert!(err.contains("did not open"), "{err}");
 }

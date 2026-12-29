@@ -44,7 +44,7 @@ fn rig(targets: Vec<ServiceTarget>, limits: Limits) -> Rig {
         cut_wrap_rx,
         None,
     );
-    let (mut b, g2) = spawn_acceptor(Arc::new(map), "member-under-test", limits, expose.clone(), stop_rx, cut_expose_rx, None);
+    let (mut b, g2) = spawn_acceptor(Arc::new(map), &[0x11; 32], limits, expose.clone(), stop_rx, cut_expose_rx, None);
     let g3 = TaskGuard::spawn(async move {
         let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
     });
@@ -431,7 +431,7 @@ fn renewal_pair(wrap_renews: bool, expose_renews: bool) -> (Option<RenewalPort>,
         link_a,
     );
     let map = Map(HashMap::new(), TargetPolicy::default());
-    let (mut b, g2) = spawn_acceptor(Arc::new(map), "member-under-test", Limits::default(), Arc::new(FwdStats::default()), stop_rx, cut_b_rx, link_b);
+    let (mut b, g2) = spawn_acceptor(Arc::new(map), &[0x11; 32], Limits::default(), Arc::new(FwdStats::default()), stop_rx, cut_b_rx, link_b);
     let g3 = TaskGuard::spawn(async move {
         let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
     });

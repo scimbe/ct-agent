@@ -62,6 +62,11 @@ USAGE:
                                  channel (hybrid suite ct-e2e/1); see `ct-agent expose --help`
     ct-agent wrap <cmd>         Reach the services of such a channel on local ports; see
                                  `ct-agent wrap --help`
+    ct-agent channel open       Open a channel of this agent's MCP tools and print an invite
+                                 code; the member runs `ct-agent channel join <code>`
+                                 (`ct-agent channel open --help`)
+    ct-agent mcp                MCP server on stdin/stdout with the tools of the joined
+                                 channels: `claude mcp add ct-agent -- ct-agent mcp`
     ct-agent status             Show a running agent's live status (needs CT_AGENT_METRICS_LISTEN
                                  set to the same value the agent serves on), else the last 20
                                  recorded events from the state dir's events.jsonl ring (see below)
@@ -596,6 +601,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Some("expose") => Some(ct_agent::wrap::cli::expose_command(&argv[1..]).await),
             Some("wrap") => Some(ct_agent::wrap::cli::wrap_command(&argv[1..]).await),
             Some("release-manifest") => Some(ct_agent::wrap::release::command(&argv[1..])),
+            // The first channel with one command per side (`channel open|join|call|tools`) and
+            // its tools in an MCP client (`mcp`); every other `channel` subcommand falls through.
+            Some("channel" | "mcp") => ct_agent::wrap::cli::first_channel_command(&argv).await,
             _ => None,
         };
         if let Some(code) = code {

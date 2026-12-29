@@ -204,6 +204,13 @@ pub trait Resolver: Send + Sync + 'static {
     fn resolve(&self, service: &str, proto: Proto) -> Result<ServiceTarget, (ResetCode, String)>;
     /// The policy every dial is checked against.
     fn policy(&self) -> TargetPolicy;
+    /// The stream of a built-in service of this process ([`ServiceTarget::is_builtin`]) for the
+    /// member whose grant-authenticated holder key is `holder`: the member's bytes go to it in
+    /// place of a dialled socket, and no port is opened for it. `None`: this side offers no such
+    /// service, and the stream is refused.
+    fn local(&self, _target: &ServiceTarget, _holder: &[u8; 32]) -> Option<DuplexStream> {
+        None
+    }
 }
 
 /// What an entrance hands the initiating engine.
@@ -218,6 +225,15 @@ pub enum OpenRequest {
         on_accept: Vec<u8>,
         /// Written to the connection if the peer refused.
         on_refuse: Vec<u8>,
+    },
+    /// One stream of this process for `service` (`ct-agent mcp`, `channel call`): no local
+    /// socket, so no other local process can use it. A refused stream is dropped (its reader
+    /// sees the end of the stream).
+    Local {
+        /// Service name.
+        service: String,
+        /// This process's end of the stream.
+        stream: DuplexStream,
     },
     /// One UDP flow (one local source address) for `service`.
     Udp {
@@ -352,6 +368,23 @@ fn reset_on_drop(socket: &TcpStream) {
     let _ = socket2::SockRef::from(socket).set_linger(Some(Duration::ZERO));
 }
 
+/// The local end of a stream: a socket, or a stream of this process.
+trait LocalEnd: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+    /// Make dropping it an abort rather than an orderly close, where the end has the notion.
+    fn abort_on_drop(&self);
+}
+
+impl LocalEnd for TcpStream {
+    fn abort_on_drop(&self) {
+        reset_on_drop(self);
+    }
+}
+
+impl LocalEnd for DuplexStream {
+    /// A stream of this process ends when it is dropped; its reader sees the end.
+    fn abort_on_drop(&self) {}
+}
+
 /// A short, stable word for an I/O error. The full text may name local paths or addresses and
 /// stays on this side.
 fn io_word(e: &io::Error) -> &'static str {
@@ -369,7 +402,7 @@ fn io_word(e: &io::Error) -> &'static str {
 
 /// Pump one TCP connection against its stream until both directions ended or one failed.
 /// Returns how it ended and the bytes moved (to the peer, from the peer).
-async fn pump_tcp(ctx: &StreamCtx, mut socket: TcpStream, in_rx: &mut mpsc::UnboundedReceiver<In>) -> (End, u64, u64) {
+async fn pump_tcp<S: LocalEnd>(ctx: &StreamCtx, mut socket: S, in_rx: &mut mpsc::UnboundedReceiver<In>) -> (End, u64, u64) {
     let started = Instant::now();
     let last_activity = AtomicU64::new(0);
     let touch = || last_activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -379,7 +412,7 @@ async fn pump_tcp(ctx: &StreamCtx, mut socket: TcpStream, in_rx: &mut mpsc::Unbo
     let fin_notify = Notify::new();
 
     let end = {
-        let (mut rd, mut wr) = socket.split();
+        let (mut rd, mut wr) = tokio::io::split(&mut socket);
         let up = async {
             let mut buf = vec![0u8; CHUNK];
             loop {
@@ -478,9 +511,9 @@ async fn pump_tcp(ctx: &StreamCtx, mut socket: TcpStream, in_rx: &mut mpsc::Unbo
         End::Clean => {}
         End::Local(code, detail) => {
             ctx.reset(*code, detail);
-            reset_on_drop(&socket);
+            socket.abort_on_drop();
         }
-        End::PeerReset(..) | End::SessionGone => reset_on_drop(&socket),
+        End::PeerReset(..) | End::SessionGone => socket.abort_on_drop(),
     }
     (end, sent.load(Ordering::Relaxed), received.load(Ordering::Relaxed))
 }
@@ -629,6 +662,23 @@ async fn initiator_tcp(
     let _ = pump_tcp(&ctx, socket, &mut in_rx).await;
 }
 
+/// The initiating side of one stream of this process ([`OpenRequest::Local`]).
+async fn initiator_local(ctx: StreamCtx, service: String, stream: DuplexStream, mut in_rx: mpsc::UnboundedReceiver<In>) {
+    if let Err(end) = await_accept(&ctx, &mut in_rx).await {
+        if let End::Local(code, detail) = &end {
+            ctx.reset(*code, detail);
+        }
+        ctx.stats.streams_refused.fetch_add(1, Ordering::Relaxed);
+        let code = match &end {
+            End::PeerReset(code, _) | End::Local(code, _) => code.label(),
+            _ => "session-ended",
+        };
+        eprintln!("ct-agent wrap: {service}: the peer did not open the stream ({code})");
+        return;
+    }
+    let _ = pump_tcp(&ctx, stream, &mut in_rx).await;
+}
+
 /// The initiating side of one UDP flow.
 async fn initiator_udp(
     ctx: StreamCtx,
@@ -680,6 +730,7 @@ async fn acceptor_stream(
     service: String,
     resolver: Arc<dyn Resolver>,
     member: Arc<str>,
+    holder: [u8; 32],
     mut in_rx: mpsc::UnboundedReceiver<In>,
 ) {
     let audit = Audit { member, service: service.clone(), proto, started: Instant::now() };
@@ -692,6 +743,20 @@ async fn acceptor_stream(
             return;
         }
     };
+    if target.is_builtin() {
+        // A service of this process: handed the stream, never dialled. A built-in target that
+        // this side does not serve is refused, never looked up as a host name.
+        let Some(stream) = (proto == Proto::Tcp).then(|| resolver.local(&target, &holder)).flatten() else {
+            ctx.stats.streams_refused.fetch_add(1, Ordering::Relaxed);
+            ctx.reset(ResetCode::Refused, "the service is not offered here");
+            audit.close(ResetCode::Refused.label(), 0, 0);
+            return;
+        };
+        let _ = ctx.ctrl_tx.send(Frame::Accept { id: ctx.id });
+        let (end, to_member, from_member) = pump_tcp(&ctx, stream, &mut in_rx).await;
+        audit.close(end.label(), to_member, from_member);
+        return;
+    }
     let policy = resolver.policy();
     match proto {
         Proto::Tcp => {
@@ -732,7 +797,7 @@ async fn acceptor_stream(
 /// Which side an engine is.
 enum Role {
     Initiate { queue: OpenQueue },
-    Accept { resolver: Arc<dyn Resolver>, member: Arc<str> },
+    Accept { resolver: Arc<dyn Resolver>, member: Arc<str>, holder: [u8; 32] },
 }
 
 fn protocol(msg: impl Into<String>) -> io::Error {
@@ -918,7 +983,7 @@ async fn run_engine(
                     }
                     Frame::Pong { .. } => {}
                     Frame::Open { id, proto, service } => {
-                        let Role::Accept { resolver, member } = &role else {
+                        let Role::Accept { resolver, member, holder } = &role else {
                             break Err(protocol("the accepting side sent an OPEN"));
                         };
                         if id <= last_peer_id {
@@ -942,9 +1007,9 @@ async fn run_engine(
                         streams.insert(id, entry);
                         stats.streams_open.fetch_add(1, Ordering::Relaxed);
                         stats.streams_total.fetch_add(1, Ordering::Relaxed);
-                        let (resolver, member) = (resolver.clone(), member.clone());
+                        let (resolver, member, holder) = (resolver.clone(), member.clone(), *holder);
                         tasks.spawn(async move {
-                            acceptor_stream(ctx, proto, service, resolver, member, rx).await;
+                            acceptor_stream(ctx, proto, service, resolver, member, holder, rx).await;
                             id
                         });
                     }
@@ -1021,7 +1086,7 @@ async fn run_engine(
                     None => break Ok(()),
                 };
                 let (proto, service) = match &request {
-                    OpenRequest::Tcp { service, .. } => (Proto::Tcp, service.clone()),
+                    OpenRequest::Tcp { service, .. } | OpenRequest::Local { service, .. } => (Proto::Tcp, service.clone()),
                     OpenRequest::Udp { service, .. } => (Proto::Udp, service.clone()),
                 };
                 let open = Frame::Open { id, proto, service: service.clone() };
@@ -1046,6 +1111,12 @@ async fn run_engine(
                     OpenRequest::Tcp { service, socket, on_accept, on_refuse } => {
                         tasks.spawn(async move {
                             initiator_tcp(ctx, service, socket, on_accept, on_refuse, rx).await;
+                            id
+                        });
+                    }
+                    OpenRequest::Local { service, stream } => {
+                        tasks.spawn(async move {
+                            initiator_local(ctx, service, stream, rx).await;
                             id
                         });
                     }
@@ -1235,19 +1306,21 @@ pub fn spawn_initiator_handing_over(
     (session, guard, closed_rx)
 }
 
-/// Start the accepting engine of one session with the member `member` (a label for the audit
-/// record: the member's holder key). `cut` and `renewal` as in
+/// Start the accepting engine of one session with the member whose grant-authenticated holder
+/// key is `holder` (its first 8 bytes, hex, label the audit record; built-in services see all
+/// of it). `cut` and `renewal` as in
 /// [`spawn_initiator_handing_over`].
 pub fn spawn_acceptor(
     resolver: Arc<dyn Resolver>,
-    member: &str,
+    holder: &[u8; 32],
     limits: Limits,
     stats: Arc<FwdStats>,
     stop: watch::Receiver<bool>,
     cut: watch::Receiver<bool>,
     renewal: Option<RenewalLink>,
 ) -> (DuplexStream, TaskGuard<()>) {
-    spawn(Role::Accept { resolver, member: Arc::from(member) }, limits, stats, stop, cut, None, renewal)
+    let member: String = holder[..8].iter().map(|b| format!("{b:02x}")).collect();
+    spawn(Role::Accept { resolver, member: Arc::from(member), holder: *holder }, limits, stats, stop, cut, None, renewal)
 }
 
 #[cfg(test)]
