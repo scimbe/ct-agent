@@ -705,7 +705,7 @@ dependencies = [
 [[package]]
 name = "ct-client"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=5041c37115058ae4ce3a7872a74e32255c61993c#5041c37115058ae4ce3a7872a74e32255c61993c"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=351b338e26bb8623a06678f7425ae54c2583906d#351b338e26bb8623a06678f7425ae54c2583906d"
 dependencies = [
  "ct-common",
  "futures-util",
@@ -718,7 +718,7 @@ dependencies = [
 [[package]]
 name = "ct-common"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=5041c37115058ae4ce3a7872a74e32255c61993c#5041c37115058ae4ce3a7872a74e32255c61993c"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=351b338e26bb8623a06678f7425ae54c2583906d#351b338e26bb8623a06678f7425ae54c2583906d"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -741,7 +741,7 @@ dependencies = [
 [[package]]
 name = "ct-control-plane"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=5041c37115058ae4ce3a7872a74e32255c61993c#5041c37115058ae4ce3a7872a74e32255c61993c"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=351b338e26bb8623a06678f7425ae54c2583906d#351b338e26bb8623a06678f7425ae54c2583906d"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -771,7 +771,7 @@ dependencies = [
 [[package]]
 name = "ct-dns"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=5041c37115058ae4ce3a7872a74e32255c61993c#5041c37115058ae4ce3a7872a74e32255c61993c"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=351b338e26bb8623a06678f7425ae54c2583906d#351b338e26bb8623a06678f7425ae54c2583906d"
 dependencies = [
  "axum",
  "hickory-resolver 0.26.4",
@@ -784,7 +784,7 @@ dependencies = [
 [[package]]
 name = "ct-edge"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=5041c37115058ae4ce3a7872a74e32255c61993c#5041c37115058ae4ce3a7872a74e32255c61993c"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=351b338e26bb8623a06678f7425ae54c2583906d#351b338e26bb8623a06678f7425ae54c2583906d"
 dependencies = [
  "axum",
  "ct-common",
@@ -814,7 +814,7 @@ dependencies = [
 [[package]]
 name = "ct-topology"
 version = "0.0.0"
-source = "git+https://github.com/scimbe/CADS-Tunnel?rev=5041c37115058ae4ce3a7872a74e32255c61993c#5041c37115058ae4ce3a7872a74e32255c61993c"
+source = "git+https://github.com/scimbe/CADS-Tunnel?rev=351b338e26bb8623a06678f7425ae54c2583906d#351b338e26bb8623a06678f7425ae54c2583906d"
 dependencies = [
  "ct-common",
  "rand 0.8.8",
