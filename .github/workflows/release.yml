@@ -375,13 +375,6 @@ jobs:
       SIGNER_TAG: v0.9.0-ctwrap.rc.3
       SIGNER_SHA256: 8204a20d518034f783e45dc7ea9e7f932ae5f169e19729e70938acb2ec8fa60b
     steps:
-      - name: Collect the build legs' binaries (data to be hashed, never run)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: ct-agent-*
-          path: dist
-          merge-multiple: true
-
       - name: Check out the tagged commit (the pinned key and the independent verifier)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -390,6 +383,13 @@ jobs:
           sparse-checkout: |
             scripts
             native/release-keys
+
+      - name: Collect the build legs' binaries (data to be hashed, never run)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ct-agent-*
+          path: dist
+          merge-multiple: true
 
       - name: Does this build pin a hybrid release key?
         id: pinned
