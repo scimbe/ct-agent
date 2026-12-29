@@ -410,6 +410,11 @@ pub(crate) const JOIN_REFRESH_MIN_GAP: std::time::Duration = std::time::Duration
 /// is the address [`join_addr_refresh`] learned last, or `start` (resolved at process start)
 /// while there is none. Never blocks and never awaits -- safe on the admission path.
 pub(crate) fn join_addr_known(raw: &str, start: SocketAddr) -> SocketAddr {
+    super::superpeer_auto::route(join_addr_known_direct(raw, start))
+}
+
+/// [`join_addr_known`] without the superpeer route (ADR-0031): the edge's own address.
+fn join_addr_known_direct(raw: &str, start: SocketAddr) -> SocketAddr {
     use ct_common::sync::MutexExt;
     if let Ok(sa) = raw.parse::<SocketAddr>() {
         return sa;
