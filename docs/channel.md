@@ -849,7 +849,7 @@ concerns the direct-connect path `serve_direct`, not the forward.)
 
 | Variable | Meaning |
 |---|---|
-| `CT_CHANNEL_GRANT_RECHECK_SECS` | Re-check interval of a forward session (default 30, minimum 5) |
+| `CT_CHANNEL_GRANT_RECHECK_SECS` | Re-check interval of a forward session against a control plane that does not hold the answer (default 30, minimum 5). A control plane that holds it (`wait_secs`, up to 25 s) answers a revocation or removal the moment it is written, and the agent asks again at once; the interval then does not apply |
 | `CT_CHANNEL_GRANT_RECHECK_GRACE_SECS` | The grace for an answer that **cannot be read** (timeout, `5xx`, `405`, TLS error, garbage): the session ends when no valid answer has come for this long (default 90, at least one interval). It does not apply to a definite answer: `revoked` or `not-member` ends the session at once, `valid` resets the clock |
 
 ### When this member's own grant ends: exit status 77 ([#308])

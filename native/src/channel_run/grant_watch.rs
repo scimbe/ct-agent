@@ -45,6 +45,14 @@ const MIN_INTERVAL_SECS: u64 = 5;
 const DEFAULT_GRACE_SECS: u64 = 90;
 /// Bound on one status request, so a stalled control plane counts as unreadable.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the control plane is asked to hold a `valid` answer. A control plane that holds
+/// it answers `revoked`/`not-member` the moment the change is written; one that does not
+/// (older) answers at once and is asked again after the interval, as before. Under the 60 s
+/// read timeouts of the proxies in front of it.
+const HOLD_SECS: u64 = 25;
+/// The pause between two held questions, so a control plane that answers a hold early, again
+/// and again, is not asked in a tight loop.
+const HELD_GAP: Duration = Duration::from_millis(500);
 
 /// How often to ask, and how long an unreadable answer is tolerated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +138,12 @@ pub type StatusFuture<'a> = Pin<Box<dyn Future<Output = Result<GrantState, Statu
 /// Where the answers come from (the control plane in production, a script in tests).
 pub trait GrantStatusSource: Send + Sync {
     fn status(&self) -> StatusFuture<'_>;
+    /// Whether the last `valid` answer was held by the control plane until a change or the end
+    /// of its hold (a long poll): then the next question goes out at once, and a revocation is
+    /// seen the moment it is written, not at the next interval.
+    fn held(&self) -> bool {
+        false
+    }
 }
 
 /// The peer whose grant is watched, plus the source and timing: everything the gate needs to
@@ -191,11 +205,13 @@ pub struct CpStatusSource {
     channel: [u8; 32],
     peer: [u8; 32],
     digest: [u8; 32],
+    /// The last answer was a held `valid` (see [`GrantStatusSource::held`]).
+    held: std::sync::atomic::AtomicBool,
 }
 
 impl CpStatusSource {
     pub fn new(base: &str, holder: SigningKey, channel: [u8; 32], peer: [u8; 32], digest: [u8; 32]) -> Self {
-        Self { base: base.trim_end_matches('/').to_string(), holder, channel, peer, digest }
+        Self { base: base.trim_end_matches('/').to_string(), holder, channel, peer, digest, held: Default::default() }
     }
 
     async fn ask(&self) -> Result<GrantState, StatusError> {
@@ -208,17 +224,23 @@ impl CpStatusSource {
             "grant_digest": crate::codec::hex_encode(&self.digest),
             "ts": ts,
             "sig": crate::codec::hex_encode(&sig.to_bytes()),
+            "wait_secs": HOLD_SECS,
         });
+        self.held.store(false, std::sync::atomic::Ordering::Relaxed);
         let resp = crate::http::shared()
             .post(format!("{}/channel/grant-status", self.base))
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT + Duration::from_secs(HOLD_SECS))
             .json(&body)
             .send()
             .await
             .map_err(|e| StatusError::Unreadable(format!("request failed: {e}")))?;
         let code = resp.status().as_u16();
         let body = resp.text().await.map_err(|e| StatusError::Unreadable(format!("unreadable answer: {e}")))?;
-        remember_endpoint(&self.base, classify_answer(code, &body))
+        let verdict = remember_endpoint(&self.base, classify_answer(code, &body));
+        if matches!(verdict, Ok(GrantState::Valid)) && answer_was_held(&body) {
+            self.held.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        verdict
     }
 }
 
@@ -280,9 +302,21 @@ pub fn classify_answer(code: u16, body: &str) -> Result<GrantState, StatusError>
     }
 }
 
+/// Whether the control plane says it held the answer (`wait_secs` > 0 in the body). Pure.
+pub fn answer_was_held(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("wait_secs").and_then(serde_json::Value::as_u64))
+        .is_some_and(|n| n > 0)
+}
+
 impl GrantStatusSource for CpStatusSource {
     fn status(&self) -> StatusFuture<'_> {
         Box::pin(self.ask())
+    }
+
+    fn held(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -294,10 +328,12 @@ pub async fn watch_peer_grant(setup: WatchSetup, mut end: oneshot::Sender<GrantE
     let mut warned = false;
     let mut first = true;
     loop {
-        // The first question is asked at once; only the later ones wait out the interval.
+        // The first question is asked at once; only the later ones wait out the interval -- or,
+        // after an answer the control plane held, a short gap.
         if !std::mem::take(&mut first) {
+            let pause = if setup.source.held() { HELD_GAP } else { setup.config.interval };
             tokio::select! {
-                _ = tokio::time::sleep(setup.config.interval) => {}
+                _ = tokio::time::sleep(pause) => {}
                 _ = end.closed() => return,
             }
         }
@@ -415,6 +451,39 @@ mod tests {
             let next = self.0.lock().unwrap().pop_front();
             Box::pin(async move { next.unwrap_or(Err(StatusError::Unreadable("down".into()))) })
         }
+    }
+
+    /// A control plane that holds its `valid` answers (here: answers at once, as if the hold
+    /// had ended).
+    struct Held(Arc<Script>);
+    impl GrantStatusSource for Held {
+        fn status(&self) -> StatusFuture<'_> {
+            self.0.status()
+        }
+        fn held(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_held_answer_the_next_question_goes_out_at_once() {
+        let script = Script::new(vec![Ok(GrantState::Valid), Ok(GrantState::Valid), Ok(GrantState::Revoked)]);
+        let (tx, rx) = oneshot::channel();
+        let started = tokio::time::Instant::now();
+        let config = WatchConfig { interval: Duration::from_secs(30), grace: Duration::from_secs(90), require: false };
+        let h = tokio::spawn(watch_peer_grant(WatchSetup::new(Arc::new(Held(script)), config), tx));
+        let end = rx.await.unwrap();
+        let _ = h.await;
+        assert!(end.reason.contains("revoked"), "{}", end.reason);
+        assert!(started.elapsed() < Duration::from_secs(2), "two held answers and a revocation: {:?}, not two intervals", started.elapsed());
+    }
+
+    #[test]
+    fn a_held_answer_is_told_by_its_wait_field() {
+        assert!(answer_was_held(r#"{"state":"valid","checked_at":1,"wait_secs":25}"#));
+        assert!(!answer_was_held(r#"{"state":"valid","checked_at":1}"#), "an older control plane");
+        assert!(!answer_was_held(r#"{"state":"valid","wait_secs":0}"#));
+        assert!(!answer_was_held("garbage"));
     }
 
     fn setup(src: Arc<Script>) -> WatchSetup {
