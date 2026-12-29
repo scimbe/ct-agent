@@ -851,6 +851,7 @@ concerns the direct-connect path `serve_direct`, not the forward.)
 
 | Variable | Meaning |
 |---|---|
+| `CT_CHANNEL_DELIVERY_ACK` | Pipe mode only: `0` turns off the end-to-end delivery confirmation. With it (default), both pipe members end each direction with a byte count and confirm what they delivered; success and exit 0 mean the peer has every byte, and a tail lost on the way is an error (exit non-zero) instead of a silent short file. Negotiated in the handshake, so a peer without it runs the older session unchanged |
 | `CT_CHANNEL_DEAD_PEER_SECS` | Dead-peer bound of a forward session: unacknowledged data and no frame from the peer for this long ends the session, and the reconnect replaces it (default 5, 1 to 30) |
 | `CT_CHANNEL_GRANT_RECHECK_SECS` | Re-check interval of a forward session against a control plane that does not hold the answer (default 30, minimum 5). A control plane that holds it (`wait_secs`, up to 25 s) answers a revocation or removal the moment it is written, and the agent asks again at once; the interval then does not apply |
 | `CT_CHANNEL_GRANT_RECHECK_GRACE_SECS` | The grace for an answer that **cannot be read** (timeout, `5xx`, `405`, TLS error, garbage): the session ends when no valid answer has come for this long (default 90, at least one interval). It does not apply to a definite answer: `revoked` or `not-member` ends the session at once, `valid` resets the clock |

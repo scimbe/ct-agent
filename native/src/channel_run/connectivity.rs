@@ -887,6 +887,7 @@ pub(crate) struct VerifiedDirect {
     recv: quinn::RecvStream,
     session: snow::TransportState,
     suite: ChannelSuite,
+    caps: ct_common::delivery::SessionCaps,
     rekey: Option<crate::mesh_pq::RekeyLimits>,
 }
 
@@ -896,8 +897,8 @@ impl VerifiedDirect {
     where
         P: AsyncRead + AsyncWrite + Unpin,
     {
-        let Self { conn, send, recv, session, suite, rekey } = self;
-        let ran = run_handshaken_quic_session(session, suite, rekey, send, recv, peer_noise_public, local).await;
+        let Self { conn, send, recv, session, suite, caps, rekey } = self;
+        let ran = run_handshaken_quic_session(session, suite, caps, rekey, send, recv, peer_noise_public, local).await;
         drop(conn);
         ran.map_err(Into::into)
     }
@@ -975,7 +976,7 @@ async fn verify_direct_connection(
             open_channel_streams(&conn, ChannelRole::Accept, ct_common::channel_quic::DIRECT_STREAM_SETUP_TIMEOUT).await?;
         let pq = crate::mesh_pq::channel_pq(&peer_noise_public)?;
         let rekey = crate::mesh_pq::rekey_for(pq.as_ref());
-        let (session, suite) = handshake_channel_session(
+        let (session, suite, caps) = handshake_channel_session(
             &mut send,
             &mut recv,
             ChannelRole::Accept,
@@ -984,11 +985,11 @@ async fn verify_direct_connection(
             pq.as_ref(),
         )
         .await?;
-        Ok::<_, std::io::Error>((send, recv, session, suite, rekey))
+        Ok::<_, std::io::Error>((send, recv, session, suite, caps, rekey))
     })
     .await;
     match verified {
-        Ok(Ok((send, recv, session, suite, rekey))) => Some(VerifiedDirect { conn, send, recv, session, suite, rekey }),
+        Ok(Ok((send, recv, session, suite, caps, rekey))) => Some(VerifiedDirect { conn, send, recv, session, suite, caps, rekey }),
         Ok(Err(e)) => {
             eprintln!(
                 "ct-agent channel: direct accept: connection from {remote} is not this session's attested \

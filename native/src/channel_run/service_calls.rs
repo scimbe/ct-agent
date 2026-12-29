@@ -2457,6 +2457,9 @@ pub(crate) fn channel_local(peer: Option<[u8; 32]>) -> ChannelLocal {
         }
         ChannelLocal::Serve(serve_registry_local(reg, peer, handler_cancel))
     } else {
+        // The user's pipe: its sessions offer the end-to-end delivery confirmation (v2), so that
+        // success means the peer delivered every byte (see `session::offer_pipe_delivery_ack`).
+        super::session::offer_pipe_delivery_ack();
         ChannelLocal::Pipe(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()))
     }
 }
