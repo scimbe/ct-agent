@@ -42,7 +42,18 @@ pub struct ServiceTarget {
     pub port: u16,
 }
 
+/// The target of a service that this process serves itself: the MCP tools of the channel
+/// (`ct-agent channel open`). It names no address — nothing is dialled for it, no port is
+/// opened — and a member reaches it only through the channel, with its grant-authenticated
+/// holder key as the caller's identity.
+pub const BUILTIN_MCP: &str = "ct-agent:mcp";
+
 impl ServiceTarget {
+    /// Whether this is a service of this process ([`BUILTIN_MCP`]) rather than an address.
+    pub fn is_builtin(&self) -> bool {
+        self.host == BUILTIN_MCP && self.port == 0
+    }
+
     /// `host:port`, with brackets around an IPv6 literal.
     pub fn address(&self) -> String {
         if self.host.contains(':') {
@@ -190,6 +201,12 @@ pub fn service_target(name: &str, proto: Proto, target: &str, policy: TargetPoli
         return Err(format!(
             "service name {name:?}: use 1 to 63 characters of a-z, 0-9 and '-' (it is what members ask for)"
         ));
+    }
+    if target == BUILTIN_MCP {
+        if proto != Proto::Tcp {
+            return Err(format!("service {name}: {BUILTIN_MCP} is a stream service; proto must be tcp"));
+        }
+        return Ok(ServiceTarget { name: name.to_string(), proto, host: BUILTIN_MCP.to_string(), port: 0 });
     }
     let (host, port) = parse_host_port(target).map_err(|e| format!("service {name}: target {target:?} is {e}"))?;
     let st = ServiceTarget { name: name.to_string(), proto, host, port };

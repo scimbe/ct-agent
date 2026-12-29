@@ -1377,7 +1377,7 @@ pub(crate) fn register_grant_tool(
             );
         });
     }
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "channel/grant",
         "Issue a channel grant FOR THIS AGENT'S OWN CHANNEL. Callable only by a configured grant \
          issuer (CT_CHANNEL_GRANT_ISSUERS, else CT_CHANNEL_BRIDGE_PEER) -- refused for every other \
@@ -1390,6 +1390,7 @@ pub(crate) fn register_grant_tool(
          other channel id is refused, so an admitted \
          member of this channel can never mint grants for another channel the same operator key \
          signs for.",
+        ct_common::mcp::Schema::object(vec![("channel", ct_common::mcp::Prop::string().min_len(64).max_len(64).describe("the channel id, 64 hex digits; must be the channel this process serves")), ("holder", ct_common::mcp::Prop::string().min_len(64).max_len(64).describe("the member holder public key, 64 hex digits")), ("direction", ct_common::mcp::Prop::one_of(&["initiate", "accept"])), ("expires_in", ct_common::mcp::Prop::string().min_len(1).max_len(32).describe("a relative duration such as 30d"))], &["channel", "holder", "direction", "expires_in"]),
         move |ctx: &ct_common::mcp::CallContext, args: &serde_json::Value| {
             issuers.check(ctx.peer)?;
             let field = |name: &str| -> Result<&str, String> {
@@ -1627,11 +1628,12 @@ fn bridge_traced(
 /// [`enrich_manifest_list`], each registry entry carrying an added `manifest_url` the portal can
 /// hand straight back to `bridge/manifest-install` as `manifest_location`.
 pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, bridge_peer: [u8; 32]) {
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "bridge/status",
         "Agent bridge status: this agent's version and that the bridge gate is active. Callable \
          only by this agent's configured bridge peer (CT_CHANNEL_BRIDGE_PEER) -- refused for any \
          other channel member, even an otherwise-admitted one.",
+        ct_common::mcp::Schema::empty(),
         bridge_traced("bridge/status", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, _args: &serde_json::Value| {
             Ok(serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1639,7 +1641,7 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
             }))
         }),
     );
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "bridge/config",
         "This agent's own non-secret configuration summary: role, broker/relay addresses, \
          whether MASQUE fallback and channel/grant issuance are configured, plus readiness flags \
@@ -1651,6 +1653,7 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
          needs manifest_trust_allowlist_configured + manifest_work_dir_configured, and \
          docker_available for compose-kind manifests. Never returns actual key/token/secret VALUES, \
          only which optional features are turned on. No arguments.",
+        ct_common::mcp::Schema::empty(),
         bridge_traced("bridge/config", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, _args: &serde_json::Value| {
             Ok(bridge_config_summary(
                 |k| std::env::var(k).ok(),
@@ -1663,7 +1666,7 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
     // `resolve_oidc_token_with_retry`, so an IdP that is briefly unreachable while the
     // stored login is being refreshed costs a retry, not a "run ct-agent login" error
     // surfaced to an unattended sidecar's operator.
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "bridge/channel-members",
         "List this agent's own channel's members (holder + Noise pubkey per member). Needs \
          CT_AGENT_CP_URL and CT_CHANNEL_ID (or CT_GRANT_CHANNEL) configured, plus a usable OIDC \
@@ -1671,6 +1674,7 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
          resolution `channel register`/`channel allowlist` already use). The channel is always THIS agent's \
          own -- never caller-supplied, so a bridge peer can't use this to enumerate an unrelated \
          channel's membership. No arguments.",
+        ct_common::mcp::Schema::empty(),
         bridge_traced("bridge/channel-members", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, _args: &serde_json::Value| {
             let env = |k: &str| std::env::var(k).ok();
             let cp_url = env("CT_AGENT_CP_URL")
@@ -1699,7 +1703,7 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
             Ok(body)
         }),
     );
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "bridge/channel-revoke",
         "Revoke ONE channel grant of this agent's own channel at the control plane (owner session): \
          the edge refuses it from then on and cuts relays carrying it, and a running forward ends \
@@ -1707,6 +1711,7 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
          belong to THIS agent's channel (CT_CHANNEL_ID / CT_GRANT_CHANNEL). Needs CT_AGENT_CP_URL \
          and a usable OIDC credential, like `bridge/channel-members`. The portal should confirm \
          with the owner before calling it.",
+        ct_common::mcp::Schema::object(vec![("grant", ct_common::mcp::Prop::string().min_len(2).describe("the grant to revoke, hex"))], &["grant"]),
         bridge_traced("bridge/channel-revoke", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, args: &serde_json::Value| {
             let env = |k: &str| std::env::var(k).ok();
             let cp_url = env("CT_AGENT_CP_URL")
@@ -1735,11 +1740,12 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
             }))
         }),
     );
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "bridge/allowlist-list",
         "List the e-mails allow-listed for self-service claim on this agent's own channel \
          (ChannelAllowlistRequest/ControlPlaneClient::channel_allowlist_list -- the exact \
          already-shipped call `ct-agent channel allowlist list` itself makes). No arguments.",
+        ct_common::mcp::Schema::empty(),
         bridge_traced("bridge/allowlist-list", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, _args: &serde_json::Value| {
             let env = |k: &str| std::env::var(k).ok();
             let emails = tokio::runtime::Handle::current().block_on(async {
@@ -1757,12 +1763,13 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
             Ok(serde_json::json!({ "emails": emails }))
         }),
     );
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "bridge/allowlist-add",
         "Allow-list an e-mail for self-service claim on this agent's own channel. Arguments: \
          {email}. Same call `ct-agent channel allowlist add <email>` already makes \
          (ControlPlaneClient::channel_allowlist_add) -- owner-scoped by the resolved OIDC \
          bearer token, not by anything the caller supplies.",
+        ct_common::mcp::Schema::object(vec![("email", ct_common::mcp::Prop::string().min_len(3).max_len(254).describe("the e-mail address to allow"))], &["email"]),
         bridge_traced("bridge/allowlist-add", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, args: &serde_json::Value| {
             let email = args
                 .get("email")
@@ -1785,13 +1792,14 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
             Ok(serde_json::json!({ "allow_listed": email }))
         }),
     );
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "bridge/allowlist-remove",
         "Remove an e-mail from this agent's own channel's self-service allow-list. Arguments: \
          {email}. Same call `ct-agent channel allowlist remove <email>` already makes \
          (ControlPlaneClient::channel_allowlist_remove) -- owner-scoped by the resolved OIDC \
          bearer token, not by anything the caller supplies. Does NOT revoke an already-claimed \
          membership -- only stops a NEW claim of that e-mail going forward.",
+        ct_common::mcp::Schema::object(vec![("email", ct_common::mcp::Prop::string().min_len(3).max_len(254).describe("the e-mail address to remove"))], &["email"]),
         bridge_traced("bridge/allowlist-remove", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, args: &serde_json::Value| {
             let email = args
                 .get("email")
@@ -1814,7 +1822,7 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
             Ok(serde_json::json!({ "removed": email }))
         }),
     );
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "bridge/manifest-list",
         "List manifests available from this agent's configured registry (CT_MANIFEST_REGISTRY_URL). \
          Returns {registry_url, manifests: [...]}: the registry's own entries (manifest_id, \
@@ -1823,6 +1831,7 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
          as `manifest_location` verbatim. An entry's `installer_kind`, where the registry reports one, \
          is \"compose\" (sandboxed, Docker) or \"binary\" (raw, bare executable) -- the portal's picker \
          surfaces this directly, no separate flag. No arguments.",
+        ct_common::mcp::Schema::empty(),
         bridge_traced("bridge/manifest-list", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, _args: &serde_json::Value| {
             let registry_url = std::env::var("CT_MANIFEST_REGISTRY_URL")
                 .map_err(|_| "bridge/manifest-list: this agent has no CT_MANIFEST_REGISTRY_URL configured".to_string())?
@@ -1844,7 +1853,7 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
             Ok(enrich_manifest_list(&registry_url, body))
         }),
     );
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "bridge/manifest-install",
         "Install a manifest from this agent's configured registry. Arguments: {manifest_location, \
          project_name} (a URL/id from bridge/manifest-list's output, and an isolated project name \
@@ -1864,6 +1873,7 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
          this host, unless the agent's OWN process environment carries CT_ALLOW_UNSANDBOXED=1 -- \
          that opt-out is inherited from the agent's environment and is never caller-controlled. \
          Call bridge/manifest-plan first to see the verdict without installing.",
+        ct_common::mcp::Schema::object(vec![("manifest_location", ct_common::mcp::Prop::string().min_len(1).max_len(2048).describe("where the signed manifest is fetched from")), ("project_name", ct_common::mcp::Prop::string().min_len(1).max_len(128).describe("the project to install it as"))], &["manifest_location", "project_name"]),
         bridge_traced("bridge/manifest-install", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, args: &serde_json::Value| {
             if std::env::var("CT_CHANNEL_BRIDGE_DISABLE_MANIFEST_INSTALL").is_ok() {
                 return Err(
@@ -1916,7 +1926,7 @@ pub(crate) fn register_bridge_manifest_plan_tool(
     bridge_peer: [u8; 32],
     env: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
 ) {
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "bridge/manifest-plan",
         "Dry-run a manifest install (#183): what bridge/manifest-install WOULD do on this agent's \
          host, computed without fetching a bundle, creating a directory, or running anything (a \
@@ -1932,6 +1942,7 @@ pub(crate) fn register_bridge_manifest_plan_tool(
          read); the real install scans the unpacked bundle. Trust allowlist, work directory and the \
          CT_ALLOW_UNSANDBOXED opt-out come from this agent's OWN environment, never from the caller. \
          Not gated by CT_CHANNEL_BRIDGE_DISABLE_MANIFEST_INSTALL: a plan installs nothing.",
+        ct_common::mcp::Schema::object(vec![("manifest_location", ct_common::mcp::Prop::string().min_len(1).max_len(2048).describe("where the signed manifest is fetched from")), ("project_name", ct_common::mcp::Prop::string().min_len(1).max_len(128).describe("the project to plan it as"))], &["manifest_location", "project_name"]),
         bridge_traced("bridge/manifest-plan", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, args: &serde_json::Value| {
             let manifest_location = args
                 .get("manifest_location")
@@ -2634,9 +2645,10 @@ mod auction {
     ) -> SharedAuctionBook {
         let book: SharedAuctionBook = Arc::new(Mutex::new(AuctionBook::new(buyer_balances)));
         let offer_for_get = offer.clone();
-        reg.register(
+        reg.register_tool(
             "auction/offer",
             "the agent's holder-signed CapacityOffer — its advertised idle capacity + floor terms",
+            ct_common::mcp::Schema::empty(),
             move |_| serde_json::to_value(&offer_for_get).map_err(|e| e.to_string()),
         );
         let limiter = Mutex::new(KeyedRateLimiter::<[u8; 32]>::with_max_tracked_keys(
@@ -2644,9 +2656,10 @@ mod auction {
             MAX_TRACKED_RATE_LIMIT_PEERS,
         ));
         let tally = book.clone();
-        reg.register_ctx(
+        reg.register_tool_ctx(
             "auction/bid",
             "submit a signed CapacityBid; returns the cleared CapacityMatch, or a no-match tool error",
+            ct_common::mcp::Schema::object(vec![("bid", ct_common::mcp::Prop::any_object().describe("the holder-signed CapacityBid, as its JSON profile"))], &["bid"]),
             move |ctx, args| {
                 let peer = ctx.peer.ok_or("auction/bid requires an authenticated channel peer")?;
                 let bid_val = args.get("bid").ok_or("missing `bid` object")?;

@@ -380,6 +380,8 @@ struct ExposeResolver {
     targets: HashMap<(String, Proto), ServiceTarget>,
     policy: TargetPolicy,
     observe: bool,
+    /// The tools of the built-in MCP service, when the channel offers it.
+    mcp: Option<Arc<ct_common::mcp::ToolRegistry>>,
 }
 
 impl Resolver for ExposeResolver {
@@ -395,6 +397,11 @@ impl Resolver for ExposeResolver {
 
     fn policy(&self) -> TargetPolicy {
         self.policy
+    }
+
+    fn local(&self, target: &ServiceTarget, holder: &[u8; 32]) -> Option<tokio::io::DuplexStream> {
+        let registry = self.mcp.as_ref().filter(|_| target.host == super::policy::BUILTIN_MCP)?;
+        Some(super::mcp::serve(registry.clone(), *holder))
     }
 }
 
@@ -443,10 +450,13 @@ pub async fn start_expose(shared: Arc<Shared>, tuning: Tuning, shutdown: watch::
         None => listen,
     };
     let limits = config.limits.limits().map_err(io::Error::other)?;
+    let targets = config.targets().map_err(io::Error::other)?;
+    let mcp = targets.iter().any(ServiceTarget::is_builtin).then(|| Arc::new(super::mcp::channel_registry()));
     let resolver: Arc<dyn Resolver> = Arc::new(ExposeResolver {
-        targets: config.targets().map_err(io::Error::other)?.into_iter().map(|t| ((t.name.clone(), t.proto), t)).collect(),
+        targets: targets.into_iter().map(|t| ((t.name.clone(), t.proto), t)).collect(),
         policy: config.policy(),
         observe: shared.observe,
+        mcp,
     });
     let endpoint = server_endpoint(&shared, listen).map_err(|e| io::Error::new(e.kind(), format!("session listener {listen}: {e}")))?;
     let quic = endpoint.local_addr()?;
@@ -824,7 +834,7 @@ pub(crate) async fn serve_session(
         true => Some(fwd::renewal_link()).unzip(),
         false => (None, None),
     };
-    let (plain, engine) = fwd::spawn_acceptor(resolver, &holder, limits, stats.clone(), stop_rx, cut_rx, link);
+    let (plain, engine) = fwd::spawn_acceptor(resolver, &holder_key, limits, stats.clone(), stop_rx, cut_rx, link);
     // The keys in use are named by their handshake hash; a renewal is bound to it.
     let mut chain = established.handshake_hash;
     let (renewal, pump) = e2e_pump(established.transport, tokio::io::join(recv, send), plain);

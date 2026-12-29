@@ -23,6 +23,11 @@ USAGE:
                                  channel (hybrid suite ct-e2e/1); see `ct-agent expose --help`
     ct-agent wrap <cmd>         Reach the services of such a channel on local ports; see
                                  `ct-agent wrap --help`
+    ct-agent channel open       Open a channel of this agent's MCP tools and print an invite
+                                 code; the member runs `ct-agent channel join <code>`
+                                 (`ct-agent channel open --help`)
+    ct-agent mcp                MCP server on stdin/stdout with the tools of the joined
+                                 channels: `claude mcp add ct-agent -- ct-agent mcp`
     ct-agent status             Show a running agent's live status (needs CT_AGENT_METRICS_LISTEN
                                  set to the same value the agent serves on), else the last 20
                                  recorded events from the state dir's events.jsonl ring (see below)
