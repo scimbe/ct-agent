@@ -940,6 +940,17 @@ pub async fn run_channel_join_command(cfg: ChannelJoinCliConfig) -> Result<(), B
     if let Some(line) = peer_pin_start_line(cfg.peer_pin.as_ref(), forward_session_configured()) {
         eprintln!("{line}");
     }
+    // ADR-0031: offer a relay and/or route QUIC dials to the edge through an elected superpeer.
+    let _superpeer = match superpeer_auto::config_from(&|k: &str| std::env::var(k).ok())? {
+        Some(config) => Some(superpeer_auto::start(
+            config,
+            cfg.grant.grant.channel,
+            cfg.holder.clone(),
+            cfg.broker_addr,
+            cfg.broker_addr == cfg.relay_addr,
+        )),
+        None => None,
+    };
     let broker_ladder = cfg.broker_ladder();
     let relay_ladder = cfg.relay_ladder();
     let front_door_cert = cfg.front_door_cert.clone();
@@ -1394,6 +1405,8 @@ mod connectivity;
 pub use connectivity::*;
 
 mod join_config;
+/// ADR-0031: automatic superpeer election in a running member.
+pub mod superpeer_auto;
 pub use join_config::*;
 
 // scimbe/ct-agent#255: the accept side's gate in front of the channel TCP forward.

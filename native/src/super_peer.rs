@@ -130,6 +130,12 @@ async fn run_on(front: UdpSocket, upstream: SocketAddr, max_clients: usize) -> R
             }
             Err(e) => return Err(e.into()),
         };
+        // ADR-0031: a probe of a member that considers this relay is answered here, never
+        // forwarded. Same length as the probe, so the answer amplifies nothing.
+        if let Some(reply) = probe_reply(&buf[..n]) {
+            let _ = front.send_to(&reply, from).await;
+            continue;
+        }
         let upstream_sock = {
             let mut locked = clients.lock().await;
             if let Some(entry) = locked.get(&from) {
@@ -168,6 +174,35 @@ async fn run_on(front: UdpSocket, upstream: SocketAddr, max_clients: usize) -> R
             eprintln!("ct-agent super-peer: forward to upstream failed for {from}: {e}");
         }
     }
+}
+
+/// The first bytes of a superpeer probe (ADR-0031). A leading zero byte is no QUIC packet: QUIC
+/// v1 sets the fixed bit (0x40) in the first byte of every long and short header, so a probe
+/// can never be taken for channel traffic, nor the other way round.
+const PROBE_MAGIC: &[u8; 22] = b"\0ct-superpeer-probe:v1";
+/// The first bytes of the answer, as long as [`PROBE_MAGIC`].
+const ALIVE_MAGIC: &[u8; 22] = b"\0ct-superpeer-alive:v1";
+
+/// A probe carrying `nonce`.
+pub fn probe_request(nonce: &[u8; 16]) -> Vec<u8> {
+    [&PROBE_MAGIC[..], &nonce[..]].concat()
+}
+
+/// The answer to `datagram` when it is a probe.
+fn probe_reply(datagram: &[u8]) -> Option<Vec<u8>> {
+    let nonce = datagram.strip_prefix(&PROBE_MAGIC[..]).filter(|n| n.len() == 16)?;
+    Some([&ALIVE_MAGIC[..], nonce].concat())
+}
+
+/// Whether `datagram` answers the probe with `nonce`.
+pub fn probe_reply_matches(datagram: &[u8], nonce: &[u8; 16]) -> bool {
+    datagram.strip_prefix(&ALIVE_MAGIC[..]) == Some(&nonce[..])
+}
+
+/// [`run_on`] for tests elsewhere in the crate.
+#[cfg(test)]
+pub(crate) async fn run_on_for_tests(front: UdpSocket, upstream: SocketAddr) -> Result<(), BoxError> {
+    run_on(front, upstream, MAX_SUPER_PEER_CLIENTS).await
 }
 
 async fn connected_upstream_socket(upstream: SocketAddr) -> std::io::Result<UdpSocket> {
