@@ -13,7 +13,8 @@ use std::task::{Context, Poll};
 use quinn::Connection;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use ct_common::a2a::{a2a_initiate, a2a_respond_verified};
+use ct_common::a2a::{a2a_initiate_with_caps, a2a_respond_verified_with_caps};
+use ct_common::delivery::{noise_pump_v2, FinReason, SessionCaps, DEFAULT_FIN_ACK_IDLE};
 use ct_common::channel_quic::DIRECT_STREAM_SETUP_TIMEOUT;
 use ct_common::noise::noise_pump;
 
@@ -319,9 +320,11 @@ where
 /// send-drain -- for a direct connection whose handshake already ran, and verified the attested
 /// peer, inside the acceptor's accept window ([`super::connectivity::accept_verified_direct`]).
 /// `suite`/`rekey` are what that handshake negotiated.
+#[allow(clippy::too_many_arguments)] // the session state the handshake negotiated, passed on
 pub(crate) async fn run_handshaken_quic_session<P>(
     session: snow::TransportState,
     suite: ChannelSuite,
+    caps: SessionCaps,
     rekey: Option<crate::mesh_pq::RekeyLimits>,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
@@ -331,7 +334,7 @@ pub(crate) async fn run_handshaken_quic_session<P>(
 where
     P: AsyncRead + AsyncWrite + Unpin,
 {
-    pump_channel_session(session, suite, &mut send, &mut recv, peer_noise_public, local, rekey).await?;
+    pump_channel_session(session, suite, caps, &mut send, &mut recv, peer_noise_public, local, rekey).await?;
     drain_quic_send(send).await;
     Ok(())
 }
@@ -444,9 +447,9 @@ where
 {
     // ct-agent#343: handshake, then pump -- two steps so the acceptor can authenticate a direct
     // connection's peer BEFORE it commits `local` to it. Same order, bounds and counters as before.
-    let (session, suite) =
+    let (session, suite, caps) =
         handshake_channel_session(&mut send, &mut recv, role, own_noise_private, peer_noise_public, pq.as_ref()).await?;
-    pump_channel_session(session, suite, &mut send, &mut recv, peer_noise_public, local, rekey).await
+    pump_channel_session(session, suite, caps, &mut send, &mut recv, peer_noise_public, local, rekey).await
 }
 
 /// The #126-bounded handshake of a channel session over already-split halves: classic `Noise_IK`
@@ -463,7 +466,7 @@ pub(crate) async fn handshake_channel_session<W, R>(
     own_noise_private: &[u8; 32],
     peer_noise_public: &[u8; 32],
     pq: Option<&ct_common::ctwrap::mesh::MeshPq<'_>>,
-) -> io::Result<(snow::TransportState, ChannelSuite)>
+) -> io::Result<(snow::TransportState, ChannelSuite, SessionCaps)>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -483,6 +486,7 @@ where
     let handshake = async {
         if let Some(pq) = pq {
             let initiate = matches!(role, ChannelRole::Initiate);
+            // Profile mesh-pq carries no capability offer: its sessions stay legacy.
             return crate::mesh_pq::channel_handshake(
                 &mut send,
                 &mut recv,
@@ -492,26 +496,30 @@ where
                 pq,
                 "channel session",
             )
-            .await;
+            .await
+            .map(|(t, s)| (t, s, SessionCaps::NONE));
         }
         let classic = ChannelSuite::Classic;
+        // The capability offer rides in the handshake payloads; an empty offer is the handshake
+        // from before v2 byte for byte, and a peer from before v2 answers with nothing.
+        let offer = delivery_offer();
         match role {
-            ChannelRole::Initiate => {
-                a2a_initiate(&mut send, &mut recv, own_noise_private, peer_noise_public).await.map(|t| (t, classic))
-            }
+            ChannelRole::Initiate => a2a_initiate_with_caps(&mut send, &mut recv, own_noise_private, peer_noise_public, offer)
+                .await
+                .map(|(t, caps)| (t, classic, caps)),
             // ct-agent#35: was the plain, unverified `a2a_respond` -- the caller had already
             // attestation-verified `peer_noise_public` (run_channel_join_with_admission,
             // #101 SEC101c-ii) and simply never used it here, so the responder authenticated
             // nothing about who it was talking to at the Noise layer. `a2a_respond_verified`
             // refuses the session if the live peer's static key doesn't match.
             ChannelRole::Accept => {
-                a2a_respond_verified(&mut send, &mut recv, own_noise_private, peer_noise_public)
+                a2a_respond_verified_with_caps(&mut send, &mut recv, own_noise_private, peer_noise_public, offer)
                     .await
-                    .map(|t| (t, classic))
+                    .map(|(t, caps)| (t, classic, caps))
             }
         }
     };
-    let (session, suite) = tokio::time::timeout(A2A_HANDSHAKE_TIMEOUT, handshake)
+    let (session, suite, caps) = tokio::time::timeout(A2A_HANDSHAKE_TIMEOUT, handshake)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "a2a Noise_IK handshake timed out (#126)"))?
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -521,15 +529,55 @@ where
             handshake_started.elapsed().as_millis()
         );
     }
-    Ok((session, suite))
+    Ok((session, suite, caps))
+}
+
+/// Set once by the pipe mode ([`super::service_calls`]): this process's sessions carry the user's
+/// stdin/stdout, so they offer the end-to-end delivery confirmation (protocol v2,
+/// `ct_common::delivery`). Without it a session cannot tell "the peer has everything" from "the
+/// path lost the tail", and a pipe that lost its last bytes on the way through the edge reported
+/// success. Forward, serve and call sessions keep the legacy pump (a stream handler that closes
+/// its stdin early would lose its answer under v2). `CT_CHANNEL_DELIVERY_ACK=0` turns it off.
+static PIPE_DELIVERY_ACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Environment variable that turns the pipe mode's delivery confirmation off (`0`).
+pub(crate) const DELIVERY_ACK_ENV: &str = "CT_CHANNEL_DELIVERY_ACK";
+
+/// Mark this process's sessions as the user's pipe (see [`PIPE_DELIVERY_ACK`]).
+pub(crate) fn offer_pipe_delivery_ack() {
+    if crate::envflag::flag_named(DELIVERY_ACK_ENV, std::env::var(DELIVERY_ACK_ENV).ok().as_deref(), true) {
+        PIPE_DELIVERY_ACK.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Tests: the offer of the sessions run inside this scope, without the process-wide switch
+    /// (which would reach every other test of the same process).
+    pub(crate) static TEST_DELIVERY_OFFER: SessionCaps;
+}
+
+/// What this process's sessions offer in the handshake.
+fn delivery_offer() -> SessionCaps {
+    #[cfg(test)]
+    if let Ok(offer) = TEST_DELIVERY_OFFER.try_with(|o| *o) {
+        return offer;
+    }
+    if PIPE_DELIVERY_ACK.load(std::sync::atomic::Ordering::Relaxed) {
+        SessionCaps::DELIVERY_ACK
+    } else {
+        SessionCaps::NONE
+    }
 }
 
 /// The rest of a channel session after [`handshake_channel_session`]: the status line, the
 /// open/close session events, the live ticker, the Noise pump and the #150 drain -- the part that
 /// only starts once the peer is verified (ct-agent#343).
+#[allow(clippy::too_many_arguments)] // the session state the handshake negotiated, passed on
 pub(crate) async fn pump_channel_session<W, R, P>(
     session: snow::TransportState,
     suite: ChannelSuite,
+    caps: SessionCaps,
     send: &mut W,
     recv: &mut R,
     peer_noise_public: &[u8; 32],
@@ -550,7 +598,7 @@ where
     let peer_hex = super::cli_config::hex_encode(peer_noise_public);
     crate::events::emit(
         crate::events::CHANNEL_SESSION,
-        serde_json::json!({ "state": "open", "peer": peer_hex }),
+        serde_json::json!({ "state": "open", "peer": peer_hex, "delivery": if caps.delivery_ack() { "ack" } else { "legacy" } }),
     );
     // #248: unconditional (no debug flag) periodic status while this session's pump runs —
     // aborted the moment the pump finishes, one way or another, via the handle drop below.
@@ -597,7 +645,25 @@ where
         }
     };
     let (pumped, gave_up) = {
-        let pump = noise_pump(session, BiStream { send: &mut send, recv: &mut recv }, local);
+        let stream = BiStream { send: &mut send, recv: &mut recv };
+        let v2 = caps.delivery_ack();
+        let pump = async move {
+            if v2 {
+                // Ok only when the peer confirmed every byte this side sent and this side
+                // delivered (written and flushed) every byte the peer announced.
+                noise_pump_v2(session, stream, local, DEFAULT_FIN_ACK_IDLE, |failed: Option<&io::Error>| {
+                    if failed.is_some() {
+                        FinReason::LocalError
+                    } else {
+                        FinReason::Normal
+                    }
+                })
+                .await
+                .map(|_| ())
+            } else {
+                noise_pump(session, stream, local).await
+            }
+        };
         tokio::pin!(pump);
         tokio::pin!(grant_end_signal);
         tokio::select! {

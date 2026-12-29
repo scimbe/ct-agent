@@ -5825,6 +5825,369 @@ async fn pipe_member_with_local_eof_still_receives_over_the_ka_park_pump_299() {
     let _ = tokio::time::timeout(Duration::from_secs(5), edge).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipe_member_receives_4_mb_over_the_ka_park_pump() {
+    // #299: a pipe member whose stdin is already at EOF when the session opens (an accept side
+    // started with `< /dev/null`) never received what the peer sent, and both sides still
+    // reported `ok=true`. The edge half of the cause: every admitted `:443` leg runs through the
+    // park pump (`admit_and_pair_on_boxed_stream`), and before CADS-Tunnel#856 a keepalive leg's
+    // client EOF tore the WHOLE pump down -- A's own FIN closed A's receive direction too, and
+    // B's bytes hit a dead splice. Every agent leg is a keepalive leg (the KA ALPN is offered
+    // first since v0.4.13). The other `:443` tests here pair with `admit_and_pair_on_stream`,
+    // which has no pump, so they could not see it. This one goes through the real KA park pump:
+    // A's local input ends at once, B sends N bytes and then ends; A must receive all N bytes
+    // and both sessions must end Ok. Red with the dev-dependency ct-edge v0.4.20, green from
+    // v0.5.0 (#856 forwards a client EOF as a half-close and keeps the other direction).
+    use ct_common::channel::{
+        member_noise_attest_bytes, ChannelGrant, ChannelId, Direction, Rights, SignedChannelGrant,
+        CHANNEL_ENDPOINT_RELAY_ONLY,
+    };
+    use ct_edge::channel_broker::{
+        admit_and_pair_on_boxed_stream, finish_relay_pair_over_streams, BoxedChannelStream, ChannelPairer,
+    };
+    use ct_edge::transport::build_tcp_tls_listener_at;
+    use ed25519_dalek::Signer;
+    use std::sync::Mutex;
+    use tokio::io::{duplex, split};
+
+    let op = SigningKey::from_bytes(&[0x63u8; 32]);
+    let op_pub = op.verifying_key().to_bytes();
+    let channel = [0x99u8; 32];
+    let holder_a = SigningKey::from_bytes(&[0x64u8; 32]);
+    let holder_b = SigningKey::from_bytes(&[0x65u8; 32]);
+    let ha_pub = holder_a.verifying_key().to_bytes();
+    let noise_a = generate_static_keypair();
+    let noise_b = generate_static_keypair();
+    let (na, na_pub) = (noise_a.private, noise_a.public);
+    let (nb, nb_pub) = (noise_b.private, noise_b.public);
+    let attest_a = holder_a
+        .sign(&member_noise_attest_bytes(&ChannelId(channel), &ha_pub, &na_pub))
+        .to_bytes();
+    let attest_b = holder_b
+        .sign(&member_noise_attest_bytes(&ChannelId(channel), &holder_b.verifying_key().to_bytes(), &nb_pub))
+        .to_bytes();
+    let signed = |h: &SigningKey, dir| {
+        let g = ChannelGrant {
+            channel: ChannelId(channel),
+            holder: SigningKey::verifying_key(h).to_bytes(),
+            direction: dir,
+            rights: Rights::ReadWrite,
+            delegable: false,
+            expires_at: 1_000,
+        };
+        SignedChannelGrant { grant: g.clone(), signature: op.sign(&g.signing_bytes()).to_bytes() }
+    };
+    // As in #299: A accepts, B initiates; both are `:443`-only.
+    let req_a = ChannelJoinRequest {
+        grant: signed(&holder_a, Direction::Accept),
+        endpoint: CHANNEL_ENDPOINT_RELAY_ONLY.to_string(),
+    };
+    let req_b = ChannelJoinRequest {
+        grant: signed(&holder_b, Direction::Initiate),
+        endpoint: CHANNEL_ENDPOINT_RELAY_ONLY.to_string(),
+    };
+
+    // The front door as the edge runs it for a KA-negotiated client: every admitted leg is
+    // wrapped in the park pump (`keepalive = true`), then the two legs are relay-spliced.
+    let (listener, acceptor, edge_cert) =
+        build_tcp_tls_listener_at("127.0.0.1:0".parse().unwrap()).await.expect("tls-tcp listener");
+    let fd_addr = listener.local_addr().expect("front-door addr");
+    let edge = tokio::spawn(async move {
+        let pairer: Mutex<ChannelPairer<_>> = Mutex::new(ChannelPairer::new());
+        let authorize = move |c: ChannelId, h: [u8; 32]| async move {
+            if c.0 != channel {
+                return None;
+            }
+            let (noise, attest) = if h == ha_pub { (na_pub, attest_a) } else { (nb_pub, attest_b) };
+            Some((op_pub, Some(noise), Some(attest)))
+        };
+        let mut paired = None;
+        for _ in 0..2 {
+            let (tcp, peer) = listener.accept().await.expect("accept tcp");
+            let tls = acceptor.accept(tcp).await.expect("tls accept");
+            let boxed: BoxedChannelStream = Box::pin(tls);
+            if let Some(((x, _), (y, _))) = admit_and_pair_on_boxed_stream(
+                boxed,
+                peer,
+                500u64,
+                Duration::from_secs(5),
+                &authorize,
+                10_000u64,
+                &pairer,
+                None,
+                true, // keepalive: the pump every agent leg runs through (#500 K2)
+                None, // no path watch: this test does not look at the leg's path
+            )
+            .await
+            .expect("admit + pair the :443 member")
+            {
+                paired = Some((x, y));
+            }
+        }
+        let (x, y) = paired.expect("two same-channel members paired over :443");
+        // Not unwrapped: against a pre-#856 edge the splice ends with an error, and the
+        // assertions below are the ones that must name the failure.
+        let _ = finish_relay_pair_over_streams(x, y, 500u64).await;
+    });
+
+    let join_and_run = move |req: ChannelJoinRequest,
+                             holder: SigningKey,
+                             role: ChannelRole,
+                             own: [u8; 32],
+                             cert: rustls::pki_types::CertificateDer<'static>,
+                             local: tokio::io::DuplexStream| async move {
+        let stream = crate::transport::tcp_tls_connect_channel(fd_addr, cert).await.expect("tls-tcp connect");
+        let (mut recv, mut send) = split(stream);
+        let outcome = present_channel_relay_join_on_stream(&mut send, &mut recv, &req, &holder, None)
+            .await
+            .expect("relay join");
+        let peer_noise = match outcome {
+            ChannelJoinOutcome::Admitted { peer_noise_pubkey, .. } => {
+                peer_noise_pubkey.expect("the ack conveys the peer's Noise key (#122)")
+            }
+            other => panic!("the :443 join must be Admitted, got {other:?}"),
+        };
+        run_channel_session_on_stream(send, recv, role, &own, &peer_noise, local).await
+    };
+
+    let (a_app, a_local) = duplex(64 * 1024);
+    let (b_app, b_local) = duplex(64 * 1024);
+    let a = tokio::spawn(join_and_run(req_a, holder_a, ChannelRole::Accept, na, edge_cert.clone(), a_local));
+    let b = tokio::spawn(join_and_run(req_b, holder_b, ChannelRole::Initiate, nb, edge_cert, b_local));
+
+    // A: stdin at EOF from the start (`< /dev/null`), stdout still wanted.
+    let (mut a_out, mut a_in) = split(a_app);
+    a_in.shutdown().await.expect("A's local input ends at once");
+    // B: N bytes (several Noise records), then EOF -- `echo ... | ct-agent channel`.
+    let payload: Vec<u8> = (0..4_000_000u32).map(|i| (i % 251) as u8).collect();
+    let (mut b_out, mut b_in) = split(b_app);
+    let sent = payload.clone();
+    let b_writer = tokio::spawn(async move {
+        b_in.write_all(&sent).await.expect("B writes its payload");
+        b_in.shutdown().await.expect("B's local input ends");
+        let mut rest = Vec::new();
+        let _ = b_out.read_to_end(&mut rest).await;
+        rest
+    });
+
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(60), a_out.read_to_end(&mut got))
+        .await
+        .expect("A's local output ends within 20s")
+        .expect("A reads its local output");
+    assert_eq!(
+        got.len(),
+        payload.len(),
+        "A, whose local input is at EOF, must still receive every byte B sent over the KA park pump (#299)"
+    );
+    assert_eq!(got, payload, "byte-exact");
+
+    let a_res = tokio::time::timeout(Duration::from_secs(20), a).await.expect("A's session ends").expect("A joins");
+    let b_res = tokio::time::timeout(Duration::from_secs(20), b).await.expect("B's session ends").expect("B joins");
+    a_res.expect("A's session ends Ok");
+    b_res.expect("B's session ends Ok");
+    let b_got = b_writer.await.expect("B's writer joins");
+    assert!(b_got.is_empty(), "A sent nothing, so B's local output carries nothing");
+    let _ = tokio::time::timeout(Duration::from_secs(5), edge).await;
+}
+
+/// The pipe mode over the real QUIC relay of the edge (current ct-edge, with CADS-Tunnel#1257):
+/// 4 MB from a sender whose process ends with its session to a receiver whose stdin is at EOF,
+/// six runs, legacy and with the delivery confirmation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pipe_delivers_every_byte_over_the_quic_relay_legacy_and_confirmed() {
+    pipe_tail_over_the_quic_relay(ct_common::delivery::SessionCaps::NONE).await;
+    pipe_tail_over_the_quic_relay(ct_common::delivery::SessionCaps::DELIVERY_ACK).await;
+}
+
+async fn pipe_tail_over_the_quic_relay(offer: ct_common::delivery::SessionCaps) {
+    use ct_common::channel::{ChannelGrant, ChannelId, Direction, Rights, SignedChannelGrant};
+    use ct_common::noise::generate_static_keypair;
+    use ct_edge::channel_broker::broker_channel_relay;
+    use ct_edge::transport::{build_client_endpoint, build_server_endpoint_with_cert};
+    use ed25519_dalek::Signer;
+    use tokio::io::split;
+
+    let mut short = Vec::new();
+    for run in 0..6u8 {
+        let op = SigningKey::from_bytes(&[7u8; 32]);
+        let op_pub = op.verifying_key().to_bytes();
+        let holder_a = SigningKey::from_bytes(&[0x21u8; 32]);
+        let holder_b = SigningKey::from_bytes(&[0x22u8; 32]);
+        let channel = [0xA0u8 ^ run; 32];
+        let noise_a = generate_static_keypair();
+        let noise_b = generate_static_keypair();
+        let signed = |h: &SigningKey, dir| {
+            let g = ChannelGrant {
+                channel: ChannelId(channel),
+                holder: SigningKey::verifying_key(h).to_bytes(),
+                direction: dir,
+                rights: Rights::ReadWrite,
+                delegable: false,
+                expires_at: LIVE_GRANT_EXPIRES_AT,
+            };
+            SignedChannelGrant { grant: g.clone(), signature: op.sign(&g.signing_bytes()).to_bytes() }
+        };
+        let req_a = ChannelJoinRequest { grant: signed(&holder_a, Direction::Initiate), endpoint: "203.0.113.1:7001".to_string() };
+        let req_b = ChannelJoinRequest { grant: signed(&holder_b, Direction::Accept), endpoint: "203.0.113.2:7002".to_string() };
+        let (relay_ep, cert) = build_server_endpoint_with_cert().expect("relay ep");
+        let relay_addr = relay_ep.local_addr().expect("addr");
+        let relay_task = tokio::spawn(async move {
+            broker_channel_relay(&relay_ep, 500, move |c, _h| async move { (c.0 == channel).then_some((op_pub, None, None)) })
+                .await
+                .map(|_| ())
+        });
+        let cert_b = cert.clone();
+        // A: the sender, `ct-agent channel < file`: the whole payload, then EOF; its process
+        // ends the moment its session returns (endpoint dropped at once).
+        let (a_app, a_local) = tokio::io::duplex(64 * 1024);
+        let (na, nbpub) = (noise_a.private, noise_b.public);
+        let a = tokio::spawn(async move {
+            let c = build_client_endpoint(cert).expect("client");
+            let conn = c.connect(relay_addr, "localhost").expect("cfg").await.expect("conn");
+            let r = super::session::TEST_DELIVERY_OFFER.scope(offer, join_via_relay(&conn, &req_a, &holder_a, ChannelRole::Initiate, &na, &nbpub, a_local, None)).await;
+            drop(conn);
+            drop(c);
+            r.map_err(|e| e.to_string())
+        });
+        // B: the receiver, `ct-agent channel < /dev/null > out`.
+        let (b_app, b_local) = tokio::io::duplex(64 * 1024);
+        let (nb, napub) = (noise_b.private, noise_a.public);
+        let b = tokio::spawn(async move {
+            let c = build_client_endpoint(cert_b).expect("client");
+            let conn = c.connect(relay_addr, "localhost").expect("cfg").await.expect("conn");
+            let r = super::session::TEST_DELIVERY_OFFER.scope(offer, join_via_relay(&conn, &req_b, &holder_b, ChannelRole::Accept, &nb, &napub, b_local, None)).await;
+            r.map_err(|e| e.to_string())
+        });
+        let payload: Vec<u8> = (0..4_000_000u32).map(|i| (i % 251) as u8).collect();
+        let (mut a_out, mut a_in) = split(a_app);
+        let sent = payload.clone();
+        let writer = tokio::spawn(async move {
+            a_in.write_all(&sent).await.expect("A writes");
+            a_in.shutdown().await.expect("A EOF");
+            let mut rest = Vec::new();
+            let _ = a_out.read_to_end(&mut rest).await;
+        });
+        let (mut b_out, mut b_in) = split(b_app);
+        b_in.shutdown().await.expect("B EOF at once");
+        let mut got = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(60), b_out.read_to_end(&mut got)).await;
+        let a_res = tokio::time::timeout(Duration::from_secs(60), a).await;
+        let b_res = tokio::time::timeout(Duration::from_secs(60), b).await;
+        eprintln!("run {run}: received {} of {} (read {:?}) A={a_res:?} B={b_res:?}", got.len(), payload.len(), read.as_ref().map(|r| r.is_ok()));
+        if got != payload {
+            short.push((run, payload.len() - got.len()));
+        }
+        writer.abort();
+        relay_task.abort();
+    }
+    assert!(short.is_empty(), "runs with a short tail (run, bytes missing): {short:?}");
+}
+
+/// The relay that lost the tail (CADS-Tunnel#1254, every edge release up to v0.5.3): it drops
+/// both legs, and whatever it has not yet delivered, the moment both directions are half-closed.
+/// Each direction reads into a queue and delivers from it slowly, as a relay towards a slower
+/// leg does.
+fn tail_dropping_relay(
+    a: tokio::io::DuplexStream,
+    b: tokio::io::DuplexStream,
+) -> tokio::task::JoinHandle<()> {
+    use tokio::io::split;
+    tokio::spawn(async move {
+        let (ar, aw) = split(a);
+        let (br, bw) = split(b);
+        let leg = |mut from: tokio::io::ReadHalf<tokio::io::DuplexStream>, mut to: tokio::io::WriteHalf<tokio::io::DuplexStream>| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            let reader = tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                loop {
+                    match from.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            let _ = tx.send(buf[..n].to_vec());
+                        }
+                    }
+                }
+            });
+            let writer = tokio::spawn(async move {
+                while let Some(chunk) = rx.recv().await {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    if to.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = to.shutdown().await;
+            });
+            (reader, writer)
+        };
+        let (r1, w1) = leg(ar, bw);
+        let (r2, w2) = leg(br, aw);
+        // Both directions half-closed: the legs go, with what is still queued.
+        let _ = r1.await;
+        let _ = r2.await;
+        w1.abort();
+        w2.abort();
+    })
+}
+
+/// #1254 as the agent sees it: through a relay that drops its undelivered rest once both sides
+/// have half-closed, the legacy pipe loses the tail and still reports success; with the delivery
+/// confirmation no side half-closes before the peer confirmed, so every byte arrives -- and a
+/// tail lost anyway would be an error, not a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_delivery_confirmation_keeps_the_tail_a_dropping_relay_would_lose() {
+    use ct_common::delivery::SessionCaps;
+    use ct_common::noise::generate_static_keypair;
+    use tokio::io::split;
+
+    async fn run(offer: SessionCaps) -> (usize, usize, io::Result<()>, io::Result<()>) {
+        let noise_a = generate_static_keypair();
+        let noise_b = generate_static_keypair();
+        let (a_wire, relay_a) = tokio::io::duplex(64 * 1024);
+        let (b_wire, relay_b) = tokio::io::duplex(64 * 1024);
+        let relay = tail_dropping_relay(relay_a, relay_b);
+        let (a_app, a_local) = tokio::io::duplex(64 * 1024);
+        let (b_app, b_local) = tokio::io::duplex(64 * 1024);
+        let (na, nb_pub) = (noise_a.private, noise_b.public);
+        let (nb, na_pub) = (noise_b.private, noise_a.public);
+        let a = tokio::spawn(super::session::TEST_DELIVERY_OFFER.scope(offer, async move {
+            let (r, w) = split(a_wire);
+            run_channel_session_on_stream(w, r, ChannelRole::Initiate, &na, &nb_pub, a_local).await
+        }));
+        let b = tokio::spawn(super::session::TEST_DELIVERY_OFFER.scope(offer, async move {
+            let (r, w) = split(b_wire);
+            run_channel_session_on_stream(w, r, ChannelRole::Accept, &nb, &na_pub, b_local).await
+        }));
+        let payload: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        let total = payload.len();
+        let (mut a_out, mut a_in) = split(a_app);
+        let writer = tokio::spawn(async move {
+            a_in.write_all(&payload).await.expect("A writes");
+            a_in.shutdown().await.expect("A EOF");
+            let mut rest = Vec::new();
+            let _ = a_out.read_to_end(&mut rest).await;
+        });
+        let (mut b_out, mut b_in) = split(b_app);
+        b_in.shutdown().await.expect("B EOF at once");
+        let mut got = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(60), b_out.read_to_end(&mut got)).await;
+        let a = tokio::time::timeout(Duration::from_secs(60), a).await.expect("A ends").expect("A joins");
+        let b = tokio::time::timeout(Duration::from_secs(60), b).await.expect("B ends").expect("B joins");
+        writer.abort();
+        relay.abort();
+        (got.len(), total, a, b)
+    }
+
+    let (got, total, a, b) = run(SessionCaps::NONE).await;
+    assert!(got < total, "the relay drops the tail of a legacy session ({got} of {total})");
+    assert!(a.is_ok() && b.is_ok(), "and both legacy sides still report success: the bug");
+
+    let (got, total, a, b) = run(SessionCaps::DELIVERY_ACK).await;
+    assert_eq!(got, total, "with the delivery confirmation every byte arrives");
+    a.expect("the sender's session is confirmed");
+    b.expect("the receiver's session is confirmed");
+}
+
 #[tokio::test]
 async fn run_channel_join_auto_falls_back_to_the_relay_when_direct_is_blocked() {
     // #72 AF4-relay-orchestrate: the auto-recovery. The rendezvous hands the
