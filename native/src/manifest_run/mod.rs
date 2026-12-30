@@ -573,6 +573,9 @@ pub struct ActivateCliConfig {
     pub approval: ApprovalPolicy,
     /// ADR-0006, pattern 1: the audit log the pre-execution record goes to.
     pub audit_log: PathBuf,
+    /// `CT_MANIFEST_AUDIT_FORWARD_URL` (+ token file): where every record is also sent. A
+    /// pre-execution record that cannot be forwarded refuses the activation.
+    pub audit_forward: Option<controls::AuditForward>,
     /// Who acts, as the audit log names them.
     pub principal: Principal,
 }
@@ -606,6 +609,7 @@ impl ActivateCliConfig {
     pub fn from_lookup(f: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let strict = controls::check_strict_env(&f, false)?;
         let approval = controls::approval_policy_from(&f)?;
+        let audit_forward = controls::audit_forward_from(&f)?;
         let allowlist = allowlist_from(&f)?;
         let registry_url = opt(&f, "CT_MANIFEST_REGISTRY_URL");
         let registry = match registry_url {
@@ -659,6 +663,7 @@ impl ActivateCliConfig {
                 &opt(&f, "CT_MANIFEST_PROTECTED_NAMES").unwrap_or_default(),
             ),
             audit_log: controls::audit_path_from(&f, &work_dir),
+            audit_forward,
             work_dir,
             registry,
             require_binary_sandbox: installer_engine::require_binary_sandbox_from_env(&f),
@@ -807,7 +812,7 @@ fn pre_execution_gate(
     };
     record["verdict"] = "allow".into();
     record["approval"] = check.record;
-    audit.append(record, now).map_err(|e| format!("audit record not written, activation refused: {e}"))?;
+    audit.append(record, now).map_err(|e| format!("audit record not written (or not forwarded), activation refused: {e}"))?;
     *seen.lock().unwrap_or_else(|p| p.into_inner()) = GateSeen {
         expires_at: Some(m.expires_at),
         installer_kind: Some(kind_word(m.installer_kind).to_string()),
@@ -963,7 +968,7 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
     let now = unix_now()?;
     let install_dir = prepare_activation_dir(&cfg.work_dir, &cfg.project_name)?;
     let registry = cfg.registry;
-    let audit = controls::AuditLog::new(cfg.audit_log.clone());
+    let audit = controls::AuditLog::new(cfg.audit_log.clone()).with_forward(cfg.audit_forward.clone());
     let principal = cfg.principal.clone();
     let (strict, approval) = (cfg.strict, cfg.approval.clone());
     let approvals_dir = cfg.work_dir.join(controls::APPROVALS_DIR);
@@ -1011,7 +1016,11 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
         }
         InstallReport::Ok { manifest_id, .. } => result["manifest_id"] = manifest_id.clone().into(),
     }
-    if let Err(e) = audit.append(result, unix_now().unwrap_or(now)) {
+    // On the blocking pool: with a forward configured the append waits for the POST.
+    let result_audit = audit.clone();
+    let ts = unix_now().unwrap_or(now);
+    let appended = tokio::task::spawn_blocking(move || result_audit.append(result, ts)).await;
+    if let Err(e) = appended.map_err(|e| e.to_string()).and_then(|r| r) {
         eprintln!("warning: the activation's result could not be recorded in the audit log: {e}");
     }
     // ct-agent#178: one structured line per activation, whatever its verdict.

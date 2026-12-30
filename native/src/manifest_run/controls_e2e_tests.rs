@@ -191,6 +191,37 @@ async fn two_of_three_approvers_admit_one_activation_and_a_spent_one_refuses_the
 }
 
 #[tokio::test]
+async fn a_pre_execution_record_that_cannot_be_forwarded_refuses_the_activation() {
+    let fx = fixture();
+    let refusing = controls::forward_sink::start(503);
+    let cfg = env(&fx, "noforward", &[(controls::AUDIT_FORWARD_URL_ENV, refusing.url.clone())]);
+    let cfg = ActivateCliConfig { approval: controls::ApprovalPolicy::NotConfigured, ..cfg };
+    let activation = run_activate(cfg).await.unwrap();
+    match &activation.report {
+        InstallReport::Rejected { reason, .. } => {
+            assert!(reason.contains("not forwarded") && reason.contains("HTTP 503"), "{reason}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!activation.install_dir.join("ran").exists(), "the bundle must not have run");
+    // Both records were tried: the pre-execution one (refusing) and the result (a warning only).
+    assert_eq!(refusing.bodies().len(), 2);
+}
+
+#[tokio::test]
+async fn every_activation_record_leaves_the_host() {
+    let fx = fixture();
+    let sink = controls::forward_sink::start(204);
+    let cfg = env(&fx, "forwarded", &[(controls::AUDIT_FORWARD_URL_ENV, sink.url.clone())]);
+    let cfg = ActivateCliConfig { approval: controls::ApprovalPolicy::NotConfigured, ..cfg };
+    let activation = run_activate(cfg).await.unwrap();
+    assert!(report_is_ok(&activation.report), "{:?}", activation.report);
+    let local = records(&fx.root.join("work").join(AUDIT_FILE));
+    assert_eq!(sink.bodies(), local);
+    assert_eq!(local.iter().map(|r| r["phase"].as_str().unwrap()).collect::<Vec<_>>(), ["pre_execution", "result"]);
+}
+
+#[tokio::test]
 async fn an_audit_log_that_cannot_be_written_refuses_the_activation() {
     let fx = fixture();
     let blocker = fx.root.join("not-a-dir");
