@@ -1,0 +1,15 @@
+# Runs ct-agent-manifest-reconcile.service every 15 minutes. Persistent=true catches up a run
+# missed while the host was off, at the next boot.
+
+[Unit]
+Description=ct-agent: reconcile manifest activations every 15 minutes
+Documentation=https://github.com/scimbe/ct-agent/blob/main/docs/channel.md
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=60
+Unit=ct-agent-manifest-reconcile.service
+
+[Install]
+WantedBy=timers.target

@@ -1782,6 +1782,174 @@ fn bridge_manifest_plan_returns_the_plan_json_to_the_bridge_peer_183() {
     assert!(!work_dir.exists(), "a plan creates nothing on disk");
 }
 
+/// One `tools/call` against `reg` as `peer`, from the blocking pool as `channel_local` runs it
+/// (the install handler `block_on`s the activation).
+async fn bridge_call(
+    reg: &std::sync::Arc<ct_common::mcp::ToolRegistry>,
+    peer: [u8; 32],
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use ct_common::mcp::{decode_response, encode_request, CallContext};
+    let reg = reg.clone();
+    let request = encode_request(1, "tools/call", serde_json::json!({ "name": name, "arguments": arguments }));
+    let raw = tokio::task::spawn_blocking(move || reg.dispatch_ctx(&CallContext::authenticated(peer), &request))
+        .await
+        .unwrap();
+    let response = decode_response(&raw).expect("valid JSON-RPC response");
+    match (response.result, response.error) {
+        (Some(v), None) => Ok(v),
+        (_, Some(e)) => Err(serde_json::to_string(&e).unwrap()),
+        (None, None) => Err("neither result nor error".to_string()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridge_manifest_install_takes_the_callers_approvals_and_records_the_caller_as_principal() {
+    use crate::manifest_run::controls::{sign_approval, verify_audit_chain, AUDIT_FILE};
+    use crate::manifest_run::controls_e2e_tests::fixture;
+    use ed25519_dalek::SigningKey;
+
+    let fx = fixture();
+    let approver = SigningKey::from_bytes(&[0x7d; 32]);
+    let work = fx.root.join("work");
+    let env_map: HashMap<String, String> = [
+        ("CT_MANIFEST_TRUST_ALLOWLIST", hex_encode(&fx.publisher)),
+        ("CT_MANIFEST_WORK_DIR", work.to_string_lossy().into_owned()),
+        ("CT_MANIFEST_ALLOW_LOCAL_PATH", "1".to_string()),
+        ("CT_ALLOW_UNSANDBOXED", "1".to_string()),
+        ("CT_MANIFEST_APPROVERS", hex_encode(&approver.verifying_key().to_bytes())),
+        ("CT_MANIFEST_APPROVAL_SCOPE", "all".to_string()),
+        // The agent's own approval file: replaced for a call that brings `approvals`.
+        ("CT_MANIFEST_APPROVAL", fx.root.join("absent.json").to_string_lossy().into_owned()),
+        // Never the principal of a bridge call.
+        ("CT_MANIFEST_PRINCIPAL", "local-operator".to_string()),
+        ("USER", "root".to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let bridge_peer = [0x99u8; 32];
+    let mut reg = ct_common::mcp::ToolRegistry::new();
+    let m1 = env_map.clone();
+    register_bridge_manifest_install_tool(&mut reg, bridge_peer, move |k| m1.get(k).cloned());
+    let m2 = env_map.clone();
+    register_bridge_manifest_plan_tool(&mut reg, bridge_peer, move |k| m2.get(k).cloned());
+    let reg = std::sync::Arc::new(reg);
+
+    let approval = sign_approval(&approver, [0x05; 16], &fx.manifest_id, &fx.bundle_sha, u64::MAX / 4);
+    let approval_json = serde_json::to_value(&approval).unwrap();
+    let args = |project: &str, approvals: Option<serde_json::Value>| {
+        let mut a = serde_json::json!({ "manifest_location": fx.manifest_path.to_string_lossy(), "project_name": project });
+        if let Some(list) = approvals {
+            a["approvals"] = list;
+        }
+        a
+    };
+
+    // Without `approvals` the agent's own CT_MANIFEST_APPROVAL applies, as before (here: absent).
+    let report = bridge_call(&reg, bridge_peer, "bridge/manifest-install", args("p0", None)).await.unwrap();
+    assert_eq!(report["status"], "rejected", "{report}");
+    assert!(report["reason"].as_str().unwrap().contains("absent.json"), "{report}");
+
+    // The caller cannot name approvers, a scope or a count: only `approvals` is an argument.
+    let mut sneaky = args("p1", Some(serde_json::json!([approval_json.clone()])));
+    sneaky["approvers"] = serde_json::json!("00");
+    let err = bridge_call(&reg, bridge_peer, "bridge/manifest-install", sneaky).await.unwrap_err();
+    assert!(err.contains("unexpected `approvers`"), "{err}");
+    let too_many = serde_json::json!(vec![approval_json.clone(); 9]);
+    let err = bridge_call(&reg, bridge_peer, "bridge/manifest-install", args("p1", Some(too_many))).await.unwrap_err();
+    assert!(err.contains("at most 8"), "{err}");
+
+    // The plan checks the caller's approval and consumes nothing.
+    let plan = bridge_call(&reg, bridge_peer, "bridge/manifest-plan", args("p1", Some(serde_json::json!([approval_json.clone()]))))
+        .await
+        .unwrap();
+    assert!(!plan["refusals"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().starts_with("approval")), "{plan}");
+
+    let report = bridge_call(&reg, bridge_peer, "bridge/manifest-install", args("p1", Some(serde_json::json!([approval_json.clone()]))))
+        .await
+        .unwrap();
+    assert_eq!(report["status"], "ok", "{report}");
+    assert!(work.join("p1").join("ran").exists());
+
+    // Spent: the plan says so, and a second install with it is refused.
+    let plan = bridge_call(&reg, bridge_peer, "bridge/manifest-plan", args("p2", Some(serde_json::json!([approval_json.clone()]))))
+        .await
+        .unwrap();
+    assert!(plan["refusals"].to_string().contains("already used"), "{plan}");
+    let report = bridge_call(&reg, bridge_peer, "bridge/manifest-install", args("p2", Some(serde_json::json!([approval_json]))))
+        .await
+        .unwrap();
+    assert_eq!(report["status"], "rejected", "{report}");
+    assert!(!work.join("p2").join("ran").exists());
+
+    let log = work.join(AUDIT_FILE);
+    let recs: Vec<serde_json::Value> =
+        std::fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(!recs.is_empty());
+    for r in &recs {
+        assert_eq!(r["principal"], format!("channel:{}", "99".repeat(32)), "{r}");
+        assert_eq!(r["principal_source"], "channel_grant", "{r}");
+    }
+    assert_eq!(recs.iter().filter(|r| r["verdict"] == "allow").count(), 1);
+    assert_eq!(verify_audit_chain(&log).unwrap(), recs.len() as u64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridge_approvals_are_refused_where_the_agent_asks_for_none() {
+    let bridge_peer = [0x99u8; 32];
+    let mut reg = ct_common::mcp::ToolRegistry::new();
+    register_bridge_manifest_install_tool(&mut reg, bridge_peer, |k| {
+        (k == "CT_MANIFEST_TRUST_ALLOWLIST").then(|| "11".repeat(32))
+    });
+    let reg = std::sync::Arc::new(reg);
+    let approval = serde_json::json!({
+        "approval_id": "00".repeat(16), "manifest_id": "00".repeat(32), "bundle_sha256": "00".repeat(32),
+        "expires_at": 1, "approver_pubkey": "00".repeat(32), "signature": "00".repeat(64),
+    });
+    let args = serde_json::json!({ "manifest_location": "https://example.invalid/m.json", "project_name": "x", "approvals": [approval] });
+    let err = bridge_call(&reg, bridge_peer, "bridge/manifest-install", args).await.unwrap_err();
+    assert!(err.contains("CT_MANIFEST_APPROVERS is not set") && err.contains("without `approvals`"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_approvals_are_private_files_removed_after_the_call() {
+    use std::os::unix::fs::PermissionsExt;
+    let approval = |id: &str| {
+        serde_json::json!({
+            "approval_id": id.repeat(16), "manifest_id": "00".repeat(32), "bundle_sha256": "00".repeat(32),
+            "expires_at": 1, "approver_pubkey": "00".repeat(32), "signature": "00".repeat(64),
+        })
+    };
+    let env = |k: &str| (k == "CT_MANIFEST_APPROVERS").then(|| "11".repeat(32));
+    let args = serde_json::json!({ "approvals": [approval("01"), approval("02")] });
+    let held = BridgeApprovals::from_args("t", &args, &env).unwrap();
+    let csv = held.lookup("CT_MANIFEST_APPROVAL").unwrap().unwrap();
+    let paths: Vec<std::path::PathBuf> = csv.split(',').map(std::path::PathBuf::from).collect();
+    assert_eq!(paths.len(), 2);
+    let dir = paths[0].parent().unwrap().to_path_buf();
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+    for p in &paths {
+        assert_eq!(std::fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
+        let back: crate::manifest_run::controls::Approval = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+        assert_eq!(back.manifest_id, "00".repeat(32));
+    }
+    assert_eq!(held.lookup("CT_MANIFEST_APPROVERS"), None, "only CT_MANIFEST_APPROVAL is decided by the caller");
+    drop(held);
+    assert!(!dir.exists(), "the approvals are removed with the call");
+
+    // No `approvals`: the agent's own CT_MANIFEST_APPROVAL stands; `[]`: the caller's (none).
+    assert_eq!(BridgeApprovals::from_args("t", &serde_json::json!({}), &env).unwrap().lookup("CT_MANIFEST_APPROVAL"), None);
+    assert_eq!(
+        BridgeApprovals::from_args("t", &serde_json::json!({ "approvals": [] }), &env).unwrap().lookup("CT_MANIFEST_APPROVAL"),
+        Some(None)
+    );
+    let bad = serde_json::json!({ "approvals": [{ "approval_id": "x" }] });
+    assert!(BridgeApprovals::from_args("t", &bad, &env).err().unwrap().contains("approvals[0]"));
+}
+
 #[test]
 fn bridge_allowlist_add_and_remove_reject_a_missing_email_without_panicking() {
     // Same ordering as manifest-install -- args validated before env/network -- so no env-var

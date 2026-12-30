@@ -18,6 +18,7 @@
 //! for this bundle (backend, compose hardening, every refusal the bundle's CURRENT compose file
 //! would earn) without a model call.
 
+use crate::manifest_run::controls::{self, AuditForward, AuditLog, Principal};
 use crate::manifest_run::{read_activation_marker, PlanTarget, Planned, ACTIVATION_MARKER_FILE};
 use installer_engine::allowlist::TrustAllowlist;
 use manifest_core::SignedTask;
@@ -78,6 +79,15 @@ pub struct HarnessCliConfig {
     /// opt-out `CT_ALLOW_UNSANDBOXED=1`); only the plan reads it -- the harness's own tools run
     /// `docker compose build`, never a Binary entrypoint.
     pub require_binary_sandbox: bool,
+    /// ADR-0006, pattern 1: `CT_MANIFEST_AUDIT_LOG`, default
+    /// `<parent of CT_HARNESS_BUNDLE_DIR>/.ct-agent-audit.jsonl` -- the same file the bundle's
+    /// activation wrote to. A run's pre-execution record goes here before the agent loop starts.
+    pub audit_log: PathBuf,
+    /// `CT_MANIFEST_AUDIT_FORWARD_URL`: a pre-execution record that cannot be forwarded refuses
+    /// the run.
+    pub audit_forward: Option<AuditForward>,
+    /// Who acts, as the audit log names them (`CT_MANIFEST_PRINCIPAL`, else the OS user).
+    pub principal: Principal,
 }
 
 /// `CT_HARNESS_BACKEND`: who executes the task prompt.
@@ -181,6 +191,30 @@ impl HarnessCliConfig {
         if models_needed && allowed_models.is_empty() {
             return Err("CT_HARNESS_ALLOWED_MODELS resolved to an empty list -- name at least one model".to_string());
         }
+        let bundle_dir = PathBuf::from(req(
+            &f,
+            "CT_HARNESS_BUNDLE_DIR",
+            "the manifest's own activation directory, <CT_MANIFEST_WORK_DIR>/<project_name>",
+        )?);
+        // The activation's own audit log by default: <CT_MANIFEST_WORK_DIR>/.ct-agent-audit.jsonl,
+        // and CT_HARNESS_BUNDLE_DIR is <CT_MANIFEST_WORK_DIR>/<project_name>.
+        let work_dir = match bundle_dir.parent() {
+            Some(p) if p.as_os_str().is_empty() => Some(PathBuf::from(".")),
+            Some(p) => Some(p.to_path_buf()),
+            None => None,
+        };
+        let audit_log = match (work_dir, opt(&f, controls::AUDIT_LOG_ENV)) {
+            (_, Some(path)) => PathBuf::from(path),
+            (Some(work_dir), None) => controls::audit_path_from(&f, &work_dir),
+            (None, None) => {
+                return Err(format!(
+                    "CT_HARNESS_BUNDLE_DIR {} has no parent directory for the audit log -- set {}",
+                    bundle_dir.display(),
+                    controls::AUDIT_LOG_ENV
+                ))
+            }
+        };
+        let audit_forward = controls::audit_forward_from(&f)?;
         let state_dir = crate::events::state_dir_from(&f).ok_or_else(|| {
             "CT_AGENT_STATE_DIR (or HOME) required -- the harness transcript is written to \
              <state dir>/harness/<manifest_id>.transcript.jsonl, outside the bundle a task may edit"
@@ -194,11 +228,7 @@ impl HarnessCliConfig {
                 "the same manifest reference used at `manifest activate` time for this bundle",
             )?,
             allowlist,
-            bundle_dir: PathBuf::from(req(
-                &f,
-                "CT_HARNESS_BUNDLE_DIR",
-                "the manifest's own activation directory, <CT_MANIFEST_WORK_DIR>/<project_name>",
-            )?),
+            bundle_dir,
             backend,
             claude_token_file: opt(&f, "CT_HARNESS_CLAUDE_TOKEN_FILE").map(PathBuf::from),
             allowed_models,
@@ -207,7 +237,29 @@ impl HarnessCliConfig {
             plan: opt(&f, "CT_HARNESS_PLAN").as_deref() == Some("1"),
             strict,
             require_binary_sandbox: installer_engine::require_binary_sandbox_from_env(&f),
+            audit_log,
+            audit_forward,
+            principal: controls::principal_from(&f),
         })
+    }
+}
+
+/// The backend as the audit log names it.
+fn backend_word(backend: &BackendChoice) -> &'static str {
+    match backend {
+        BackendChoice::LiteLlm { .. } => "litellm",
+        BackendChoice::Cli(kind) => kind.id(),
+        BackendChoice::Ollama { .. } => "ollama",
+        BackendChoice::Auto => "auto",
+    }
+}
+
+/// The report's verdict as its JSON `status` spells it.
+fn report_status(report: &harness_core::HarnessReport) -> &'static str {
+    match report {
+        harness_core::HarnessReport::Ok { .. } => "ok",
+        harness_core::HarnessReport::Rejected { .. } => "rejected",
+        harness_core::HarnessReport::Failed { .. } => "failed",
     }
 }
 
@@ -311,7 +363,62 @@ fn run_harness_blocking(cfg: HarnessCliConfig) -> Result<HarnessRun, String> {
         return Ok(HarnessRun::Plan(plan_for_bundle(&cfg, &manifest, &expected_compose, now)?));
     }
 
-    let compose_file = manifest.bundle.compose_file;
+    // ADR-0006: the pre-execution record, before the key file is read and the agent loop or any
+    // rebuild runs. A record that cannot be written (or, with a forward configured, sent) refuses
+    // the run: an unrecorded run is the one an attacker wants.
+    let audit = AuditLog::new(cfg.audit_log.clone()).with_forward(cfg.audit_forward.clone());
+    let base = {
+        use sha2::{Digest, Sha256};
+        serde_json::json!({
+            "event": "harness_run",
+            "principal": cfg.principal.name,
+            "principal_source": cfg.principal.source,
+            "manifest_id": hex32(&manifest.manifest_id),
+            "task_id": hex32(&task.task_id),
+            "task_sha256": crate::codec::hex_encode(&Sha256::digest(&task_bytes)),
+            "bundle_dir": cfg.bundle_dir.to_string_lossy(),
+            "backend": backend_word(&cfg.backend),
+            "model": controls::audit_text(&task.model),
+            "ct_agent_version": env!("CARGO_PKG_VERSION"),
+        })
+    };
+    let mut pre = base.clone();
+    pre["phase"] = "pre_execution".into();
+    pre["verdict"] = "allow".into();
+    audit
+        .append(pre, now)
+        .map_err(|e| format!("audit record not written (or not forwarded), harness run refused: {e}"))?;
+
+    let outcome = run_task(cfg, &task, manifest.bundle.compose_file, now);
+    let mut result = base;
+    result["phase"] = "result".into();
+    match &outcome {
+        Ok(report) => {
+            result["status"] = report_status(report).into();
+            if let harness_core::HarnessReport::Rejected { reason, .. } | harness_core::HarnessReport::Failed { reason, .. } =
+                report
+            {
+                result["reason"] = controls::audit_text(reason).into();
+            }
+        }
+        Err(e) => {
+            result["status"] = "error".into();
+            result["reason"] = controls::audit_text(e).into();
+        }
+    }
+    if let Err(e) = audit.append(result, crate::manifest_run::unix_now().unwrap_or(now)) {
+        eprintln!("warning: the harness run's result could not be recorded in the audit log: {e}");
+    }
+    outcome.map(HarnessRun::Report)
+}
+
+/// The run itself, after every pre-flight check and the pre-execution record.
+fn run_task(
+    cfg: HarnessCliConfig,
+    task: &SignedTask,
+    compose_file: String,
+    now: u64,
+) -> Result<harness_core::HarnessReport, String> {
     let report = match &cfg.backend {
         BackendChoice::LiteLlm { base_url, key_file } => {
             let api_key = std::fs::read_to_string(key_file)
@@ -329,7 +436,7 @@ fn run_harness_blocking(cfg: HarnessCliConfig) -> Result<HarnessRun, String> {
                 allowed_models: cfg.allowed_models,
                 now,
             };
-            harness_core::run_task_with_state_dir(&task, &cfg.allowlist, opts, &cfg.state_dir)
+            harness_core::run_task_with_state_dir(task, &cfg.allowlist, opts, &cfg.state_dir)
         }
         other => {
             let backend: Box<dyn harness_core::AgentBackend> = match other {
@@ -344,7 +451,7 @@ fn run_harness_blocking(cfg: HarnessCliConfig) -> Result<HarnessRun, String> {
                 now,
             };
             harness_core::run_with_backend(
-                &task,
+                task,
                 &cfg.allowlist,
                 &ctx,
                 backend.as_ref(),
@@ -354,7 +461,7 @@ fn run_harness_blocking(cfg: HarnessCliConfig) -> Result<HarnessRun, String> {
             )
         }
     };
-    Ok(HarnessRun::Report(report))
+    Ok(report)
 }
 
 /// The installed CLI for an explicit kind, or (None = `auto`) the first installed supported one.
@@ -581,7 +688,99 @@ mod tests {
             plan: false,
             require_binary_sandbox: true,
             strict: false,
+            // Inside the temp dir: the default (the bundle's parent) would be the system temp dir.
+            audit_log: dir.join("audit.jsonl"),
+            audit_forward: None,
+            principal: Principal { name: "ops@test".to_string(), source: "env:CT_MANIFEST_PRINCIPAL" },
         }
+    }
+
+    /// A trusted manifest/task pair with a matching marker in `dir`: every pre-flight check
+    /// passes, and (no LiteLLM key file) the run itself fails right after the pre-execution record.
+    fn ready_bundle(dir: &std::path::Path) -> HarnessCliConfig {
+        std::fs::write(dir.join("docker-compose.yml"), "services: {}").unwrap();
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let manifest_id = [7u8; 32];
+        let now = crate::manifest_run::unix_now().unwrap();
+        let manifest = signed_manifest(&key, manifest_id, now, now + 7_200);
+        let task = signed_task(&key, [9u8; 32], manifest_id, now, now + 7_200);
+        std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(dir.join("task.json"), serde_json::to_vec(&task).unwrap()).unwrap();
+        write_marker(dir, manifest_id);
+        cfg_for(dir, TrustAllowlist::parse(&hex32(&key.verifying_key().to_bytes())).unwrap())
+    }
+
+    fn audit_records(path: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_run_is_recorded_before_it_starts_and_its_result_after() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ready_bundle(dir.path());
+        let log = cfg.audit_log.clone();
+        let err = run_harness_blocking(cfg).unwrap_err();
+        assert!(err.contains("CT_HARNESS_LITELLM_KEY_FILE"), "{err}");
+        let recs = audit_records(&log);
+        assert_eq!(recs.len(), 2, "{recs:?}");
+        let (pre, result) = (&recs[0], &recs[1]);
+        assert_eq!(pre["event"], "harness_run");
+        assert_eq!(pre["phase"], "pre_execution");
+        assert_eq!(pre["verdict"], "allow");
+        assert_eq!(pre["principal"], "ops@test");
+        assert_eq!(pre["principal_source"], "env:CT_MANIFEST_PRINCIPAL");
+        assert_eq!(pre["manifest_id"], hex32(&[7u8; 32]));
+        assert_eq!(pre["bundle_dir"], dir.path().to_string_lossy().as_ref());
+        let task_bytes = std::fs::read(dir.path().join("task.json")).unwrap();
+        assert_eq!(pre["task_sha256"], crate::codec::hex_encode(&Sha256::digest(&task_bytes)));
+        assert_eq!(pre["backend"], "litellm");
+        assert_eq!(pre["model"], "local-devstral-small2");
+        assert_eq!(result["phase"], "result");
+        assert_eq!(result["status"], "error");
+        assert!(result["reason"].as_str().unwrap().contains("CT_HARNESS_LITELLM_KEY_FILE"));
+        assert_eq!(controls::verify_audit_chain(&log).unwrap(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_pre_execution_record_cannot_be_written_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ready_bundle(dir.path());
+        std::fs::write(dir.path().join("not-a-dir"), b"x").unwrap();
+        cfg.audit_log = dir.path().join("not-a-dir").join("audit.jsonl");
+        let err = run_harness_blocking(cfg).unwrap_err();
+        assert!(err.contains("harness run refused") && err.contains("audit log"), "{err}");
+        assert!(!err.contains("CT_HARNESS_LITELLM_KEY_FILE"), "refused before the run touched anything: {err}");
+    }
+
+    #[test]
+    fn a_run_whose_pre_execution_record_cannot_be_forwarded_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ready_bundle(dir.path());
+        let refusing = controls::forward_sink::start(500);
+        cfg.audit_forward =
+            controls::audit_forward_from(&|k: &str| (k == controls::AUDIT_FORWARD_URL_ENV).then(|| refusing.url.clone()))
+                .unwrap();
+        let err = run_harness_blocking(cfg).unwrap_err();
+        assert!(err.contains("harness run refused") && err.contains("not forwarded"), "{err}");
+        assert_eq!(refusing.bodies().len(), 1, "only the pre-execution record: the run never started");
+    }
+
+    #[test]
+    fn the_audit_log_defaults_to_the_activations_own() {
+        let cfg = HarnessCliConfig::from_lookup(lookup(&full_env())).unwrap();
+        assert_eq!(cfg.audit_log, PathBuf::from("/local").join(controls::AUDIT_FILE));
+        assert_eq!(cfg.audit_forward, None);
+        let mut env = full_env();
+        env.push((controls::AUDIT_LOG_ENV, "/var/log/ct/audit.jsonl"));
+        env.push((controls::PRINCIPAL_ENV, "ops@site"));
+        let cfg = HarnessCliConfig::from_lookup(lookup(&env)).unwrap();
+        assert_eq!(cfg.audit_log, PathBuf::from("/var/log/ct/audit.jsonl"));
+        assert_eq!(cfg.principal.name, "ops@site");
+        let mut env = full_env();
+        env.push((controls::AUDIT_FORWARD_URL_ENV, "http://logs.example/"));
+        assert!(HarnessCliConfig::from_lookup(lookup(&env)).unwrap_err().contains(controls::AUDIT_FORWARD_URL_ENV));
     }
 
     /// Writes the activation marker `manifest activate` would leave in `dir` for `manifest_id`.
@@ -934,6 +1133,7 @@ mod tests {
         assert!(planned.plan.refusals.iter().any(|r| r.contains("F.15-image-not-digest-pinned")), "{:?}", planned.plan);
         assert_eq!(crate::manifest_run::plan_exit_code(&planned.plan), 1);
         assert!(!dir.path().join("state").exists(), "a plan writes no transcript");
+        assert!(!dir.path().join("audit.jsonl").exists(), "a plan writes no audit record");
     }
 
     #[test]

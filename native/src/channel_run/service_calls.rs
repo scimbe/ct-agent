@@ -185,6 +185,9 @@ const HANDLER_SECRET_ENV: &[&str] = &[
     "CT_LOCAL_AUTH_PASSWORD",
     "CT_MANIFEST_HOLDER_KEY",
     "CT_MANIFEST_APPROVER_KEY",
+    // Where the audit log goes and the file with its bearer token: no LLM handler needs either.
+    "CT_MANIFEST_AUDIT_FORWARD_URL",
+    "CT_MANIFEST_AUDIT_FORWARD_TOKEN_FILE",
     "CT_MANIFEST_REGISTRY_WRITE_TOKEN",
     "CT_OIDC_TOKEN",
     "CT_RELAY_NODE_KEY",
@@ -1854,10 +1857,156 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
             Ok(enrich_manifest_list(&registry_url, body))
         }),
     );
+    register_bridge_manifest_install_tool(reg, bridge_peer, |k| std::env::var(k).ok());
+    register_bridge_manifest_plan_tool(reg, bridge_peer, |k| std::env::var(k).ok());
+}
+
+/// The most approvals one bridge call may present (`approvals`).
+pub(crate) const BRIDGE_MAX_APPROVALS: u64 = 8;
+
+/// The `approvals` argument of `bridge/manifest-install`/`-plan`: up to [`BRIDGE_MAX_APPROVALS`]
+/// approval objects, each exactly the JSON `ct-agent manifest approve` prints.
+fn bridge_approvals_prop() -> ct_common::mcp::Prop {
+    use ct_common::mcp::{Prop, Schema};
+    let hex = |n: u64, what: &str| Prop::string().min_len(n).max_len(n).describe(what);
+    Prop::array(Prop::object(Schema::object(
+        vec![
+            ("approval_id", hex(32, "32 hex, the approval's one-time id")),
+            ("manifest_id", hex(64, "64 hex, the manifest approved")),
+            ("bundle_sha256", hex(64, "64 hex, the bundle approved")),
+            ("expires_at", Prop::integer().min(0).describe("unix seconds after which the approval is void")),
+            ("approver_pubkey", hex(64, "64 hex, the approver's public key")),
+            ("signature", hex(128, "128 hex ed25519 signature")),
+        ],
+        &["approval_id", "manifest_id", "bundle_sha256", "expires_at", "approver_pubkey", "signature"],
+    )))
+    .max_items(BRIDGE_MAX_APPROVALS)
+    .describe(
+        "optional; approvals as `ct-agent manifest approve` prints them, for an agent that asks for approvals \
+         (CT_MANIFEST_APPROVERS); they replace the agent's own CT_MANIFEST_APPROVAL for this call",
+    )
+}
+
+/// Approvals a bridge caller presented, each written to its own 0600 file in a fresh 0700
+/// directory under the system temp dir, so `CT_MANIFEST_APPROVAL` can name them exactly like an
+/// operator's own files. The directory is removed when this is dropped; a consumed approval is
+/// recorded under `<CT_MANIFEST_WORK_DIR>/.ct-agent-approvals/`, not here.
+pub(crate) struct BridgeApprovals {
+    dir: Option<std::path::PathBuf>,
+    /// `None`: the caller sent no `approvals` (the agent's own CT_MANIFEST_APPROVAL applies, as
+    /// before). `Some(list)`: the caller's approvals, and only those.
+    csv: Option<Option<String>>,
+}
+
+impl Drop for BridgeApprovals {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl BridgeApprovals {
+    /// Parse and write `args.approvals`. Only the approvals come from the caller: approvers,
+    /// scope, the required count and everything else stay this agent's own (`env`).
+    pub(crate) fn from_args(
+        tool: &str,
+        args: &serde_json::Value,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
+        use crate::manifest_run::controls::{Approval, APPROVERS_ENV, APPROVAL_ENV};
+        let Some(list) = args.get("approvals") else { return Ok(Self { dir: None, csv: None }) };
+        let list = list.as_array().ok_or_else(|| format!("{tool}: `approvals` must be an array"))?;
+        if list.len() as u64 > BRIDGE_MAX_APPROVALS {
+            return Err(format!("{tool}: at most {BRIDGE_MAX_APPROVALS} approvals per call"));
+        }
+        if list.is_empty() {
+            return Ok(Self { dir: None, csv: Some(None) });
+        }
+        if env(APPROVERS_ENV).is_none_or(|v| v.trim().is_empty()) {
+            return Err(format!(
+                "{tool}: `approvals` given, but this agent asks for none ({APPROVERS_ENV} is not set on it) -- call \
+                 without `approvals`"
+            ));
+        }
+        let approvals = list
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                serde_json::from_value::<Approval>(v.clone())
+                    .map_err(|e| format!("{tool}: approvals[{i}] is not an approval as `manifest approve` prints it: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id);
+        let dir = std::env::temp_dir().join(format!("ct-agent-bridge-approvals-{}", hex_encode(&id)));
+        if dir.to_string_lossy().contains(',') {
+            return Err(format!(
+                "{tool}: the temp directory {} contains ',' and cannot be listed in {APPROVAL_ENV}",
+                dir.display()
+            ));
+        }
+        // `mut` is only needed for the Unix mode (Windows builds run with -D warnings).
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).map_err(|e| format!("{tool}: create {}: {e}", dir.display()))?;
+        let mut me = Self { dir: Some(dir.clone()), csv: None };
+        let mut paths = Vec::new();
+        for (i, a) in approvals.iter().enumerate() {
+            let path = dir.join(format!("approval-{i}.json"));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let body = serde_json::to_vec(a).map_err(|e| format!("{tool}: serialize approvals[{i}]: {e}"))?;
+            options
+                .open(&path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, &body))
+                .map_err(|e| format!("{tool}: write {}: {e}", path.display()))?;
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        me.csv = Some(Some(paths.join(",")));
+        Ok(me)
+    }
+
+    /// The `CT_MANIFEST_APPROVAL` value for this call, when the caller decides it.
+    pub(crate) fn lookup(&self, key: &str) -> Option<Option<String>> {
+        (key == crate::manifest_run::controls::APPROVAL_ENV).then(|| self.csv.clone()).flatten()
+    }
+}
+
+/// The audit principal of a bridge call: the channel-authenticated caller, never the OS user.
+fn bridge_principal(ctx: &ct_common::mcp::CallContext) -> crate::manifest_run::controls::Principal {
+    match ctx.peer {
+        Some(peer) => crate::manifest_run::controls::Principal {
+            name: format!("channel:{}", hex_encode(&peer)),
+            source: "channel_grant",
+        },
+        // Unreachable behind `bridge_traced`'s gate; never the OS user regardless.
+        None => crate::manifest_run::controls::Principal { name: "unknown".to_string(), source: "unknown" },
+    }
+}
+
+/// `bridge/manifest-install`. Split out of [`register_bridge_tools`] (which registers it with the
+/// real process environment) so the env lookup is injectable, like
+/// [`register_bridge_manifest_plan_tool`].
+pub(crate) fn register_bridge_manifest_install_tool(
+    reg: &mut ct_common::mcp::ToolRegistry,
+    bridge_peer: [u8; 32],
+    env: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+) {
     reg.register_tool_ctx(
         "bridge/manifest-install",
         "Install a manifest from this agent's configured registry. Arguments: {manifest_location, \
-         project_name} (a URL/id from bridge/manifest-list's output, and an isolated project name \
+         project_name, approvals?} (a URL/id from bridge/manifest-list's output, and an isolated project name \
          for THIS install -- the same explicit, no-default choice `ct-agent manifest activate` \
          itself always requires). The project name isolates the docker compose project AND selects \
          the per-activation directory <CT_MANIFEST_WORK_DIR>/<project_name> the bundle is unpacked \
@@ -1866,7 +2015,11 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
          Trust allowlist, work directory, and registry-ledger config all come from this agent's OWN \
          configuration (CT_MANIFEST_TRUST_ALLOWLIST[_FILE]/CT_MANIFEST_WORK_DIR/CT_MANIFEST_*), \
          never from the caller -- the portal picks WHICH manifest, never WHO is trusted to publish \
-         one. Returns the same structured InstallReport `ct-agent manifest activate` prints, plus \
+         one. When this agent asks for approvals (CT_MANIFEST_APPROVERS, CT_MANIFEST_APPROVAL_SCOPE, \
+         CT_MANIFEST_APPROVALS_REQUIRED -- all its own, never the caller's), `approvals` carries up to 8 \
+         approval objects exactly as `ct-agent manifest approve` prints them; each is consumed once. \
+         The audit log records the caller as principal channel:<its channel key>. Returns the same \
+         structured InstallReport `ct-agent manifest activate` prints, plus \
          `install_dir`. Refused unconditionally, for every caller including the bridge peer, when \
          this agent's own CT_CHANNEL_BRIDGE_DISABLE_MANIFEST_INSTALL is set -- the owner's own \
          opt-out, independent of who the bridge peer or trust allowlist otherwise trust. A binary \
@@ -1874,9 +2027,16 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
          this host, unless the agent's OWN process environment carries CT_ALLOW_UNSANDBOXED=1 -- \
          that opt-out is inherited from the agent's environment and is never caller-controlled. \
          Call bridge/manifest-plan first to see the verdict without installing.",
-        ct_common::mcp::Schema::object(vec![("manifest_location", ct_common::mcp::Prop::string().min_len(1).max_len(2048).describe("where the signed manifest is fetched from")), ("project_name", ct_common::mcp::Prop::string().min_len(1).max_len(128).describe("the project to install it as"))], &["manifest_location", "project_name"]),
-        bridge_traced("bridge/manifest-install", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, args: &serde_json::Value| {
-            if std::env::var("CT_CHANNEL_BRIDGE_DISABLE_MANIFEST_INSTALL").is_ok() {
+        ct_common::mcp::Schema::object(
+            vec![
+                ("manifest_location", ct_common::mcp::Prop::string().min_len(1).max_len(2048).describe("where the signed manifest is fetched from")),
+                ("project_name", ct_common::mcp::Prop::string().min_len(1).max_len(128).describe("the project to install it as")),
+                ("approvals", bridge_approvals_prop()),
+            ],
+            &["manifest_location", "project_name"],
+        ),
+        bridge_traced("bridge/manifest-install", bridge_peer, move |ctx: &ct_common::mcp::CallContext, args: &serde_json::Value| {
+            if env("CT_CHANNEL_BRIDGE_DISABLE_MANIFEST_INSTALL").is_some() {
                 return Err(
                     "bridge/manifest-install: disabled on this agent (CT_CHANNEL_BRIDGE_DISABLE_MANIFEST_INSTALL \
                      is set) -- unset it locally to allow remote manifest installs again"
@@ -1893,23 +2053,27 @@ pub(crate) fn register_bridge_tools(reg: &mut ct_common::mcp::ToolRegistry, brid
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "bridge/manifest-install: missing string field `project_name`".to_string())?
                 .to_string();
-            // Every OTHER field (trust allowlist, work dir, registry ledger config) still comes
-            // from this agent's own process environment, exactly like `ct-agent manifest activate`
-            // -- only which manifest and what to isolate it as are caller-supplied. That includes
+            // Kept alive until the activation returns: the files are read inside its gate.
+            let approvals = BridgeApprovals::from_args("bridge/manifest-install", args, &env)?;
+            // Every OTHER field (trust allowlist, work dir, registry ledger config, approvers and
+            // the approval scope) still comes from this agent's own process environment, exactly
+            // like `ct-agent manifest activate` -- only which manifest, what to isolate it as and
+            // the approvals presented are caller-supplied. That includes
             // `CT_MANIFEST_ALLOW_LOCAL_PATH` (ct-agent#170): the `other` arm below is what makes
             // the https://-only policy in `ActivateCliConfig::from_lookup` read the local-path
             // opt-in from THIS process, so a caller-supplied `manifest_location` can never be a
             // filesystem probe unless the agent's owner allowed local paths.
-            let cfg = crate::manifest_run::ActivateCliConfig::from_lookup(move |k| match k {
+            let mut cfg = crate::manifest_run::ActivateCliConfig::from_lookup(|k| match k {
                 "CT_MANIFEST_URL" => Some(manifest_location.clone()),
                 "CT_MANIFEST_PROJECT_NAME" => Some(project_name.clone()),
-                other => std::env::var(other).ok(),
+                other => approvals.lookup(other).unwrap_or_else(|| env(other)),
             })?;
+            cfg.principal = bridge_principal(ctx);
             let activation = tokio::runtime::Handle::current().block_on(crate::manifest_run::run_activate(cfg))?;
+            drop(approvals);
             Ok(crate::manifest_run::report_json_with_install_dir(&activation))
         }),
     );
-    register_bridge_manifest_plan_tool(reg, bridge_peer, |k| std::env::var(k).ok());
 }
 
 /// `bridge/manifest-plan` (scimbe/ct-agent#183): the dry run of `bridge/manifest-install`, so the
@@ -1932,7 +2096,8 @@ pub(crate) fn register_bridge_manifest_plan_tool(
         "Dry-run a manifest install (#183): what bridge/manifest-install WOULD do on this agent's \
          host, computed without fetching a bundle, creating a directory, or running anything (a \
          binary manifest probes the sandbox backend, nothing more). Arguments: {manifest_location, \
-         project_name}, exactly as bridge/manifest-install takes them. Returns the plan JSON: \
+         project_name, approvals?}, exactly as bridge/manifest-install takes them (the approvals are \
+         checked, never consumed: a spent or missing one is a refusal). Returns the plan JSON: \
          `backend` (the sandbox backend a binary run would use; null for compose or an unsandboxed \
          opt-out run), `argv_preview` (secret values redacted), `compose_overrides` (the hardening \
          every compose service must carry), `refusals` (EVERY reason the install would be rejected, \
@@ -1943,8 +2108,15 @@ pub(crate) fn register_bridge_manifest_plan_tool(
          read); the real install scans the unpacked bundle. Trust allowlist, work directory and the \
          CT_ALLOW_UNSANDBOXED opt-out come from this agent's OWN environment, never from the caller. \
          Not gated by CT_CHANNEL_BRIDGE_DISABLE_MANIFEST_INSTALL: a plan installs nothing.",
-        ct_common::mcp::Schema::object(vec![("manifest_location", ct_common::mcp::Prop::string().min_len(1).max_len(2048).describe("where the signed manifest is fetched from")), ("project_name", ct_common::mcp::Prop::string().min_len(1).max_len(128).describe("the project to plan it as"))], &["manifest_location", "project_name"]),
-        bridge_traced("bridge/manifest-plan", bridge_peer, move |_ctx: &ct_common::mcp::CallContext, args: &serde_json::Value| {
+        ct_common::mcp::Schema::object(
+            vec![
+                ("manifest_location", ct_common::mcp::Prop::string().min_len(1).max_len(2048).describe("where the signed manifest is fetched from")),
+                ("project_name", ct_common::mcp::Prop::string().min_len(1).max_len(128).describe("the project to plan it as")),
+                ("approvals", bridge_approvals_prop()),
+            ],
+            &["manifest_location", "project_name"],
+        ),
+        bridge_traced("bridge/manifest-plan", bridge_peer, move |ctx: &ct_common::mcp::CallContext, args: &serde_json::Value| {
             let manifest_location = args
                 .get("manifest_location")
                 .and_then(|v| v.as_str())
@@ -1955,15 +2127,18 @@ pub(crate) fn register_bridge_manifest_plan_tool(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "bridge/manifest-plan: missing string field `project_name`".to_string())?
                 .to_string();
-            let cfg = crate::manifest_run::PlanCliConfig::from_lookup(|k| match k {
+            let approvals = BridgeApprovals::from_args("bridge/manifest-plan", args, &env)?;
+            let mut cfg = crate::manifest_run::PlanCliConfig::from_lookup(|k| match k {
                 "CT_MANIFEST_URL" => Some(manifest_location.clone()),
                 "CT_MANIFEST_PROJECT_NAME" => Some(project_name.clone()),
                 // Never a caller path (see the doc above); `create`'s meaning of this variable
                 // in the agent's environment is a path INSIDE a bundle and must not be scanned.
                 "CT_MANIFEST_COMPOSE_FILE" => None,
-                other => env(other),
+                other => approvals.lookup(other).unwrap_or_else(|| env(other)),
             })?;
+            cfg.activate.principal = bridge_principal(ctx);
             let planned = crate::manifest_run::run_plan_blocking(cfg)?;
+            drop(approvals);
             Ok(crate::manifest_run::plan_json_with_install_dir(&planned))
         }),
     );

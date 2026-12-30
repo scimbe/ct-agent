@@ -31,7 +31,9 @@
 
 pub mod controls;
 #[cfg(all(test, unix))]
-mod controls_e2e_tests;
+pub(crate) mod controls_e2e_tests;
+pub mod link;
+pub mod mcp_tools;
 pub mod reconcile;
 
 use crate::codec::hex_encode;
@@ -573,8 +575,18 @@ pub struct ActivateCliConfig {
     pub approval: ApprovalPolicy,
     /// ADR-0006, pattern 1: the audit log the pre-execution record goes to.
     pub audit_log: PathBuf,
+    /// `CT_MANIFEST_AUDIT_FORWARD_URL` (+ token file): where every record is also sent. A
+    /// pre-execution record that cannot be forwarded refuses the activation.
+    pub audit_forward: Option<controls::AuditForward>,
     /// Who acts, as the audit log names them.
     pub principal: Principal,
+    /// Set by `manifest up` (and its MCP tool) to the [`manifest_digest`] its plan showed: the
+    /// gate refuses an activation whose freshly fetched manifest has any other signed content, so
+    /// what runs is what was planned even if the manifest at the URL changed in between. The
+    /// digest, not the `manifest_id`: the id is the publisher's choice, so a second signed
+    /// manifest (another version, bundle, kind, environment or expiry) can carry the same one.
+    /// `None` elsewhere.
+    pub expected_manifest_digest: Option<String>,
 }
 
 pub struct RegistryActivationConfig {
@@ -606,6 +618,7 @@ impl ActivateCliConfig {
     pub fn from_lookup(f: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let strict = controls::check_strict_env(&f, false)?;
         let approval = controls::approval_policy_from(&f)?;
+        let audit_forward = controls::audit_forward_from(&f)?;
         let allowlist = allowlist_from(&f)?;
         let registry_url = opt(&f, "CT_MANIFEST_REGISTRY_URL");
         let registry = match registry_url {
@@ -659,12 +672,14 @@ impl ActivateCliConfig {
                 &opt(&f, "CT_MANIFEST_PROTECTED_NAMES").unwrap_or_default(),
             ),
             audit_log: controls::audit_path_from(&f, &work_dir),
+            audit_forward,
             work_dir,
             registry,
             require_binary_sandbox: installer_engine::require_binary_sandbox_from_env(&f),
             strict,
             approval,
             principal: controls::principal_from(&f),
+            expected_manifest_digest: None,
         })
     }
 }
@@ -737,6 +752,15 @@ pub struct ActivationMarker {
     pub bundle_sha256: Option<String>,
 }
 
+/// 64-hex sha256 of `manifest`'s signing preimage ([`ServiceManifest::preimage`]): everything the
+/// publisher's signature covers -- id, publisher, name, version, kind, bundle, env template,
+/// verify, validity window, environment, `requires`. Two manifests with the same digest are the
+/// same signed content; the `manifest_id` alone does not say that.
+pub fn manifest_digest(manifest: &ServiceManifest) -> String {
+    use sha2::{Digest, Sha256};
+    hex_encode(&Sha256::digest(manifest.preimage()))
+}
+
 /// What the pre-execution gate learned about the verified manifest, for the marker.
 #[derive(Debug, Clone, Default)]
 struct GateSeen {
@@ -757,8 +781,9 @@ pub(crate) fn kind_word(kind: InstallerKind) -> &'static str {
 
 /// The pre-execution gate of `manifest activate` (ADR-0006): strict mode's word on unknown keys,
 /// the approval check and its consumption, then the audit record -- and only when that record is
-/// on disk may the activation run. The approval is consumed BEFORE the record, so the record never
-/// says `allow` for an approval that turned out to be spent; an approval consumed for a record
+/// on disk may the activation run. Every approval offered (N of M: all of them, also a second one
+/// of an approver who already counted) is consumed BEFORE the record, so the record never says
+/// `allow` for an approval that turned out to be spent; an approval consumed for a record
 /// that then fails to write stays spent (ADR-0006: consumed means consumed). A refusal is recorded
 /// too (best effort: the refusal stands whether or not its record could be written).
 #[allow(clippy::too_many_arguments)]
@@ -771,36 +796,50 @@ fn pre_execution_gate(
     approvals_dir: &Path,
     now: u64,
     seen: &std::sync::Mutex<GateSeen>,
+    expected_manifest_digest: Option<&str>,
 ) -> Result<(), String> {
     let m = pre.manifest;
+    // Name, version and the unknown keys are the publisher's text: capped (`controls::audit_text`,
+    // `audit_list`), so a hostile manifest cannot write a line that bricks the log.
+    let (unknown_fields, unknown_omitted) = controls::audit_list(pre.unknown_fields);
+    let digest = manifest_digest(m);
     let mut record = serde_json::json!({
         "event": "manifest_activate",
         "phase": "pre_execution",
         "principal": principal.name,
         "principal_source": principal.source,
         "manifest_id": pre.manifest_id,
-        "manifest_name": m.name,
-        "manifest_version": m.version,
+        "manifest_digest": digest,
+        "manifest_name": controls::audit_text(&m.name),
+        "manifest_version": controls::audit_text(&m.version),
         "installer_kind": kind_word(m.installer_kind),
         "publisher_pubkey": pre.publisher_pubkey,
         "bundle_sha256": pre.bundle_sha256,
         "project_name": pre.project_name,
         "approval_reasons": pre.approval_reasons,
-        "unknown_fields": pre.unknown_fields,
+        "unknown_fields": unknown_fields,
         "ct_agent_version": env!("CARGO_PKG_VERSION"),
     });
-    let decision = controls::strict_unknown_fields_refusal(strict, pre.unknown_fields)
+    if unknown_omitted > 0 {
+        record["unknown_fields_omitted"] = unknown_omitted.into();
+    }
+    let changed = expected_manifest_digest.filter(|want| !want.eq_ignore_ascii_case(&digest)).map(|want| {
+        format!(
+            "manifest_changed_since_plan: the plan was for manifest content {want}, the manifest fetched now is {} \
+             with content {digest}; plan again",
+            pre.manifest_id
+        )
+    });
+    let decision = changed
+        .or_else(|| controls::strict_unknown_fields_refusal(strict, pre.unknown_fields))
         .map_or(Ok(()), Err)
         .and_then(|()| controls::check_approval(approval, &pre.approval_reasons, pre.manifest_id, &pre.bundle_sha256, now))
-        .and_then(|check| match &check.to_consume {
-            Some(a) => controls::consume_approval(approvals_dir, a, now).map(|()| check),
-            None => Ok(check),
-        });
+        .and_then(|check| controls::consume_approvals(approvals_dir, &check.to_consume, now).map(|()| check));
     let check = match decision {
         Ok(check) => check,
         Err(reason) => {
             record["verdict"] = "deny".into();
-            record["reason"] = reason.clone().into();
+            record["reason"] = controls::audit_text(&reason).into();
             if let Err(e) = audit.append(record, now) {
                 eprintln!("ct-agent manifest: the refusal could not be recorded: {e}");
             }
@@ -809,7 +848,7 @@ fn pre_execution_gate(
     };
     record["verdict"] = "allow".into();
     record["approval"] = check.record;
-    audit.append(record, now).map_err(|e| format!("audit record not written, activation refused: {e}"))?;
+    audit.append(record, now).map_err(|e| format!("audit record not written (or not forwarded), activation refused: {e}"))?;
     *seen.lock().unwrap_or_else(|p| p.into_inner()) = GateSeen {
         expires_at: Some(m.expires_at),
         installer_kind: Some(kind_word(m.installer_kind).to_string()),
@@ -932,11 +971,35 @@ pub(crate) fn prepare_activation_dir(work_dir: &Path, project_name: &str) -> Res
     Ok(install_dir)
 }
 
-/// Write `marker` as pretty JSON to `<install_dir>/ACTIVATION_MARKER_FILE`.
+/// Write `marker` as pretty JSON to `<install_dir>/ACTIVATION_MARKER_FILE`. The directory has
+/// held the bundle's files (and a Binary bundle has run in it) by now, so the marker path may be
+/// a symlink planted to redirect the write: one is refused, and the marker is written to a fresh
+/// file in the same directory (`create_new`, so never through a link) and `rename`d into place,
+/// which replaces whatever is at the path rather than following it.
 pub(crate) fn write_activation_marker(install_dir: &Path, marker: &ActivationMarker) -> Result<(), String> {
+    use rand::RngCore;
+    use std::io::Write;
     let path = install_dir.join(ACTIVATION_MARKER_FILE);
     let json = serde_json::to_string_pretty(marker).map_err(|e| format!("serialize activation marker: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("write activation marker {}: {e}", path.display()))
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "activation marker {} is a symlink -- refusing to write through it (something in the bundle put it there)",
+            path.display()
+        ));
+    }
+    let mut id = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut id);
+    let tmp = install_dir.join(format!("{ACTIVATION_MARKER_FILE}.{}.tmp", hex_encode(&id)));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(json.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("write activation marker {}: {e}", path.display())
+    })
 }
 
 /// Read `<dir>/ACTIVATION_MARKER_FILE`: `Ok(None)` when there is no marker at all, `Err` when
@@ -965,9 +1028,10 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
     let now = unix_now()?;
     let install_dir = prepare_activation_dir(&cfg.work_dir, &cfg.project_name)?;
     let registry = cfg.registry;
-    let audit = controls::AuditLog::new(cfg.audit_log.clone());
+    let audit = controls::AuditLog::new(cfg.audit_log.clone()).with_forward(cfg.audit_forward.clone());
     let principal = cfg.principal.clone();
     let (strict, approval) = (cfg.strict, cfg.approval.clone());
+    let expected_manifest_digest = cfg.expected_manifest_digest.clone();
     let approvals_dir = cfg.work_dir.join(controls::APPROVALS_DIR);
     let seen = std::sync::Arc::new(std::sync::Mutex::new(GateSeen::default()));
     let gate_seen = seen.clone();
@@ -986,7 +1050,17 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
     let project = opts.project_name.clone();
     let report = tokio::task::spawn_blocking(move || {
         installer_engine::activate_gated(opts, &|pre| {
-            pre_execution_gate(pre, strict, &approval, &gate_audit, &gate_principal, &approvals_dir, now, &gate_seen)
+            pre_execution_gate(
+                pre,
+                strict,
+                &approval,
+                &gate_audit,
+                &gate_principal,
+                &approvals_dir,
+                now,
+                &gate_seen,
+                expected_manifest_digest.as_deref(),
+            )
         })
     })
     .await
@@ -1002,18 +1076,24 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
         "project_name": project,
     });
     match &report {
+        // The engine's texts quote the manifest (a signature refusal lists every unknown key):
+        // capped like every foreign text in the log.
         InstallReport::Rejected { reason, manifest_id } => {
-            result["reason"] = reason.clone().into();
-            result["manifest_id"] = manifest_id.clone().into();
+            result["reason"] = controls::audit_text(reason).into();
+            result["manifest_id"] = manifest_id.as_deref().map(controls::audit_text).into();
         }
         InstallReport::Failed { manifest_id, step, detail, .. } => {
-            result["manifest_id"] = manifest_id.clone().into();
-            result["step"] = step.clone().into();
-            result["detail"] = detail.chars().take(500).collect::<String>().into();
+            result["manifest_id"] = controls::audit_text(manifest_id).into();
+            result["step"] = controls::audit_text(step).into();
+            result["detail"] = controls::audit_text(detail).into();
         }
-        InstallReport::Ok { manifest_id, .. } => result["manifest_id"] = manifest_id.clone().into(),
+        InstallReport::Ok { manifest_id, .. } => result["manifest_id"] = controls::audit_text(manifest_id).into(),
     }
-    if let Err(e) = audit.append(result, unix_now().unwrap_or(now)) {
+    // On the blocking pool: with a forward configured the append waits for the POST.
+    let result_audit = audit.clone();
+    let ts = unix_now().unwrap_or(now);
+    let appended = tokio::task::spawn_blocking(move || result_audit.append(result, ts)).await;
+    if let Err(e) = appended.map_err(|e| e.to_string()).and_then(|r| r) {
         eprintln!("warning: the activation's result could not be recorded in the audit log: {e}");
     }
     // ct-agent#178: one structured line per activation, whatever its verdict.
@@ -1124,9 +1204,11 @@ pub struct Planned {
     pub install_dir: PathBuf,
     /// 64-hex `manifest_id`.
     pub manifest_id: String,
+    /// [`manifest_digest`] of the manifest planned: what `manifest up` binds its activation to.
+    pub manifest_digest: String,
 }
 
-/// The [`Plan`] as JSON with `would_refuse`, `install_dir` and `manifest_id` added next to its
+/// The [`Plan`] as JSON with `would_refuse`, `install_dir`, `manifest_id` and `manifest_digest` added next to its
 /// own fields -- one object, so `bridge/manifest-plan`'s caller (the portal) gets the verdict
 /// without re-deriving it from `refusals`. Same shape discipline as
 /// [`report_json_with_install_dir`]; the fallback object mirrors `Plan::to_json`'s own.
@@ -1141,6 +1223,7 @@ pub fn plan_json_with_install_dir(p: &Planned) -> serde_json::Value {
             serde_json::Value::String(p.install_dir.to_string_lossy().into_owned()),
         );
         map.insert("manifest_id".to_string(), serde_json::Value::String(p.manifest_id.clone()));
+        map.insert("manifest_digest".to_string(), serde_json::Value::String(p.manifest_digest.clone()));
     }
     value
 }
@@ -1253,8 +1336,14 @@ pub fn run_plan_blocking(cfg: PlanCliConfig) -> Result<Planned, String> {
     }
     let reasons = installer_engine::approval_reasons(&manifest, target.require_binary_sandbox);
     let bundle = hex_encode(&manifest.bundle.sha256);
-    if let Err(e) = controls::check_approval(&cfg.activate.approval, &reasons, &hex_encode(&manifest.manifest_id), &bundle, now) {
-        extra.push(format!("approval: {e}"));
+    match controls::check_approval(&cfg.activate.approval, &reasons, &hex_encode(&manifest.manifest_id), &bundle, now) {
+        Err(e) => extra.push(format!("approval: {e}")),
+        Ok(check) => {
+            // Checked, never consumed: a plan only says whether one is spent already.
+            if let Some(spent) = controls::spent_approval(&cfg.activate.work_dir.join(controls::APPROVALS_DIR), &check.to_consume) {
+                extra.push(format!("approval: {spent}"));
+            }
+        }
     }
     Ok(plan_for_manifest_with(target, &manifest, compose_yaml, now, extra))
 }
@@ -1286,7 +1375,12 @@ pub fn plan_for_manifest_with(
         crate::events::MANIFEST_PLAN,
         serde_json::json!({ "would_refuse": plan.would_refuse(), "backend": plan.backend }),
     );
-    Planned { plan, install_dir: target.install_dir, manifest_id: hex_encode(&manifest.manifest_id) }
+    Planned {
+        plan,
+        install_dir: target.install_dir,
+        manifest_id: hex_encode(&manifest.manifest_id),
+        manifest_digest: manifest_digest(manifest),
+    }
 }
 
 /// `ct-agent manifest approve` (ADR-0006, pattern 2): fetch and verify the manifest at
@@ -1795,6 +1889,45 @@ mod tests {
         let err = prepare_activation_dir(&work_dir, "proj").unwrap_err();
         assert!(err.contains("symlink"), "{err}");
         assert!(err.contains("CT_MANIFEST_PROJECT_NAME"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_activation_marker_is_never_written_through_a_planted_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("proj");
+        std::fs::create_dir(&install).unwrap();
+        let marker = ActivationMarker {
+            manifest_id: "ab".repeat(32),
+            publisher_pubkey: "cd".repeat(32),
+            project_name: "proj".to_string(),
+            activated_at: 1,
+            ct_agent_version: "test".to_string(),
+            expires_at: Some(2),
+            installer_kind: Some("binary".to_string()),
+            bundle_sha256: None,
+        };
+        // What a bundle could leave behind: a link at the marker's path to a file outside.
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, install.join(ACTIVATION_MARKER_FILE)).unwrap();
+        let err = write_activation_marker(&install, &marker).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me", "the link was not followed");
+        // A dangling link too (the plain `fs::write` would have created its target).
+        std::fs::remove_file(install.join(ACTIVATION_MARKER_FILE)).unwrap();
+        let target = tmp.path().join("created-through-link");
+        std::os::unix::fs::symlink(&target, install.join(ACTIVATION_MARKER_FILE)).unwrap();
+        assert!(write_activation_marker(&install, &marker).is_err());
+        assert!(!target.exists());
+
+        // A regular file planted there is replaced, and no temporary file is left behind.
+        std::fs::remove_file(install.join(ACTIVATION_MARKER_FILE)).unwrap();
+        std::fs::write(install.join(ACTIVATION_MARKER_FILE), b"{\"forged\":1}").unwrap();
+        write_activation_marker(&install, &marker).unwrap();
+        assert_eq!(read_activation_marker(&install).unwrap(), Some(marker));
+        let names: Vec<_> = std::fs::read_dir(&install).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, [std::ffi::OsString::from(ACTIVATION_MARKER_FILE)]);
     }
 
     #[test]

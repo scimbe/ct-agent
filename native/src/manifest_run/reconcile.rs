@@ -35,6 +35,8 @@ pub struct ReconcileConfig {
     pub on_expiry: OnExpiry,
     pub strict: bool,
     pub audit_log: PathBuf,
+    /// `CT_MANIFEST_AUDIT_FORWARD_URL`: a record that cannot be forwarded is a stderr warning.
+    pub audit_forward: Option<controls::AuditForward>,
     pub principal: Principal,
 }
 
@@ -60,6 +62,7 @@ impl ReconcileConfig {
         Ok(Self {
             allowlist: allowlist_from(&f)?,
             audit_log: controls::audit_path_from(&f, &work_dir),
+            audit_forward: controls::audit_forward_from(&f)?,
             principal: controls::principal_from(&f),
             work_dir,
             on_expiry,
@@ -73,7 +76,8 @@ impl ReconcileConfig {
 pub struct Reconciled {
     /// The activation directory's name.
     pub dir: String,
-    /// `valid`, `stopped`, `flagged`, `retry`, `unknown` or `not_running`.
+    /// `valid`, `stopped`, `flagged`, `retry`, `unknown` or `not_running` (and, in a dry run,
+    /// `would_stop` in place of `stopped`).
     pub outcome: &'static str,
     pub manifest_id: Option<String>,
     /// Why the activation does not pass (`expired`, `publisher_not_trusted`), or why its state is
@@ -92,14 +96,40 @@ impl Reconciled {
     }
 }
 
-/// The exit code of a run: 1 if any stop failed, else 2 if anything is flagged or unknown, else 0.
-pub fn exit_code(results: &[Reconciled]) -> i32 {
-    if results.iter().any(|r| r.outcome == "retry") {
-        1
-    } else if results.iter().any(|r| matches!(r.outcome, "flagged" | "unknown")) {
-        2
-    } else {
-        0
+/// The exit code of a run strict mode refused (`CT_MANIFEST_STRICT=1` and an `unknown`
+/// activation): distinct from 1 (a stop failed) and 2 (flagged/unknown without strict).
+pub const STRICT_REFUSED_EXIT: i32 = 3;
+
+/// What one reconcile run did: every outcome -- stops included, they happened -- and, under
+/// `CT_MANIFEST_STRICT=1`, strict mode's refusal of the activations whose state cannot be told.
+/// The refusal does not hide the outcomes: the caller reports both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileRun {
+    pub results: Vec<Reconciled>,
+    pub strict_refused: Option<String>,
+}
+
+impl ReconcileRun {
+    /// 1 if any stop failed, else 3 ([`STRICT_REFUSED_EXIT`]) if strict mode refused, else 2 if
+    /// anything is flagged or unknown, else 0.
+    pub fn exit_code(&self) -> i32 {
+        if self.results.iter().any(|r| r.outcome == "retry") {
+            1
+        } else if self.strict_refused.is_some() {
+            STRICT_REFUSED_EXIT
+        } else if self.results.iter().any(|r| matches!(r.outcome, "flagged" | "unknown")) {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// `{activations: [...], strict_refused: null | "..."}`.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "activations": self.results.iter().map(Reconciled::to_json).collect::<Vec<_>>(),
+            "strict_refused": self.strict_refused,
+        })
     }
 }
 
@@ -151,9 +181,29 @@ fn tail(s: &str) -> String {
 /// Check every activation directory under `cfg.work_dir`. Each outcome is recorded; a record that
 /// cannot be written is reported on stderr and does not stop the run (a stop must not wait for a
 /// full disk).
-pub fn run_reconcile(cfg: &ReconcileConfig, stop: &Stopper<'_>) -> Result<Vec<Reconciled>, String> {
+pub fn run_reconcile(cfg: &ReconcileConfig, stop: &Stopper<'_>) -> Result<ReconcileRun, String> {
+    reconcile_all(cfg, stop, true)
+}
+
+/// What [`run_reconcile`] WOULD do, changing nothing: no stop, no audit record. An activation it
+/// would stop is reported as `would_stop` (with the reason); every other outcome is the one the
+/// real run would report (`flagged` under `CT_MANIFEST_ON_EXPIRY=flag`). Strict mode refuses as
+/// in the real run.
+pub fn run_reconcile_dry(cfg: &ReconcileConfig) -> Result<ReconcileRun, String> {
+    let mut run = reconcile_all(cfg, &|_: &Path, _: &str| Ok(()), false)?;
+    for r in &mut run.results {
+        if r.outcome == "stopped" {
+            r.outcome = "would_stop";
+        }
+    }
+    Ok(run)
+}
+
+/// `Err` only when nothing could be checked (the work directory is unreadable); strict mode's
+/// word comes back in [`ReconcileRun::strict_refused`], after whatever was stopped.
+fn reconcile_all(cfg: &ReconcileConfig, stop: &Stopper<'_>, record: bool) -> Result<ReconcileRun, String> {
     let now = unix_now()?;
-    let audit = AuditLog::new(cfg.audit_log.clone());
+    let audit = AuditLog::new(cfg.audit_log.clone()).with_forward(cfg.audit_forward.clone());
     let mut dirs: Vec<_> = std::fs::read_dir(&cfg.work_dir)
         .map_err(|e| format!("read CT_MANIFEST_WORK_DIR {}: {e}", cfg.work_dir.display()))?
         .filter_map(Result::ok)
@@ -171,8 +221,11 @@ pub fn run_reconcile(cfg: &ReconcileConfig, stop: &Stopper<'_>) -> Result<Vec<Re
             Err(e) => Reconciled { dir: name, outcome: "unknown", manifest_id: None, reason: Some(e) },
             Ok(Some(marker)) => reconcile_one(cfg, &dir, name, &marker, now, stop),
         };
-        if result.outcome != "not_running" {
+        if record && result.outcome != "not_running" {
             let mut record = result.to_json();
+            // The marker is a file in a directory foreign code ran in: its texts are capped.
+            record["manifest_id"] = result.manifest_id.as_deref().map(controls::audit_text).into();
+            record["reason"] = result.reason.as_deref().map(controls::audit_text).into();
             record["event"] = "manifest_reconcile".into();
             record["principal"] = cfg.principal.name.clone().into();
             record["principal_source"] = cfg.principal.source.into();
@@ -182,16 +235,14 @@ pub fn run_reconcile(cfg: &ReconcileConfig, stop: &Stopper<'_>) -> Result<Vec<Re
         }
         results.push(result);
     }
-    if cfg.strict {
-        let unknown: Vec<_> = results.iter().filter(|r| r.outcome == "unknown").map(|r| r.dir.as_str()).collect();
-        if !unknown.is_empty() {
-            return Err(format!(
-                "{}=1 refuses activations whose state cannot be told: {unknown:?} (re-activate them, or remove them)",
-                controls::STRICT_ENV
-            ));
-        }
-    }
-    Ok(results)
+    let unknown: Vec<_> = results.iter().filter(|r| r.outcome == "unknown").map(|r| r.dir.as_str()).collect();
+    let strict_refused = (cfg.strict && !unknown.is_empty()).then(|| {
+        format!(
+            "{}=1 refuses activations whose state cannot be told: {unknown:?} (re-activate them, or remove them)",
+            controls::STRICT_ENV
+        )
+    });
+    Ok(ReconcileRun { results, strict_refused })
 }
 
 fn reconcile_one(
@@ -204,6 +255,18 @@ fn reconcile_one(
 ) -> Reconciled {
     let manifest_id = Some(marker.manifest_id.clone());
     let res = |outcome, reason| Reconciled { dir: name.clone(), outcome, manifest_id: manifest_id.clone(), reason };
+    // The activation directory IS the project's name (`prepare_activation_dir`); a marker naming
+    // another project was not written for this directory (or was rewritten by what ran in it),
+    // and stopping the project it names would stop somebody else's.
+    if marker.project_name != name {
+        return res(
+            "unknown",
+            Some(format!(
+                "the activation marker names project {:?}, not this directory's {name:?}",
+                controls::audit_text(&marker.project_name)
+            )),
+        );
+    }
     match marker.installer_kind.as_deref() {
         Some("compose") => {}
         Some(_) => return res("not_running", None),
@@ -216,7 +279,7 @@ fn reconcile_one(
     };
     match cfg.on_expiry {
         OnExpiry::Flag => res("flagged", Some(why)),
-        OnExpiry::Stop => match stop(dir, &marker.project_name) {
+        OnExpiry::Stop => match stop(dir, &name) {
             Ok(()) => res("stopped", Some(why)),
             Err(e) => res("retry", Some(format!("{why}; stop failed: {e}"))),
         },
@@ -251,6 +314,7 @@ mod tests {
             on_expiry,
             strict,
             audit_log: work_dir.join(controls::AUDIT_FILE),
+            audit_forward: None,
             principal: Principal { name: "test".into(), source: "os_user" },
         }
     }
@@ -279,7 +343,8 @@ mod tests {
             stopped.borrow_mut().push(project.to_string());
             if project == "e-stopfails" { Err("daemon gone".to_string()) } else { Ok(()) }
         };
-        let results = run_reconcile(&cfg(root.path(), OnExpiry::Stop, PUB, false), &stop).unwrap();
+        let run = run_reconcile(&cfg(root.path(), OnExpiry::Stop, PUB, false), &stop).unwrap();
+        let results = &run.results;
         let got: Vec<_> = results.iter().map(|r| (r.dir.as_str(), r.outcome)).collect();
         assert_eq!(
             got,
@@ -293,7 +358,7 @@ mod tests {
             ]
         );
         assert_eq!(*stopped.borrow(), ["b-expired", "e-stopfails"]);
-        assert_eq!(exit_code(&results), 1);
+        assert_eq!(run.exit_code(), 1);
         assert_eq!(controls::verify_audit_chain(&root.path().join(controls::AUDIT_FILE)).unwrap(), 5);
     }
 
@@ -304,14 +369,84 @@ mod tests {
         activation(root.path(), "a", &marker("a", Some("compose"), Some(far)));
         let other = "44".repeat(32);
         let never = |_: &Path, _: &str| -> Result<(), String> { panic!("flag never stops") };
-        let results = run_reconcile(&cfg(root.path(), OnExpiry::Flag, &other, false), &never).unwrap();
-        assert_eq!(results[0].outcome, "flagged");
-        assert_eq!(results[0].reason.as_deref(), Some("publisher_not_trusted"));
-        assert_eq!(exit_code(&results), 2);
+        let run = run_reconcile(&cfg(root.path(), OnExpiry::Flag, &other, false), &never).unwrap();
+        assert_eq!(run.results[0].outcome, "flagged");
+        assert_eq!(run.results[0].reason.as_deref(), Some("publisher_not_trusted"));
+        assert_eq!(run.exit_code(), 2);
 
         activation(root.path(), "b", &marker("b", None, None));
-        let err = run_reconcile(&cfg(root.path(), OnExpiry::Flag, PUB, true), &never).unwrap_err();
-        assert!(err.contains("\"b\""), "{err}");
+        let run = run_reconcile(&cfg(root.path(), OnExpiry::Flag, PUB, true), &never).unwrap();
+        assert!(run.strict_refused.as_deref().unwrap().contains("\"b\""), "{run:?}");
+        assert_eq!(run.exit_code(), STRICT_REFUSED_EXIT);
+    }
+
+    #[test]
+    fn strict_reports_every_stop_it_made_before_refusing() {
+        let root = tempfile::tempdir().unwrap();
+        activation(root.path(), "a-expired", &marker("a-expired", Some("compose"), Some(1)));
+        activation(root.path(), "b-old", &marker("b-old", None, None));
+        let stopped = RefCell::new(Vec::new());
+        let stop = |_: &Path, p: &str| {
+            stopped.borrow_mut().push(p.to_string());
+            Ok(())
+        };
+        let run = run_reconcile(&cfg(root.path(), OnExpiry::Stop, PUB, true), &stop).unwrap();
+        assert_eq!(*stopped.borrow(), ["a-expired"]);
+        let got: Vec<_> = run.results.iter().map(|r| (r.dir.as_str(), r.outcome)).collect();
+        assert_eq!(got, [("a-expired", "stopped"), ("b-old", "unknown")], "the stop is reported, not hidden");
+        assert_eq!(run.exit_code(), STRICT_REFUSED_EXIT);
+        let json = run.to_json();
+        assert_eq!(json["activations"][0]["outcome"], "stopped");
+        assert!(json["strict_refused"].as_str().unwrap().contains("CT_MANIFEST_STRICT=1"));
+        assert_eq!(controls::verify_audit_chain(&root.path().join(controls::AUDIT_FILE)).unwrap(), 2, "both recorded");
+
+        let dry = run_reconcile_dry(&cfg(root.path(), OnExpiry::Stop, PUB, true)).unwrap();
+        assert_eq!((dry.results[0].outcome, dry.exit_code()), ("would_stop", STRICT_REFUSED_EXIT));
+        let clean = run_reconcile(&cfg(root.path(), OnExpiry::Stop, PUB, false), &stop).unwrap();
+        assert_eq!((clean.strict_refused.as_deref(), clean.exit_code(), clean.to_json()["strict_refused"].is_null()), (None, 2, true));
+    }
+
+    #[test]
+    fn a_marker_naming_another_project_is_unknown_and_nothing_is_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        activation(root.path(), "mine", &marker("theirs", Some("compose"), Some(1)));
+        let never = |_: &Path, p: &str| -> Result<(), String> { panic!("stopped {p}") };
+        let run = run_reconcile(&cfg(root.path(), OnExpiry::Stop, PUB, false), &never).unwrap();
+        assert_eq!((run.results[0].dir.as_str(), run.results[0].outcome), ("mine", "unknown"));
+        let reason = run.results[0].reason.as_deref().unwrap();
+        assert!(reason.contains("\"theirs\"") && reason.contains("\"mine\""), "{reason}");
+        assert_eq!(run.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_forwarded_does_not_stop_a_stop() {
+        let root = tempfile::tempdir().unwrap();
+        activation(root.path(), "a", &marker("a", Some("compose"), Some(1)));
+        let refusing = controls::forward_sink::start(500);
+        let mut c = cfg(root.path(), OnExpiry::Stop, PUB, false);
+        c.audit_forward = controls::audit_forward_from(&|k: &str| {
+            (k == controls::AUDIT_FORWARD_URL_ENV).then(|| refusing.url.clone())
+        })
+        .unwrap();
+        let results = run_reconcile(&c, &|_: &Path, _: &str| Ok(())).unwrap().results;
+        assert_eq!(results[0].outcome, "stopped");
+        assert_eq!(refusing.bodies().len(), 1, "the forward was tried");
+        assert_eq!(controls::verify_audit_chain(&root.path().join(controls::AUDIT_FILE)).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_dry_run_stops_nothing_and_records_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let far = unix_now().unwrap() + 3600;
+        activation(root.path(), "a-valid", &marker("a-valid", Some("compose"), Some(far)));
+        activation(root.path(), "b-expired", &marker("b-expired", Some("compose"), Some(1)));
+        let results = run_reconcile_dry(&cfg(root.path(), OnExpiry::Stop, PUB, false)).unwrap().results;
+        let got: Vec<_> = results.iter().map(|r| (r.dir.as_str(), r.outcome)).collect();
+        assert_eq!(got, [("a-valid", "valid"), ("b-expired", "would_stop")]);
+        assert!(results[1].reason.as_deref().unwrap().contains("expired"));
+        let flagged = run_reconcile_dry(&cfg(root.path(), OnExpiry::Flag, PUB, false)).unwrap().results;
+        assert_eq!(flagged[1].outcome, "flagged");
+        assert!(!root.path().join(controls::AUDIT_FILE).exists(), "a dry run writes no audit record");
     }
 
     #[test]

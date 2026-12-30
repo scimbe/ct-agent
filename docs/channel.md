@@ -1087,21 +1087,103 @@ needed exactly once, at `sign`, so an operator can review the unsigned skeleton 
 | `activate` | `CT_MANIFEST_WORK_DIR` | parent directory of per-activation bundle directories: this activation unpacks into `<CT_MANIFEST_WORK_DIR>/<CT_MANIFEST_PROJECT_NAME>`, which must not exist yet or must be empty — a bundle is never unpacked over existing files ([#165]). A successful activation leaves a `.ct-agent-activation.json` marker there naming the manifest it came from; `harness run` checks it |
 | `activate` | `CT_MANIFEST_ENV_FILE` | optional; local `KEY=value` secrets file supplied to the installed service — never read from the manifest itself |
 | `activate` | `CT_MANIFEST_PROTECTED_NAMES` | optional, comma-separated substrings this install's resources must never collide with |
-| `activate` / `plan` / `approve` / `reconcile` | `CT_MANIFEST_AUDIT_LOG` | optional, default `<CT_MANIFEST_WORK_DIR>/.ct-agent-audit.jsonl`: the append-only, fsynced, hash-chained (`prev` = sha256 of the line before) audit log. `activate` writes its pre-execution record **before** anything runs; a record that cannot be written refuses the activation. A second record holds the result. The chain shows an edited or removed line, not a replaced file: ship the log off the host for that (CADS-agent-marketplace ADR-0006) |
-| `activate` / `reconcile` | `CT_MANIFEST_PRINCIPAL` | optional, default the OS user (`USER`): who acts, as every audit record names them, together with how that was established (`principal_source`) |
+| `activate` / `plan` / `approve` / `reconcile` / `harness run` | `CT_MANIFEST_AUDIT_LOG` | optional, default `<CT_MANIFEST_WORK_DIR>/.ct-agent-audit.jsonl` (for `harness run`: `<parent of CT_HARNESS_BUNDLE_DIR>/.ct-agent-audit.jsonl`, the same file the bundle's activation wrote to): the append-only, fsynced, hash-chained (`prev` = sha256 of the line before) audit log. `activate` and `harness run` write their pre-execution record **before** anything runs; a record that cannot be written refuses the activation or run. A second record holds the result. `harness run --plan` writes nothing. Text that comes from outside (a refusal reason, an engine detail, the manifest's name and version, its unknown keys) is capped -- 500 characters, at most 32 unknown keys of 128 characters plus `unknown_fields_omitted` -- so no manifest can write a line that refuses later appends; a write that fails halfway is truncated back, never left as a partial line. The chain shows an edited or removed line, not a replaced file: ship the log off the host for that with `CT_MANIFEST_AUDIT_FORWARD_URL` (CADS-agent-marketplace ADR-0006) |
+| `activate` / `reconcile` / `harness run` | `CT_MANIFEST_AUDIT_FORWARD_URL` | optional; `https://`, or `http://` to `127.0.0.1`/`localhost`/`[::1]` only, no credentials, query or fragment in the URL (a secret goes in the token file). Messages and audit records name only its scheme, host and port, and channel service handlers do not inherit it (nor the token file's path). After every local append the same record (one JSON object, `seq`/`prev`/`ts` included) is `POST`ed there as `application/json`, within 5 s, redirects not followed, anything but 2xx a failure. A **pre-execution** record (`activate`, `harness run`) that cannot be forwarded refuses the activation or run; a result or `reconcile` record that cannot be forwarded is a stderr warning (the local record stays) |
+| `activate` / `reconcile` / `harness run` | `CT_MANIFEST_AUDIT_FORWARD_TOKEN_FILE` | optional, only with `CT_MANIFEST_AUDIT_FORWARD_URL`: a file holding the bearer token sent as `Authorization: Bearer <token>` (one line of visible ASCII; an empty or unreadable file is an error). SECRET (the file's content) |
+| `activate` / `reconcile` / `harness run` | `CT_MANIFEST_PRINCIPAL` | optional, default the OS user (`USER`): who acts, as every audit record names them, together with how that was established (`principal_source`). A `bridge/manifest-install` call is always recorded as its channel-authenticated caller, `channel:<64 hex of its key>` with `principal_source` `channel_grant`, never as this variable or the OS user. An activation or reconcile driven through `ct-agent mcp --manifest` keeps the configured name, and its `principal_source` is prefixed `mcp:` (`mcp:os_user`, `mcp:env:CT_MANIFEST_PRINCIPAL`) -- set by the MCP tool path, never by an argument |
 | `activate` / `plan` | `CT_MANIFEST_APPROVERS` | optional; comma-separated 64-hex approver pubkeys. Unset: no approval is asked for (the audit record says `not_configured`). Set: `CT_MANIFEST_APPROVAL_SCOPE` is required |
 | `activate` / `plan` | `CT_MANIFEST_APPROVAL_SCOPE` | `all` (every activation needs an approval) or `risky` (only those `installer-engine` names a reason for: today a Binary manifest, plus `unsandboxed_allowed` under `CT_ALLOW_UNSANDBOXED=1`). No default |
-| `activate` / `plan` | `CT_MANIFEST_APPROVAL` | path to the approval JSON `manifest approve` printed. It admits exactly the `manifest_id` and bundle sha256 it was signed for, until its expiry, **once**: `activate` consumes it (exclusive create under `<CT_MANIFEST_WORK_DIR>/.ct-agent-approvals/`) before it writes the audit record; it stays spent if the activation then fails. `plan` checks it and never consumes it |
+| `activate` / `plan` | `CT_MANIFEST_APPROVALS_REQUIRED` | optional, default `1`, only with `CT_MANIFEST_APPROVERS`: how many **distinct** approvers must have approved (N of M). A whole number of at least 1, and not more than the distinct approvers named -- otherwise a configuration error |
+| `activate` / `plan` | `CT_MANIFEST_APPROVAL` | comma-separated paths to approval JSON files `manifest approve` printed. Each admits exactly the `manifest_id` and bundle sha256 it was signed for, until its expiry, **once per work directory**: the spent approvals live in `<CT_MANIFEST_WORK_DIR>/.ct-agent-approvals/`, and what the approver signs names no host or directory, so the same approval is unspent on another host (or under another `CT_MANIFEST_WORK_DIR`) -- give each host its own approvers, or its own approvals. Every file listed must verify (one that does not refuses the activation); a second approval of the same approver counts once. `activate` consumes **every** approval listed (exclusive create under `<CT_MANIFEST_WORK_DIR>/.ct-agent-approvals/`, in `approval_id` order whatever order they are listed in, so two activations racing over overlapping sets never burn one of each other's) before it writes the audit record, which lists all `approval_ids` and `approvers`; if one is already spent the activation is refused (recorded `deny`) before any other is consumed; an approval stays spent if the activation then fails. `plan` checks them, names a spent one, and never consumes. Over the channel bridge, `bridge/manifest-install` and `bridge/manifest-plan` take the approvals as the `approvals` argument (up to 8 objects, exactly as `manifest approve` prints them) and use them, for that call, instead of this variable; approvers, scope and the required count stay this agent's own |
 | `approve` | `CT_MANIFEST_URL`, the trust allowlist | the manifest to approve; it is verified (signature, expiry, requirements) before anything is signed |
 | `approve` | `CT_MANIFEST_APPROVER_KEY` | 64-hex ed25519 approver PRIVATE key. SECRET |
-| `approve` | `CT_MANIFEST_APPROVAL_VALID_SECS` | required, 1 to 604800 (a week); never past the manifest's own expiry |
-| `reconcile` | `CT_MANIFEST_ON_EXPIRY` | required, `stop` or `flag`, no default. `reconcile` checks every Compose activation under `CT_MANIFEST_WORK_DIR` against its manifest's `expires_at` and the **current** trust allowlist; `stop` runs `docker compose -p <project> down` (volumes kept), `flag` leaves it running. Outcomes `valid`, `stopped`, `flagged`, `retry` (the stop failed), `unknown` (a marker from before this release, or a corrupt one), `not_running` (Binary/Wasm). Exit 1 on `retry`, 2 on `flagged`/`unknown`, else 0 -- run it from a timer |
+| `approve` | `CT_MANIFEST_APPROVAL_VALID_SECS` | required, 1 to 604800 (a week); never past the manifest's own expiry. The approval is spent per work directory (see `CT_MANIFEST_APPROVAL`): it names no host |
+| `reconcile` | `CT_MANIFEST_ON_EXPIRY` | required, `stop` or `flag`, no default. `reconcile` checks every Compose activation under `CT_MANIFEST_WORK_DIR` against its manifest's `expires_at` and the **current** trust allowlist; `stop` runs `docker compose -p <project> down` (volumes kept; `<project>` is the activation directory's name, which the marker must name too), `flag` leaves it running. Outcomes `valid`, `stopped`, `flagged`, `retry` (the stop failed), `unknown` (a marker from before this release, a corrupt one, or one naming another project than its directory -- nothing is stopped then), `not_running` (Binary/Wasm). Exit 1 on `retry`, 3 when `CT_MANIFEST_STRICT=1` refuses an `unknown` activation (the JSON still lists every outcome, stops included, and `strict_refused` says why), 2 on `flagged`/`unknown`, else 0 -- run it from a timer |
 | all | `CT_MANIFEST_STRICT` | `1` turns tolerated deviations into errors: manifest keys this build does not read (outside the signature), the deprecated `CT_REQUIRE_BINARY_SANDBOX`, `CT_ALLOW_UNSANDBOXED` (and, for `harness run`, `CT_HARNESS_PLAN`) set to anything but `1`/`0`, an unrecognized `CT_MANIFEST_ALLOW_LOCAL_PATH`, `CT_HARNESS_ALLOW_UNMARKED_BUNDLE=1`, and activations of `unknown` state in `reconcile`. Explicit opt-outs like `CT_ALLOW_UNSANDBOXED=1` stay allowed. Any value but `1`, `0` or empty is an error |
 
 A manifest may name `requires`: capabilities it needs from the activating build. A build that
 does not know one refuses the manifest with `unsupported_requirements: [...] -- ... update
 ct-agent`, before the signature check, instead of a bare signature failure. This build knows
 none (`SUPPORTED_REQUIREMENTS` is empty).
+
+**Betrieb.** To turn the run-time controls on for a host, set in the environment every
+`ct-agent manifest`/`harness` command runs with (and in the channel member serving the bridge):
+`CT_MANIFEST_APPROVERS` (the approvers' 64-hex public keys) with `CT_MANIFEST_APPROVAL_SCOPE`
+(`all`, or `risky` for Binary manifests and unsandboxed runs) and, for N of M,
+`CT_MANIFEST_APPROVALS_REQUIRED`; `CT_MANIFEST_STRICT=1`; `CT_MANIFEST_AUDIT_FORWARD_URL` (plus
+`CT_MANIFEST_AUDIT_FORWARD_TOKEN_FILE`) so the audit log leaves the host -- with the forward set,
+nothing runs whose start is not on the collector. Then run `manifest reconcile` periodically with
+`CT_MANIFEST_ON_EXPIRY=stop` (or `flag`): `deploy/systemd/ct-agent-manifest-reconcile.service`
+(oneshot, `EnvironmentFile=/etc/ct-agent/manifest-reconcile.env`, an example is
+`deploy/systemd/manifest-reconcile.env.example`) and `ct-agent-manifest-reconcile.timer` (every 15
+minutes, `Persistent=true`): `systemctl enable --now ct-agent-manifest-reconcile.timer`. Exit 1, 2 or 3
+leaves the unit `failed`, so monitoring sees a failed stop, a flagged activation or a strict refusal. The reconcile
+environment must name the same work directory, allowlist and audit log as the activations.
+
+### Ein Link, ein Schritt, MCP
+
+**One link** carries everything the *caller* chooses; **one step** (`manifest up`) plans and
+activates; an **MCP client** (Claude Code, another agent) drives the same steps through tools
+with complete parameter schemas. Everything the *operator* decides stays in the environment
+of the process doing the work.
+
+A manifest link is the manifest's `https://` URL with the caller's parameters in the URL
+fragment, which no HTTP client sends to the server:
+
+```text
+https://host/path/manifest.json#project=<name>&approval=<base64url(approval JSON)>&plan=1
+```
+
+| Fragment key | Meaning |
+|---|---|
+| `project` | at most once; the project name, held to the `CT_MANIFEST_PROJECT_NAME` rules. Overrides `CT_MANIFEST_PROJECT_NAME`; with neither, `up` fails naming both |
+| `approval` | repeatable, at most 8; base64url **without padding** of the JSON `manifest approve` printed (unknown JSON fields are refused). Replaces `CT_MANIFEST_APPROVAL` when present: each is written to a private 0600 file in a fresh 0700 temporary directory (removed afterwards) and `CT_MANIFEST_APPROVAL` is set to the comma-separated paths. Each still has to be signed by a key in `CT_MANIFEST_APPROVERS`; a link with approvals where `CT_MANIFEST_APPROVERS` is unset is refused rather than ignored |
+| `plan` | `1` only: plan, never activate |
+
+Keys and values are percent-decoded (`%HH`, strictly; `+` is a plus sign). The link is at
+most 16 KiB and must not contain whitespace or control characters. The part before `#`
+passes exactly the `CT_MANIFEST_URL` check: `https://` only, a bare local path only where
+the agent's own `CT_MANIFEST_ALLOW_LOCAL_PATH=1` allows it. **Every other key is refused by
+name**, an empty or duplicated parameter too. In particular the trust settings —
+`allowlist`, `approvers`, `scope`, `work_dir`, `unsandboxed`, `strict`, `allow_local_path`,
+`audit_log`, `principal`, `env_file`, `registry_url`, any `CT_*` name, … — are refused with
+the message that they come only from the operator's environment. A link chooses *which*
+manifest, *what to call* the install and *which already-signed approvals* to offer; it can
+never decide *whom* to trust.
+
+| Command | What it does |
+|---|---|
+| `ct-agent manifest up '<link>'` | parse the link → plan (as `manifest plan`, approval check included, never consuming it) → if the plan has refusals: print the plan JSON, exit 1 → else activate (as `manifest activate`, which checks everything again and consumes the approval; refused as `manifest_changed_since_plan` unless the manifest fetched then has the planned `manifest_digest`), print the report JSON, exit non-zero unless `ok`. With `plan=1` it stops after the plan (exit 0). Every other setting is read from the environment exactly as for `activate`; a missing one is named. `CT_MANIFEST_COMPOSE_FILE` is not read (it names a local file for one `manifest plan`, not for whatever manifest a link names): the plan scans no compose text. Quote the link (`&`, `#`) |
+| `ct-agent manifest link [--plan]` | print the link for `CT_MANIFEST_URL` with `project=CT_MANIFEST_PROJECT_NAME` and every approval file of `CT_MANIFEST_APPROVAL` (comma-separated) inlined; `--plan` adds `plan=1`. The link is parsed back before it is printed. No network |
+
+The approval in a link is not a secret, but it is an authorization: it admits exactly one
+activation **per work directory** of exactly the manifest and bundle it was signed for, until it
+expires. Spent approvals are recorded under `<CT_MANIFEST_WORK_DIR>/.ct-agent-approvals/` and the
+signed approval names no host, so every other host (or work directory) whose
+`CT_MANIFEST_APPROVERS` names the same approver accepts it once more. Hand it over like the link
+to a document you would let someone open once on each machine that trusts its approver.
+
+**MCP**: `claude mcp add ct-agent -- ct-agent mcp --manifest` serves these tools on stdin/stdout,
+with or without joined channels (their `<channel>__<tool>` tools stay alongside). The tools read
+the operator's settings from the environment of the `ct-agent mcp` process — set them where the
+MCP client starts it. Unknown arguments are refused by name and missing required ones are
+named (JSON-RPC `-32602`); a failure of the work itself is a result with `isError: true`
+whose text names what is missing. Results are JSON text.
+
+| Tool | Arguments (caller) | Returns |
+|---|---|---|
+| `manifest_plan` | `link`, **or** `manifest_url` with optional `project_name`, `approvals[]` (approval objects, every field declared, at most 8). No local compose file is scanned -- neither the caller's nor the operator's `CT_MANIFEST_COMPOSE_FILE` (as for `bridge/manifest-plan`); the plan says the scan was skipped | the plan JSON with `would_refuse`, `install_dir`, `manifest_id`, `manifest_digest` |
+| `manifest_up` | `link` (required), `dry_run` (plan only); the activation is bound to the `manifest_digest` the plan showed (sha256 of the manifest's signing preimage: everything the signature covers) and refused (`manifest_changed_since_plan`) if the manifest at the URL has any other signed content by then -- also one that kept the `manifest_id`, which the publisher chooses | `{step: "plan"\|"activate", ok, plan, activation?}` |
+| `manifest_reconcile` | `dry_run` | `{dry_run, exit_code, activations: [{dir, outcome, manifest_id, reason}], strict_refused}`; needs `CT_MANIFEST_ON_EXPIRY` etc. from the environment. A strict refusal (`exit_code` 3) is `isError: true` with every outcome still listed. A dry run stops nothing and writes **no** audit record; what a real run would stop is reported as `would_stop` |
+| `manifest_audit_verify` | none | `{path, ok, records}` (or `ok: false` with `error`) for `CT_MANIFEST_AUDIT_LOG` / `<CT_MANIFEST_WORK_DIR>/.ct-agent-audit.jsonl` |
+
+There is **no `manifest_approve` tool**, on purpose: an approval is a person's decision, and
+the approver's private key (`CT_MANIFEST_APPROVER_KEY`) must never be reachable from an agent.
+The person runs `ct-agent manifest approve` and hands the agent the approval (or a link that
+carries it). Never from a link or a tool argument: the trust allowlist, the approvers and their
+scope, the work directory, `CT_ALLOW_UNSANDBOXED`, `CT_MANIFEST_ALLOW_LOCAL_PATH`,
+`CT_MANIFEST_ALLOW_PRIVATE_FETCH`, `CT_MANIFEST_STRICT`, the audit log and principal, the
+service's secrets (`CT_MANIFEST_ENV_FILE`), the registry ledger and `CT_MANIFEST_ON_EXPIRY`.
 
 [#16]: https://github.com/scimbe/ct-agent/issues/16
 [#165]: https://github.com/scimbe/ct-agent/issues/165
