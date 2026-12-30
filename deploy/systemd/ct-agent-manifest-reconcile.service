@@ -9,8 +9,9 @@
 #   install -m 0600 -D manifest-reconcile.env.example /etc/ct-agent/manifest-reconcile.env   # then edit it
 #   systemctl daemon-reload && systemctl enable --now ct-agent-manifest-reconcile.timer
 #
-# Exit status: 0 all valid; 2 something is flagged or of unknown state; 1 a stop failed (or the
-# configuration is wrong). Anything but 0 leaves the unit `failed`, so `systemctl --failed` and
+# Exit status: 0 all valid; 2 something is flagged or of unknown state; 3 CT_MANIFEST_STRICT=1
+# refuses an activation of unknown state (the other outcomes, stops included, are still printed);
+# 1 a stop failed (or the configuration is wrong). Anything but 0 leaves the unit `failed`, so `systemctl --failed` and
 # your monitoring see it; the outcome of every activation is in the audit log and the journal.
 
 [Unit]

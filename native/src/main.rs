@@ -297,8 +297,10 @@ Phase 5 -- K8s remains a reserved, unexecuted schema slot) reads:
               and CT_MANIFEST_APPROVAL_VALID_SECS (at most a week). Prints the approval JSON.
     reconcile CT_MANIFEST_WORK_DIR, the trust allowlist and CT_MANIFEST_ON_EXPIRY=stop|flag.
               Prints one outcome per activation (valid|stopped|flagged|retry|unknown|not_running);
-              exits 1 if a stop failed, 2 if anything is flagged or unknown, else 0. Run it from
-              a timer: deploy/systemd/ct-agent-manifest-reconcile.{service,timer}.
+              exits 1 if a stop failed, 3 if CT_MANIFEST_STRICT=1 refuses an activation of
+              unknown state (strict_refused in the JSON says why; the stops it lists happened),
+              2 if anything is flagged or unknown, else 0. Run it from a timer:
+              deploy/systemd/ct-agent-manifest-reconcile.{service,timer}.
     up        '<link>': https://.../manifest.json#project=NAME&approval=BASE64URL&plan=1 --
               project overrides CT_MANIFEST_PROJECT_NAME, each approval (at most 8, base64url of
               the `approve` JSON) replaces CT_MANIFEST_APPROVAL, plan=1 stops after the plan;
@@ -1465,19 +1467,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 use ct_agent::manifest_run::reconcile;
                 let cfg = reconcile::ReconcileConfig::from_env()
                     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-                let results = tokio::task::spawn_blocking(move || {
+                let run = tokio::task::spawn_blocking(move || {
                     reconcile::run_reconcile(&cfg, &reconcile::docker_compose_down)
                 })
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-                let json: Vec<_> = results.iter().map(reconcile::Reconciled::to_json).collect();
+                // Strict mode's refusal comes after the stops it did not prevent: print every
+                // outcome first, then say why the run is refused (exit 3).
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({ "activations": json }))
+                    serde_json::to_string_pretty(&run.to_json())
                         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?
                 );
-                let code = reconcile::exit_code(&results);
+                if let Some(refused) = &run.strict_refused {
+                    eprintln!("ct-agent manifest reconcile: {refused}");
+                }
+                let code = run.exit_code();
                 if code != 0 {
                     std::process::exit(code);
                 }

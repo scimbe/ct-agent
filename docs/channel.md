@@ -1098,7 +1098,7 @@ needed exactly once, at `sign`, so an operator can review the unsigned skeleton 
 | `approve` | `CT_MANIFEST_URL`, the trust allowlist | the manifest to approve; it is verified (signature, expiry, requirements) before anything is signed |
 | `approve` | `CT_MANIFEST_APPROVER_KEY` | 64-hex ed25519 approver PRIVATE key. SECRET |
 | `approve` | `CT_MANIFEST_APPROVAL_VALID_SECS` | required, 1 to 604800 (a week); never past the manifest's own expiry |
-| `reconcile` | `CT_MANIFEST_ON_EXPIRY` | required, `stop` or `flag`, no default. `reconcile` checks every Compose activation under `CT_MANIFEST_WORK_DIR` against its manifest's `expires_at` and the **current** trust allowlist; `stop` runs `docker compose -p <project> down` (volumes kept; `<project>` is the activation directory's name, which the marker must name too), `flag` leaves it running. Outcomes `valid`, `stopped`, `flagged`, `retry` (the stop failed), `unknown` (a marker from before this release, a corrupt one, or one naming another project than its directory -- nothing is stopped then), `not_running` (Binary/Wasm). Exit 1 on `retry`, 2 on `flagged`/`unknown`, else 0 -- run it from a timer |
+| `reconcile` | `CT_MANIFEST_ON_EXPIRY` | required, `stop` or `flag`, no default. `reconcile` checks every Compose activation under `CT_MANIFEST_WORK_DIR` against its manifest's `expires_at` and the **current** trust allowlist; `stop` runs `docker compose -p <project> down` (volumes kept; `<project>` is the activation directory's name, which the marker must name too), `flag` leaves it running. Outcomes `valid`, `stopped`, `flagged`, `retry` (the stop failed), `unknown` (a marker from before this release, a corrupt one, or one naming another project than its directory -- nothing is stopped then), `not_running` (Binary/Wasm). Exit 1 on `retry`, 3 when `CT_MANIFEST_STRICT=1` refuses an `unknown` activation (the JSON still lists every outcome, stops included, and `strict_refused` says why), 2 on `flagged`/`unknown`, else 0 -- run it from a timer |
 | all | `CT_MANIFEST_STRICT` | `1` turns tolerated deviations into errors: manifest keys this build does not read (outside the signature), the deprecated `CT_REQUIRE_BINARY_SANDBOX`, `CT_ALLOW_UNSANDBOXED` (and, for `harness run`, `CT_HARNESS_PLAN`) set to anything but `1`/`0`, an unrecognized `CT_MANIFEST_ALLOW_LOCAL_PATH`, `CT_HARNESS_ALLOW_UNMARKED_BUNDLE=1`, and activations of `unknown` state in `reconcile`. Explicit opt-outs like `CT_ALLOW_UNSANDBOXED=1` stay allowed. Any value but `1`, `0` or empty is an error |
 
 A manifest may name `requires`: capabilities it needs from the activating build. A build that
@@ -1116,8 +1116,8 @@ nothing runs whose start is not on the collector. Then run `manifest reconcile` 
 `CT_MANIFEST_ON_EXPIRY=stop` (or `flag`): `deploy/systemd/ct-agent-manifest-reconcile.service`
 (oneshot, `EnvironmentFile=/etc/ct-agent/manifest-reconcile.env`, an example is
 `deploy/systemd/manifest-reconcile.env.example`) and `ct-agent-manifest-reconcile.timer` (every 15
-minutes, `Persistent=true`): `systemctl enable --now ct-agent-manifest-reconcile.timer`. Exit 1 or 2
-leaves the unit `failed`, so monitoring sees a failed stop or a flagged activation. The reconcile
+minutes, `Persistent=true`): `systemctl enable --now ct-agent-manifest-reconcile.timer`. Exit 1, 2 or 3
+leaves the unit `failed`, so monitoring sees a failed stop, a flagged activation or a strict refusal. The reconcile
 environment must name the same work directory, allowlist and audit log as the activations.
 
 ### Ein Link, ein Schritt, MCP
@@ -1171,7 +1171,7 @@ whose text names what is missing. Results are JSON text.
 |---|---|---|
 | `manifest_plan` | `link`, **or** `manifest_url` with optional `project_name`, `approvals[]` (approval objects, every field declared, at most 8). The compose text for the static scan comes only from the operator's `CT_MANIFEST_COMPOSE_FILE`, never from the caller (as for `bridge/manifest-plan`) | the plan JSON with `would_refuse`, `install_dir`, `manifest_id`, `manifest_digest` |
 | `manifest_up` | `link` (required), `dry_run` (plan only); the activation is bound to the `manifest_digest` the plan showed (sha256 of the manifest's signing preimage: everything the signature covers) and refused (`manifest_changed_since_plan`) if the manifest at the URL has any other signed content by then -- also one that kept the `manifest_id`, which the publisher chooses | `{step: "plan"\|"activate", ok, plan, activation?}` |
-| `manifest_reconcile` | `dry_run` | `{dry_run, exit_code, activations: [{dir, outcome, manifest_id, reason}]}`; needs `CT_MANIFEST_ON_EXPIRY` etc. from the environment. A dry run stops nothing and writes **no** audit record; what a real run would stop is reported as `would_stop` |
+| `manifest_reconcile` | `dry_run` | `{dry_run, exit_code, activations: [{dir, outcome, manifest_id, reason}], strict_refused}`; needs `CT_MANIFEST_ON_EXPIRY` etc. from the environment. A strict refusal (`exit_code` 3) is `isError: true` with every outcome still listed. A dry run stops nothing and writes **no** audit record; what a real run would stop is reported as `would_stop` |
 | `manifest_audit_verify` | none | `{path, ok, records}` (or `ok: false` with `error`) for `CT_MANIFEST_AUDIT_LOG` / `<CT_MANIFEST_WORK_DIR>/.ct-agent-audit.jsonl` |
 
 There is **no `manifest_approve` tool**, on purpose: an approval is a person's decision, and

@@ -128,13 +128,17 @@ fn up_tool(args: &Value, env: Env) -> Result<(Value, bool), String> {
 fn reconcile_tool(args: &Value, env: Env) -> Result<(Value, bool), String> {
     let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
     let cfg = reconcile::ReconcileConfig::from_lookup(|k| env(k))?;
-    let results = if dry_run {
+    let run = if dry_run {
         reconcile::run_reconcile_dry(&cfg)?
     } else {
         reconcile::run_reconcile(&cfg, &reconcile::docker_compose_down)?
     };
-    let activations: Vec<Value> = results.iter().map(reconcile::Reconciled::to_json).collect();
-    Ok((json!({ "dry_run": dry_run, "exit_code": reconcile::exit_code(&results), "activations": activations }), false))
+    // Strict mode's refusal is an error, but it comes WITH the outcomes: what was stopped is
+    // stopped, and the caller must see it.
+    let mut out = run.to_json();
+    out["dry_run"] = dry_run.into();
+    out["exit_code"] = run.exit_code().into();
+    Ok((out, run.strict_refused.is_some()))
 }
 
 fn audit_tool(env: Env) -> Result<(Value, bool), String> {
@@ -232,8 +236,10 @@ pub fn register(reg: &mut ToolRegistry, env: Env) {
          down`) or flagged, as CT_MANIFEST_ON_EXPIRY=stop|flag in this process's environment says (required; never an \
          argument), and every outcome is recorded in the audit log. With dry_run nothing is stopped and nothing is \
          recorded: what a real run would stop is reported as would_stop. Returns {dry_run, exit_code (the CLI's: 1 a \
-         stop failed, 2 flagged/unknown, else 0), activations: [{dir, outcome, manifest_id, reason}]}; outcomes are \
-         valid, stopped, would_stop, flagged, retry, unknown, not_running.",
+         stop failed, 3 CT_MANIFEST_STRICT=1 refused an unknown activation, 2 flagged/unknown, else 0), activations: \
+         [{dir, outcome, manifest_id, reason}], strict_refused (null, or strict mode's refusal -- then isError is \
+         true, and the activations still list every stop made)}; outcomes are valid, stopped, would_stop, flagged, \
+         retry, unknown, not_running.",
         Schema::object(
             vec![("dry_run", Prop::boolean().describe("true: report only -- stop nothing, record nothing (default false)"))],
             &[],
@@ -421,6 +427,20 @@ mod tests {
         assert_eq!(out["activations"][0]["outcome"], "would_stop", "{out}");
         assert_eq!(out["dry_run"], true);
         assert!(!work.join(controls::AUDIT_FILE).exists(), "a dry run records nothing");
+
+        // Strict mode and an activation of unknown state: an error, WITH every outcome.
+        let unknown = work.join("unknown");
+        std::fs::create_dir_all(&unknown).unwrap();
+        super::super::write_activation_marker(&unknown, &super::super::ActivationMarker { project_name: "unknown".into(), installer_kind: None, ..marker })
+            .unwrap();
+        let strict = [(reconcile::ON_EXPIRY_ENV, "stop".to_string()), (controls::STRICT_ENV, "1".to_string())];
+        let reg = registry(operator_env(&fx, &strict));
+        let (out, is_error) = content(&call(&reg, "manifest_reconcile", json!({ "dry_run": true })).await);
+        assert!(is_error, "{out}");
+        assert_eq!(out["activations"][0]["outcome"], "would_stop", "the outcomes are not hidden: {out}");
+        assert_eq!(out["activations"][1]["outcome"], "unknown", "{out}");
+        assert_eq!(out["exit_code"], reconcile::STRICT_REFUSED_EXIT);
+        assert!(out["strict_refused"].as_str().unwrap().contains("\"unknown\""), "{out}");
 
         let reg = registry(operator_env(&fx, &[("CT_MANIFEST_WORK_DIR", String::new())]));
         let (text, is_error) = content(&call(&reg, "manifest_audit_verify", json!({})).await);
