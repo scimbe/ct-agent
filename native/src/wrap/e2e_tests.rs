@@ -491,6 +491,9 @@ async fn a_session_is_rebuilt_with_fresh_keys_and_the_next_stream_just_works() {
         // 240 KiB in both directions together: over the bound, with no stream open afterwards.
         assert!(echo_once(w.echo, &payload).await.unwrap() == payload, "round {round}");
         eventually("the session is rebuilt", 10, || w.counters.established.load(Ordering::SeqCst) == round + 1).await;
+        // The successor counts as established just before the old session stops taking streams.
+        // A stream opened in between runs on the old one, and the new one never gets to its bound.
+        eventually("the old session has ended", 10, || w.counters.sessions.load(Ordering::SeqCst) == 1).await;
     }
     assert!(w.counters.rekeys.load(Ordering::SeqCst) + rig.shared.counters.rekeys.load(Ordering::SeqCst) >= 3);
     eventually("four sessions on the accepting side", 5, || rig.shared.counters.established.load(Ordering::SeqCst) == 4).await;
