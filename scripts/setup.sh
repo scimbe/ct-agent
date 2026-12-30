@@ -795,12 +795,12 @@ CT_RELEASE_VERIFY_PY
 #   CT_AGENT_VERIFIER               instead: a ct-agent already on this machine (not the
 #                                   download) whose pinned key checks the manifest
 #   CT_AGENT_ALLOW_CLASSIC_RELEASE  1: install a release that has no hybrid manifest and is
-#                                   not v0.8.1 or v0.8.2 (pinned below) on its classic checks: for a
+#                                   not v0.8.1, v0.8.2 or v0.8.3 (pinned below) on its classic checks: for a
 #                                   private mirror, said by whoever runs this script
 # The releases from before the hybrid signature, by the SHA-256 of their assets: v0.8.1, and
-# v0.8.2 (built from the maintenance branch release/v0.8.2). A release without a hybrid
+# v0.8.2 and v0.8.3 (built from the maintenance branches of 0.8). A release without a hybrid
 # manifest is installed only if the download is one of these files: leaving the manifest away
-# gets an attacker nothing but v0.8.1 or v0.8.2 itself. Lines are "<sha256>  <asset>".
+# gets an attacker nothing but v0.8.1, v0.8.2 or v0.8.3 itself. Lines are "<sha256>  <asset>".
 PRE_HYBRID_SHA256="
 93ca1a3e9a30cbc7871faf1dcf1a8e9346aba9092c5d4ea9e654416d7a56f829  ct-agent-darwin-aarch64
 e485749c8a1c7adcf237e844657f8d77a151e0b850d97e251dd1e06f264498b3  ct-agent-darwin-x86_64
@@ -816,12 +816,20 @@ f40bca12374545a4c6241f6a73e65f06c05e78ca708989580608d7baa584c2da  ct-agent-darwi
 84bb960a14668b106bc8fef296d6d92c9f3095a60480db2b7a3af24994787d83  ct-agent-linux-i686
 dbf64748abbc9eb178ccb9aaefc66841a1fb5c166776a10babb876c8405ab976  ct-agent-linux-x86_64
 "
+# v0.8.3, by the SHA-256 of its assets (release build of tag v0.8.3).
+PRE_HYBRID_SHA256_V0_8_3="
+76e3ae798c116f738ecef5b5ccb07a77c4551141c152fa963ae81d0ac52d9737  ct-agent-darwin-aarch64
+4a908b85117c791fe9b8931f3e57bdbb5f229fbfc6722faf99fda3b5d348af35  ct-agent-darwin-x86_64
+a373a36bdfb10d8630742c2b0c65f1a01c5842465a30867718f7d28ee61ae251  ct-agent-linux-aarch64
+08d591f86bce6e05c54fd8e9fa03cff3e4cc70a392ca71fd8477d6e64c9ed4a2  ct-agent-linux-i686
+f2244d02fd0026e1e958535c5da97df0a063d9b20d39c97053f62d5ecc905215  ct-agent-linux-x86_64
+"
 pre_hybrid_digest() { # <asset> <sha256 of the download>
-  printf '%s\n%s\n' "$PRE_HYBRID_SHA256" "$PRE_HYBRID_SHA256_V0_8_2" | grep -qxF "$2  $1"
+  printf '%s\n%s\n%s\n' "$PRE_HYBRID_SHA256" "$PRE_HYBRID_SHA256_V0_8_2" "$PRE_HYBRID_SHA256_V0_8_3" | grep -qxF "$2  $1"
 }
-# The versions that are pinned above (0.8.1, 0.8.2) and no others.
+# The versions that are pinned above (0.8.1, 0.8.2, 0.8.3) and no others.
 pre_hybrid_version() { # <version without v>
-  case "$1" in 0.8.1|0.8.2) return 0 ;; esac
+  case "$1" in 0.8.1|0.8.2|0.8.3) return 0 ;; esac
   return 1
 }
 
@@ -880,7 +888,7 @@ verify_hybrid_manifest() {
   local tmp="$1" file="$2" asset="$3" expected="$4" ed25519="${5:-0}" base="${RELEASE_BASE%/}" size py keys
   if ! curl -fsSL "$base/release-manifest.hybrid" -o "$tmp/release-manifest.hybrid" 2>/dev/null; then
     if pre_hybrid_digest "$asset" "$expected"; then
-      ok "release from before the hybrid signature (v0.8.1 or v0.8.2): this file is the one this script pins by SHA-256"
+      ok "release from before the hybrid signature (v0.8.1, v0.8.2 or v0.8.3): this file is the one this script pins by SHA-256"
       return 0
     fi
     case "${CT_AGENT_ALLOW_CLASSIC_RELEASE:-}" in
@@ -897,7 +905,7 @@ verify_hybrid_manifest() {
         return 0 ;;
     esac
     warn "the release publishes no release-manifest.hybrid (Ed25519 and ML-DSA-65 signature)"
-    warn "without it only v0.8.1 and v0.8.2 install (pinned by SHA-256); a private mirror of an older build needs CT_AGENT_ALLOW_CLASSIC_RELEASE=1"
+    warn "without it only v0.8.1, v0.8.2 and v0.8.3 install (pinned by SHA-256); a private mirror of an older build needs CT_AGENT_ALLOW_CLASSIC_RELEASE=1"
     return 1
   fi
   curl -fsSL "$base/release-manifest.hybrid.sig" -o "$tmp/release-manifest.hybrid.sig" 2>/dev/null \
@@ -1162,7 +1170,7 @@ python_missing() { # <what happened to the installation>
 
 # Before anything is downloaded: a release that is named (--version) carries a hybrid
 # manifest, and this script needs Python 3 to check it. Without one it stops here, not
-# after the download. Not asked for: v0.8.1 and v0.8.2 (pinned by SHA-256, no hybrid manifest), an
+# after the download. Not asked for: v0.8.1, v0.8.2 and v0.8.3 (pinned by SHA-256, no hybrid manifest), an
 # installed ct-agent as the checker (CT_AGENT_VERIFIER), a private mirror installed on its
 # classic checks (CT_AGENT_ALLOW_CLASSIC_RELEASE), and the Docker mode, which downloads no
 # binary. Without --version the release is whatever "latest" is when the download answers;
