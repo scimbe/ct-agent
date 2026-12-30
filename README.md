@@ -85,15 +85,15 @@ latest release. A candidate — such as the ct-wrap candidates `0.9.0-ctwrap.rc.
 release, and is installed only where it is named:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.sh | bash -s -- --client-only --version 0.9.0-ctwrap.rc.3
+curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.sh | bash -s -- --client-only --version 0.9.0-ctwrap.rc.8
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.ps1))) -ClientOnly -Version 0.9.0-ctwrap.rc.3
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.ps1))) -ClientOnly -Version 0.9.0-ctwrap.rc.8
 ```
 
 (Until the ct-wrap branch is merged, take `setup.sh` / `setup.ps1` from the tag of the
-candidate instead of `main`: `.../ct-agent/v0.9.0-ctwrap.rc.3/scripts/setup.sh`.)
+candidate instead of `main`: `.../ct-agent/v0.9.0-ctwrap.rc.8/scripts/setup.sh`.)
 
 For a release of this line the installer checks the hybrid release signature (Ed25519
 and ML-DSA-65) itself and needs Python 3 for it. It looks for Python 3 before it downloads
