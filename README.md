@@ -26,7 +26,8 @@ cloning the whole tunnel/edge/control-plane workspace. See that repo's docs (`do
 for the `ct-agent channel` reference (modes incl. the persistent call mode that is the default
 since v0.5.0, transport ladders, the front-door-only pairing guidance, the opt-in TCP forward, and
 what each failure message actually means). Step-by-step paths are in
-**[docs/quickstarts.md](docs/quickstarts.md)**.
+**[docs/quickstarts.md](docs/quickstarts.md)**; `scripts/quickstart.sh` (Linux, macOS) and
+`scripts/quickstart.ps1` (Windows) walk through them as guided scripts.
 
 ## Tunnel or channel?
 
