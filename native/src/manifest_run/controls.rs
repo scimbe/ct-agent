@@ -619,13 +619,18 @@ pub fn spent_approval(approvals_dir: &Path, approvals: &[Approval]) -> Option<St
 }
 
 /// Consume every one of `approvals`: first refuse if any is already spent (so re-presenting a
-/// spent approval burns none of the others), then consume each. An approval consumed before a
-/// later one loses a race stays spent (ADR-0006: consumed means consumed).
+/// spent approval burns none of the others), then consume each, in ONE fixed order (by
+/// `approval_id`, whatever order they were offered in). Two activations racing over overlapping
+/// sets therefore meet at the same first contested approval: one gets it, the other stops there
+/// before burning an approval of the winner's set. An approval consumed before a later one
+/// loses a race stays spent (ADR-0006: consumed means consumed).
 pub fn consume_approvals(approvals_dir: &Path, approvals: &[Approval], now: u64) -> Result<(), String> {
     if let Some(spent) = spent_approval(approvals_dir, approvals) {
         return Err(spent);
     }
-    approvals.iter().try_for_each(|a| consume_approval(approvals_dir, a, now))
+    let mut ordered: Vec<&Approval> = approvals.iter().collect();
+    ordered.sort_by_key(|a| a.approval_id.to_ascii_lowercase());
+    ordered.into_iter().try_for_each(|a| consume_approval(approvals_dir, a, now))
 }
 
 /// Consume `approval_id` under `approvals_dir`: exclusive create, so a second use fails.
@@ -1255,6 +1260,30 @@ mod tests {
         assert!(err.contains("already used") && err.contains(&ok.to_consume[1].approval_id), "{err}");
         assert!(spent_approval(&spent_dir, &ok.to_consume[..1]).is_none(), "the unspent one was not consumed");
         consume_approvals(&spent_dir, &ok.to_consume[..1], 1).unwrap();
+    }
+
+    /// The order of consumption is the approval_id order, not the order offered: a contested
+    /// approval earlier in that order stops the run before a later one is burnt. The "race" is
+    /// a dangling symlink at the first id's path: `spent_approval` does not see it (`exists`
+    /// follows it), the exclusive create does.
+    #[cfg(unix)]
+    #[test]
+    fn approvals_are_consumed_in_approval_id_order() {
+        let key = approver();
+        let (mid, bundle) = ([0x31; 32], [0x32; 32]);
+        let late = sign_approval(&key, [0x09; 16], &mid, &bundle, 1_000);
+        let early = sign_approval(&key, [0x01; 16], &mid, &bundle, 1_000);
+        let dir = tempfile::tempdir().unwrap();
+        let spent_dir = dir.path().join(APPROVALS_DIR);
+        std::fs::create_dir(&spent_dir).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), spent_dir.join(&early.approval_id)).unwrap();
+        let err = consume_approvals(&spent_dir, &[late.clone(), early.clone()], 1).unwrap_err();
+        assert!(err.contains(&early.approval_id) && err.contains("already used"), "{err}");
+        assert!(!spent_dir.join(&late.approval_id).exists(), "the later id was not burnt for a lost race");
+
+        let fresh = dir.path().join("fresh");
+        consume_approvals(&fresh, &[late.clone(), early.clone()], 1).unwrap();
+        assert!(fresh.join(&late.approval_id).exists() && fresh.join(&early.approval_id).exists());
     }
 
     #[test]
