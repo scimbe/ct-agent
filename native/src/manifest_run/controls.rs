@@ -141,6 +141,22 @@ pub struct Principal {
     pub source: &'static str,
 }
 
+impl Principal {
+    /// The same principal, marked as acting through `ct-agent mcp --manifest`: the name stays as
+    /// configured, `source` gets the prefix `mcp:` (`mcp:os_user`, ...). Set by the MCP tool
+    /// path itself, never by a tool argument: the record says an MCP client drove it.
+    pub fn via_mcp(self) -> Self {
+        let source = match self.source {
+            "env:CT_MANIFEST_PRINCIPAL" => "mcp:env:CT_MANIFEST_PRINCIPAL",
+            "os_user" => "mcp:os_user",
+            "unknown" => "mcp:unknown",
+            s if s.starts_with("mcp") => s,
+            _ => "mcp",
+        };
+        Self { source, ..self }
+    }
+}
+
 /// `CT_MANIFEST_PRINCIPAL`, else the process's user (`USER`, `USERNAME`), else `unknown`.
 pub fn principal_from(f: &impl Fn(&str) -> Option<String>) -> Principal {
     let val = |k: &str| f(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
@@ -1129,6 +1145,10 @@ mod tests {
         assert_eq!(principal_from(&env(&[(PRINCIPAL_ENV, "ops@site"), ("USER", "root")])).source, "env:CT_MANIFEST_PRINCIPAL");
         assert_eq!(principal_from(&env(&[("USER", "root")])), Principal { name: "root".into(), source: "os_user" });
         assert_eq!(principal_from(&env(&[])).source, "unknown");
+        let mcp = principal_from(&env(&[(PRINCIPAL_ENV, "ops@site")])).via_mcp();
+        assert_eq!(mcp, Principal { name: "ops@site".into(), source: "mcp:env:CT_MANIFEST_PRINCIPAL" });
+        assert_eq!(mcp.clone().via_mcp(), mcp, "marking twice changes nothing");
+        assert_eq!(principal_from(&env(&[("USER", "root")])).via_mcp().source, "mcp:os_user");
         assert_eq!(audit_path_from(&env(&[]), Path::new("/w")), Path::new("/w").join(AUDIT_FILE));
         assert_eq!(audit_path_from(&env(&[(AUDIT_LOG_ENV, "/var/log/a")]), Path::new("/w")), Path::new("/var/log/a"));
     }

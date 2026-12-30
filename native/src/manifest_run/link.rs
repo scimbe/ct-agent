@@ -450,10 +450,19 @@ pub fn plan_link_blocking(link: &ManifestLink, env: Env, compose_file: Option<St
     run_plan_blocking(cfg)
 }
 
+/// Who drives a `manifest up`: the CLI, or an MCP client through `ct-agent mcp --manifest`.
+/// The audit records of an MCP-driven activation say so (`principal_source` `mcp:...`); the
+/// caller of [`run_up`] decides this, never anything in the link or a tool argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    Cli,
+    Mcp,
+}
+
 /// `manifest up`: plan; stop if the plan refuses or only a plan is asked for (`plan_only`, or
 /// the link's `plan=1`); else activate through the unchanged `manifest activate` path, which
 /// checks everything again (signature, allowlist, approval -- now consuming it -- sandbox).
-pub async fn run_up(link: ManifestLink, env: Env, plan_only: bool) -> Result<UpOutcome, String> {
+pub async fn run_up(link: ManifestLink, env: Env, plan_only: bool, caller: Caller) -> Result<UpOutcome, String> {
     let staged = stage(&link, env, None)?;
     let lookup = staged.lookup.clone();
     let planned = tokio::task::spawn_blocking(move || {
@@ -473,6 +482,9 @@ pub async fn run_up(link: ManifestLink, env: Env, plan_only: bool) -> Result<UpO
     // What runs is what was planned: the gate refuses a manifest whose signed content changed
     // in between -- also one that kept the `manifest_id` (the publisher chooses it).
     cfg.expected_manifest_digest = Some(planned.manifest_digest.clone());
+    if caller == Caller::Mcp {
+        cfg.principal = cfg.principal.via_mcp();
+    }
     let activation = run_activate(cfg).await?;
     drop(staged);
     Ok(UpOutcome::Activated { planned, activation: Box::new(activation) })
@@ -537,7 +549,7 @@ pub async fn up_command(args: &[String]) -> i32 {
     };
     let env = process_env();
     let outcome = match parse_link(link, flag_set(val(&*env, "CT_MANIFEST_ALLOW_LOCAL_PATH"))) {
-        Ok(link) => run_up(link, env, false).await,
+        Ok(link) => run_up(link, env, false, Caller::Cli).await,
         Err(e) => Err(e),
     };
     match outcome {
@@ -877,7 +889,7 @@ mod up_tests {
     #[tokio::test]
     async fn without_an_approval_the_plan_refuses_and_nothing_is_activated() {
         let fx = fixture();
-        let outcome = run_up(link(&fx, Some("noapproval"), &[], false), operator_env(&fx, &[]), false).await.unwrap();
+        let outcome = run_up(link(&fx, Some("noapproval"), &[], false), operator_env(&fx, &[]), false, Caller::Cli).await.unwrap();
         let UpOutcome::Refused(planned) = &outcome else { panic!("expected a plan refusal, got {outcome:?}") };
         assert!(planned.plan.refusals.iter().any(|r| r.starts_with("approval: approval required")), "{:?}", planned.plan.refusals);
         assert!(!outcome.ok());
@@ -891,7 +903,7 @@ mod up_tests {
     async fn a_link_with_an_approval_plans_and_activates_in_one_step() {
         let fx = fixture();
         let a = approval(&fx, 0x11);
-        let outcome = run_up(link(&fx, Some("up-ok"), std::slice::from_ref(&a), false), operator_env(&fx, &[]), false)
+        let outcome = run_up(link(&fx, Some("up-ok"), std::slice::from_ref(&a), false), operator_env(&fx, &[]), false, Caller::Cli)
             .await
             .unwrap();
         let UpOutcome::Activated { planned, activation } = &outcome else { panic!("expected an activation, got {outcome:?}") };
@@ -906,9 +918,10 @@ mod up_tests {
         assert_eq!(verify_audit_chain(&log).unwrap(), 2);
         let first: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&log).unwrap().lines().next().unwrap()).unwrap();
         assert_eq!(first["approval"]["approval_ids"], serde_json::json!([a.approval_id.clone()]));
+        assert_eq!(first["principal_source"], "env:CT_MANIFEST_PRINCIPAL", "a CLI `up` is not marked as MCP");
 
         // The same link again: the approval is spent; a new project name changes nothing about that.
-        let again = run_up(link(&fx, Some("up-again"), &[a], false), operator_env(&fx, &[]), false).await.unwrap();
+        let again = run_up(link(&fx, Some("up-again"), &[a], false), operator_env(&fx, &[]), false, Caller::Cli).await.unwrap();
         // The plan checks without consuming, and it already names a spent approval: nothing is
         // activated, no directory is created.
         match &again {
@@ -926,7 +939,7 @@ mod up_tests {
         let fx = fixture();
         let a = approval(&fx, 0x12);
         for (in_link, dry) in [(true, false), (false, true)] {
-            let outcome = run_up(link(&fx, Some("planonly"), std::slice::from_ref(&a), in_link), operator_env(&fx, &[]), dry)
+            let outcome = run_up(link(&fx, Some("planonly"), std::slice::from_ref(&a), in_link), operator_env(&fx, &[]), dry, Caller::Cli)
                 .await
                 .unwrap();
             assert!(matches!(outcome, UpOutcome::Planned(_)), "{outcome:?}");
@@ -934,19 +947,19 @@ mod up_tests {
             assert!(!fx.root.join("work").join("planonly").exists());
         }
         // The approval was only checked: it still admits the real activation.
-        let outcome = run_up(link(&fx, Some("planonly"), &[a], false), operator_env(&fx, &[]), false).await.unwrap();
+        let outcome = run_up(link(&fx, Some("planonly"), &[a], false), operator_env(&fx, &[]), false, Caller::Cli).await.unwrap();
         assert!(outcome.ok(), "{outcome:?}");
     }
 
     #[tokio::test]
     async fn the_project_comes_from_the_link_or_the_environment_and_is_never_guessed() {
         let fx = fixture();
-        let err = run_up(link(&fx, None, &[], true), operator_env(&fx, &[]), false).await.unwrap_err();
+        let err = run_up(link(&fx, None, &[], true), operator_env(&fx, &[]), false, Caller::Cli).await.unwrap_err();
         assert!(err.contains("project=") && err.contains("CT_MANIFEST_PROJECT_NAME"), "{err}");
         let env = operator_env(&fx, &[("CT_MANIFEST_PROJECT_NAME", "from-env".to_string())]);
-        let UpOutcome::Refused(p) = run_up(link(&fx, None, &[], false), env.clone(), false).await.unwrap() else { panic!() };
+        let UpOutcome::Refused(p) = run_up(link(&fx, None, &[], false), env.clone(), false, Caller::Cli).await.unwrap() else { panic!() };
         assert!(p.install_dir.ends_with("from-env"));
-        let UpOutcome::Refused(p) = run_up(link(&fx, Some("from-link"), &[], false), env, false).await.unwrap() else { panic!() };
+        let UpOutcome::Refused(p) = run_up(link(&fx, Some("from-link"), &[], false), env, false, Caller::Cli).await.unwrap() else { panic!() };
         assert!(p.install_dir.ends_with("from-link"), "the link's project wins");
     }
 
@@ -959,22 +972,22 @@ mod up_tests {
             ("CT_MANIFEST_APPROVAL_SCOPE", "CT_MANIFEST_APPROVAL_SCOPE"),
         ] {
             let env = operator_env(&fx, &[(var, String::new())]);
-            let err = run_up(link(&fx, Some("p"), &[], false), env, false).await.unwrap_err();
+            let err = run_up(link(&fx, Some("p"), &[], false), env, false, Caller::Cli).await.unwrap_err();
             assert!(err.contains(want), "{var}: {err}");
         }
         // Approvals in a link where approvals are off: refused, not silently ignored.
         let env = operator_env(&fx, &[("CT_MANIFEST_APPROVERS", String::new()), ("CT_MANIFEST_APPROVAL_SCOPE", String::new())]);
-        let err = run_up(link(&fx, Some("p"), &[approval(&fx, 1)], false), env, false).await.unwrap_err();
+        let err = run_up(link(&fx, Some("p"), &[approval(&fx, 1)], false), env, false, Caller::Cli).await.unwrap_err();
         assert!(err.contains("CT_MANIFEST_APPROVERS is not set"), "{err}");
         // An approval from a key that is not an approver: the plan refuses it.
         let stranger = controls::sign_approval(&ed25519_dalek::SigningKey::from_bytes(&[0x01; 32]), [9; 16], &fx.manifest_id, &fx.bundle_sha, u64::MAX / 4);
-        let UpOutcome::Refused(p) = run_up(link(&fx, Some("p"), &[stranger], false), operator_env(&fx, &[]), false).await.unwrap() else {
+        let UpOutcome::Refused(p) = run_up(link(&fx, Some("p"), &[stranger], false), operator_env(&fx, &[]), false, Caller::Cli).await.unwrap() else {
             panic!("an approval from a stranger must not pass")
         };
         assert!(p.plan.refusals.iter().any(|r| r.contains("is not in CT_MANIFEST_APPROVERS")), "{:?}", p.plan.refusals);
         // A publisher the operator does not trust: refused, whatever the link says.
         let env = operator_env(&fx, &[("CT_MANIFEST_TRUST_ALLOWLIST", hex_encode(&[0x77; 32]))]);
-        let UpOutcome::Refused(p) = run_up(link(&fx, Some("p"), &[approval(&fx, 2)], false), env, false).await.unwrap() else { panic!() };
+        let UpOutcome::Refused(p) = run_up(link(&fx, Some("p"), &[approval(&fx, 2)], false), env, false, Caller::Cli).await.unwrap() else { panic!() };
         assert!(p.plan.refusals.iter().any(|r| r.starts_with("publisher_not_on_trust_allowlist")), "{:?}", p.plan.refusals);
     }
 

@@ -121,13 +121,14 @@ fn plan_tool(args: &Value, env: Env) -> Result<(Value, bool), String> {
 fn up_tool(args: &Value, env: Env) -> Result<(Value, bool), String> {
     let target = link::parse_link(str_arg(args, "link").ok_or("`link` is required")?, allow_local(&env))?;
     let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-    let outcome = tokio::runtime::Handle::current().block_on(link::run_up(target, env, dry_run))?;
+    let outcome = tokio::runtime::Handle::current().block_on(link::run_up(target, env, dry_run, link::Caller::Mcp))?;
     Ok((outcome.to_json(), false))
 }
 
 fn reconcile_tool(args: &Value, env: Env) -> Result<(Value, bool), String> {
     let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-    let cfg = reconcile::ReconcileConfig::from_lookup(|k| env(k))?;
+    let mut cfg = reconcile::ReconcileConfig::from_lookup(|k| env(k))?;
+    cfg.principal = cfg.principal.via_mcp();
     let run = if dry_run {
         reconcile::run_reconcile_dry(&cfg)?
     } else {
@@ -394,6 +395,11 @@ mod tests {
         assert!(!is_error);
         assert_eq!((audit["ok"].as_bool(), audit["records"].as_u64()), (Some(true), Some(2)), "{audit}");
         let log = fx.root.join("work").join(controls::AUDIT_FILE);
+        // Both records say an MCP client drove the activation; the name is the configured one.
+        for line in std::fs::read_to_string(&log).unwrap().lines() {
+            let r: Value = serde_json::from_str(line).unwrap();
+            assert_eq!((r["principal"].as_str(), r["principal_source"].as_str()), (Some("ops@test"), Some("mcp:env:CT_MANIFEST_PRINCIPAL")), "{r}");
+        }
         let edited = std::fs::read_to_string(&log).unwrap().replacen("ops@test", "someone", 1);
         std::fs::write(&log, edited).unwrap();
         let (audit, is_error) = content(&call(&reg, "manifest_audit_verify", json!({})).await);
