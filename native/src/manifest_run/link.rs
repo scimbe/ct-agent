@@ -868,7 +868,6 @@ mod up_tests {
     use super::*;
     use crate::codec::hex_encode;
     use controls::{verify_audit_chain, AUDIT_FILE};
-    use installer_engine::InstallReport;
 
     fn link(fx: &super::fixture::Fixture, project: Option<&str>, approvals: &[Approval], plan: bool) -> ManifestLink {
         parse_link(&build_link(fx.manifest_path.to_str().unwrap(), project, approvals, plan), true).unwrap()
@@ -909,12 +908,14 @@ mod up_tests {
 
         // The same link again: the approval is spent; a new project name changes nothing about that.
         let again = run_up(link(&fx, Some("up-again"), &[a], false), operator_env(&fx, &[]), false).await.unwrap();
+        // The plan checks without consuming, and it already names a spent approval: nothing is
+        // activated, no directory is created.
         match &again {
-            UpOutcome::Activated { activation, .. } => match &activation.report {
-                InstallReport::Rejected { reason, .. } => assert!(reason.contains("already used"), "{reason}"),
-                other => panic!("a spent approval must not admit a second activation: {other:?}"),
-            },
-            other => panic!("the plan checks, never consumes, so it passes; got {other:?}"),
+            UpOutcome::Refused(planned) => {
+                assert!(planned.plan.refusals.iter().any(|r| r.contains("already used")), "{:?}", planned.plan.refusals);
+                assert!(!planned.install_dir.exists());
+            }
+            other => panic!("a spent approval must stop `up` at the plan, got {other:?}"),
         }
         assert!(!again.ok());
     }
