@@ -905,7 +905,7 @@ mod up_tests {
         let log = fx.root.join("work").join(AUDIT_FILE);
         assert_eq!(verify_audit_chain(&log).unwrap(), 2);
         let first: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&log).unwrap().lines().next().unwrap()).unwrap();
-        assert_eq!(first["approval"]["approval_id"], a.approval_id);
+        assert_eq!(first["approval"]["approval_ids"], serde_json::json!([a.approval_id.clone()]));
 
         // The same link again: the approval is spent; a new project name changes nothing about that.
         let again = run_up(link(&fx, Some("up-again"), &[a], false), operator_env(&fx, &[]), false).await.unwrap();
