@@ -35,6 +35,8 @@ pub struct ReconcileConfig {
     pub on_expiry: OnExpiry,
     pub strict: bool,
     pub audit_log: PathBuf,
+    /// `CT_MANIFEST_AUDIT_FORWARD_URL`: a record that cannot be forwarded is a stderr warning.
+    pub audit_forward: Option<controls::AuditForward>,
     pub principal: Principal,
 }
 
@@ -60,6 +62,7 @@ impl ReconcileConfig {
         Ok(Self {
             allowlist: allowlist_from(&f)?,
             audit_log: controls::audit_path_from(&f, &work_dir),
+            audit_forward: controls::audit_forward_from(&f)?,
             principal: controls::principal_from(&f),
             work_dir,
             on_expiry,
@@ -153,7 +156,7 @@ fn tail(s: &str) -> String {
 /// full disk).
 pub fn run_reconcile(cfg: &ReconcileConfig, stop: &Stopper<'_>) -> Result<Vec<Reconciled>, String> {
     let now = unix_now()?;
-    let audit = AuditLog::new(cfg.audit_log.clone());
+    let audit = AuditLog::new(cfg.audit_log.clone()).with_forward(cfg.audit_forward.clone());
     let mut dirs: Vec<_> = std::fs::read_dir(&cfg.work_dir)
         .map_err(|e| format!("read CT_MANIFEST_WORK_DIR {}: {e}", cfg.work_dir.display()))?
         .filter_map(Result::ok)
@@ -251,6 +254,7 @@ mod tests {
             on_expiry,
             strict,
             audit_log: work_dir.join(controls::AUDIT_FILE),
+            audit_forward: None,
             principal: Principal { name: "test".into(), source: "os_user" },
         }
     }
@@ -312,6 +316,22 @@ mod tests {
         activation(root.path(), "b", &marker("b", None, None));
         let err = run_reconcile(&cfg(root.path(), OnExpiry::Flag, PUB, true), &never).unwrap_err();
         assert!(err.contains("\"b\""), "{err}");
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_forwarded_does_not_stop_a_stop() {
+        let root = tempfile::tempdir().unwrap();
+        activation(root.path(), "a", &marker("a", Some("compose"), Some(1)));
+        let refusing = controls::forward_sink::start(500);
+        let mut c = cfg(root.path(), OnExpiry::Stop, PUB, false);
+        c.audit_forward = controls::audit_forward_from(&|k: &str| {
+            (k == controls::AUDIT_FORWARD_URL_ENV).then(|| refusing.url.clone())
+        })
+        .unwrap();
+        let results = run_reconcile(&c, &|_: &Path, _: &str| Ok(())).unwrap();
+        assert_eq!(results[0].outcome, "stopped");
+        assert_eq!(refusing.bodies().len(), 1, "the forward was tried");
+        assert_eq!(controls::verify_audit_chain(&root.path().join(controls::AUDIT_FILE)).unwrap(), 1);
     }
 
     #[test]

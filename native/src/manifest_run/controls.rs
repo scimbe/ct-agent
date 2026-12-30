@@ -6,7 +6,9 @@
 //!    cannot be written refuses the activation: an unrecorded start is the one an attacker wants.
 //! 2. **Approval bound to the exact bytes, usable once.** [`Approval`] is an approver's ed25519
 //!    signature over `manifest_id`, bundle sha256, a random `approval_id` and an expiry. The gate
-//!    consumes it by creating `<work_dir>/.ct-agent-approvals/<approval_id>` exclusively.
+//!    consumes it by creating `<work_dir>/.ct-agent-approvals/<approval_id>` exclusively. With
+//!    `CT_MANIFEST_APPROVALS_REQUIRED=N`, N distinct approvers must each have approved (N of M);
+//!    every approval offered is consumed.
 //! 3. (`requires`, in `manifest-core`/`installer-engine`.)
 //! 4. (`manifest reconcile`, in `super::reconcile`.)
 //! 5. **`CT_MANIFEST_STRICT=1`** turns what is silently tolerated today into errors
@@ -32,8 +34,10 @@ pub const PRINCIPAL_ENV: &str = "CT_MANIFEST_PRINCIPAL";
 pub const APPROVERS_ENV: &str = "CT_MANIFEST_APPROVERS";
 /// `all` or `risky`; required once approvers are named.
 pub const APPROVAL_SCOPE_ENV: &str = "CT_MANIFEST_APPROVAL_SCOPE";
-/// Path to the approval JSON `manifest approve` printed.
+/// Comma-separated paths to approval JSON files `manifest approve` printed.
 pub const APPROVAL_ENV: &str = "CT_MANIFEST_APPROVAL";
+/// How many distinct approvers must approve (N of M); default 1, only with approvers named.
+pub const APPROVALS_REQUIRED_ENV: &str = "CT_MANIFEST_APPROVALS_REQUIRED";
 /// `manifest approve`: the approver's 64-hex ed25519 private key.
 pub const APPROVER_KEY_ENV: &str = "CT_MANIFEST_APPROVER_KEY";
 /// `manifest approve`: how long the approval stays usable, in seconds.
@@ -157,27 +161,178 @@ pub fn audit_path_from(f: &impl Fn(&str) -> Option<String>, work_dir: &Path) -> 
     }
 }
 
+/// Where every audit record is also sent, so the log leaves the host (`https://`, or `http://`
+/// to loopback only).
+pub const AUDIT_FORWARD_URL_ENV: &str = "CT_MANIFEST_AUDIT_FORWARD_URL";
+/// A file holding the bearer token the forward sends. SECRET (the file, not the variable).
+pub const AUDIT_FORWARD_TOKEN_FILE_ENV: &str = "CT_MANIFEST_AUDIT_FORWARD_TOKEN_FILE";
+/// The whole-request bound of one forward.
+pub const AUDIT_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The off-host copy of the audit log: every appended record is POSTed here as JSON.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuditForward {
+    pub url: String,
+    token: Option<String>,
+}
+
+impl std::fmt::Debug for AuditForward {
+    /// Hand-written so the bearer token never appears in a `{cfg:?}` line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditForward")
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// `CT_MANIFEST_AUDIT_FORWARD_URL` and `CT_MANIFEST_AUDIT_FORWARD_TOKEN_FILE`. Unset: no forward.
+/// A token file without a URL is an error (it would be ignored); a token file that cannot be
+/// read, or is empty, is an error.
+pub fn audit_forward_from(f: &impl Fn(&str) -> Option<String>) -> Result<Option<AuditForward>, String> {
+    let val = |k: &str| f(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let (url, token_file) = (val(AUDIT_FORWARD_URL_ENV), val(AUDIT_FORWARD_TOKEN_FILE_ENV));
+    let Some(url) = url else {
+        if token_file.is_some() {
+            return Err(format!(
+                "{AUDIT_FORWARD_TOKEN_FILE_ENV} is set but {AUDIT_FORWARD_URL_ENV} is not -- name where the audit log \
+                 is forwarded, or unset {AUDIT_FORWARD_TOKEN_FILE_ENV}"
+            ));
+        }
+        return Ok(None);
+    };
+    require_forward_url(&url)?;
+    let token = match token_file {
+        None => None,
+        Some(path) => {
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| format!("read {AUDIT_FORWARD_TOKEN_FILE_ENV} {path}: {e}"))?;
+            let token = raw.trim().to_string();
+            if token.is_empty() {
+                return Err(format!("{AUDIT_FORWARD_TOKEN_FILE_ENV} {path} is empty -- no bearer token to send"));
+            }
+            if !token.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(format!(
+                    "{AUDIT_FORWARD_TOKEN_FILE_ENV} {path}: the token must be one line of visible ASCII characters"
+                ));
+            }
+            Some(token)
+        }
+    };
+    Ok(Some(AuditForward { url, token }))
+}
+
+/// `https://`, or `http://` only to loopback (the record and the token would otherwise cross the
+/// network in cleartext); never credentials in the URL. Parsed with the same crate that sends.
+fn require_forward_url(url: &str) -> Result<(), String> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|e| format!("{AUDIT_FORWARD_URL_ENV} is not a valid URL ({url:?}): {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "{AUDIT_FORWARD_URL_ENV} must not carry credentials -- put the token in {AUDIT_FORWARD_TOKEN_FILE_ENV}"
+        ));
+    }
+    if parsed.scheme() == "https" {
+        return Ok(());
+    }
+    if parsed.scheme() == "http" {
+        if let Some(host) = parsed.host_str() {
+            let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+            if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "{AUDIT_FORWARD_URL_ENV} must be https:// (got {url:?}) -- the audit records and the bearer token would \
+         otherwise cross the network in cleartext; http:// is allowed to 127.0.0.1, localhost or [::1] only"
+    ))
+}
+
+impl AuditForward {
+    /// POST `line` (one audit record) as `application/json`, bounded to
+    /// [`AUDIT_FORWARD_TIMEOUT`]. A non-2xx answer is a failure; redirects are not followed (the
+    /// token must not travel on). Runs on its own thread with its own runtime and an unpooled
+    /// client, so it works from a blocking-pool thread, an async worker and plain code alike.
+    pub fn send(&self, line: Vec<u8>) -> Result<(), String> {
+        let (url, token) = (self.url.clone(), self.token.clone());
+        let worker = std::thread::spawn(move || -> Result<(), String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("start runtime: {e}"))?;
+            rt.block_on(async move {
+                let client = reqwest::Client::builder()
+                    .connect_timeout(AUDIT_FORWARD_TIMEOUT)
+                    .timeout(AUDIT_FORWARD_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .pool_max_idle_per_host(0)
+                    .user_agent(format!("ct-agent/{}", env!("CARGO_PKG_VERSION")))
+                    .build()
+                    .map_err(|e| format!("build client: {e}"))?;
+                let mut req = client.post(&url).header(reqwest::header::CONTENT_TYPE, "application/json").body(line);
+                if let Some(token) = &token {
+                    req = req.bearer_auth(token);
+                }
+                let resp = req.send().await.map_err(|e| format!("POST: {e}"))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(format!("HTTP {status}"));
+                }
+                Ok(())
+            })
+        });
+        worker.join().map_err(|_| "the forward thread panicked".to_string())?
+    }
+}
+
 /// An append-only, hash-chained JSON-lines log. Every [`AuditLog::append`] takes an exclusive
 /// lock on the file, reads the last line, and writes the next with `seq` and `prev` (sha256 of
 /// the previous line, all zeros for the first) before `fsync`. The chain shows a removed or edited
-/// line; it does not protect against replacing the whole file, which needs the log to leave the
-/// host.
+/// line; it does not protect against replacing the whole file -- for that the log leaves the
+/// host: with an [`AuditForward`] every record is also POSTed off the host.
 #[derive(Debug, Clone)]
 pub struct AuditLog {
     path: PathBuf,
+    forward: Option<AuditForward>,
 }
 
 impl AuditLog {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { path, forward: None }
+    }
+
+    /// The same log, with every record also sent to `forward` (when `Some`).
+    pub fn with_forward(mut self, forward: Option<AuditForward>) -> Self {
+        self.forward = forward;
+        self
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Append `record` (an object; `seq`, `prev` and `ts` are set here). Errors name the path.
-    pub fn append(&self, mut record: serde_json::Value, now: u64) -> Result<(), String> {
+    /// Append `record` (an object; `seq`, `prev` and `ts` are set here), then forward it when a
+    /// forward is configured. Errors name the path; a record written locally but not forwarded is
+    /// an error too, so a pre-execution record whose forward fails refuses the execution, while
+    /// callers recording a result only warn.
+    pub fn append(&self, record: serde_json::Value, now: u64) -> Result<(), String> {
+        let line = self.append_local(record, now)?;
+        match &self.forward {
+            None => Ok(()),
+            Some(fwd) => fwd.send(line).map_err(|e| {
+                format!(
+                    "audit log {}: the record was written locally but not forwarded to {AUDIT_FORWARD_URL_ENV} {}: {e}",
+                    self.path.display(),
+                    fwd.url
+                )
+            }),
+        }
+    }
+
+    /// The local half of [`AuditLog::append`]; returns the line written (without its newline).
+    /// The file (and its lock) is released before anything is forwarded.
+    fn append_local(&self, mut record: serde_json::Value, now: u64) -> Result<Vec<u8>, String> {
         let at = || format!("audit log {}", self.path.display());
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: create directory: {e}", at()))?;
@@ -200,7 +355,9 @@ impl AuditLog {
         line.push(b'\n');
         file.write_all(&line).map_err(|e| format!("{}: write: {e}", at()))?;
         file.sync_data().map_err(|e| format!("{}: fsync: {e}", at()))?;
-        Ok(())
+        drop(file);
+        line.pop();
+        Ok(line)
     }
 }
 
@@ -330,6 +487,27 @@ pub fn verify_approval(
         .map_err(|_| "the approval's signature does not verify".to_string())
 }
 
+/// The first of `approvals` already consumed under `approvals_dir`, as the refusal. Checks only;
+/// [`consume_approval`]'s exclusive create stays the authority (a race is caught there).
+pub fn spent_approval(approvals_dir: &Path, approvals: &[Approval]) -> Option<String> {
+    approvals
+        .iter()
+        .find(|a| {
+            hex_decode::<16>(&a.approval_id).is_some_and(|id| approvals_dir.join(hex_encode(&id)).exists())
+        })
+        .map(|a| format!("approval {} was already used (each approval admits one activation)", a.approval_id))
+}
+
+/// Consume every one of `approvals`: first refuse if any is already spent (so re-presenting a
+/// spent approval burns none of the others), then consume each. An approval consumed before a
+/// later one loses a race stays spent (ADR-0006: consumed means consumed).
+pub fn consume_approvals(approvals_dir: &Path, approvals: &[Approval], now: u64) -> Result<(), String> {
+    if let Some(spent) = spent_approval(approvals_dir, approvals) {
+        return Err(spent);
+    }
+    approvals.iter().try_for_each(|a| consume_approval(approvals_dir, a, now))
+}
+
 /// Consume `approval_id` under `approvals_dir`: exclusive create, so a second use fails.
 pub fn consume_approval(approvals_dir: &Path, approval: &Approval, now: u64) -> Result<(), String> {
     let id: [u8; 16] = hex_decode(&approval.approval_id).ok_or("approval_id is not 32 hex")?;
@@ -362,15 +540,23 @@ pub enum ApprovalScope {
 pub enum ApprovalPolicy {
     /// No approvers named: no approval is asked for (the audit log says so).
     NotConfigured,
-    Required { approvers: Vec<[u8; 32]>, scope: ApprovalScope, approval: Option<PathBuf> },
+    Required {
+        /// Distinct approver public keys (`CT_MANIFEST_APPROVERS`, duplicates removed).
+        approvers: Vec<[u8; 32]>,
+        scope: ApprovalScope,
+        /// The approval files offered (`CT_MANIFEST_APPROVAL`, comma-separated), in order.
+        approvals: Vec<PathBuf>,
+        /// How many DISTINCT approvers must approve (`CT_MANIFEST_APPROVALS_REQUIRED`, default 1).
+        required: usize,
+    },
 }
 
-/// Read the approval configuration. A scope or an approval without approvers is an error: it
-/// would be ignored.
+/// Read the approval configuration. A scope, an approval or a required count without approvers
+/// is an error: it would be ignored.
 pub fn approval_policy_from(f: &impl Fn(&str) -> Option<String>) -> Result<ApprovalPolicy, String> {
     let val = |k: &str| f(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let Some(list) = val(APPROVERS_ENV) else {
-        for k in [APPROVAL_SCOPE_ENV, APPROVAL_ENV] {
+        for k in [APPROVAL_SCOPE_ENV, APPROVAL_ENV, APPROVALS_REQUIRED_ENV] {
             if val(k).is_some() {
                 return Err(format!("{k} is set but {APPROVERS_ENV} is not -- name the approvers, or unset {k}"));
             }
@@ -379,11 +565,29 @@ pub fn approval_policy_from(f: &impl Fn(&str) -> Option<String>) -> Result<Appro
     };
     let mut approvers = Vec::new();
     for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        approvers.push(hex_decode::<32>(item).ok_or_else(|| format!("{APPROVERS_ENV}: {item:?} is not 64 hex"))?);
+        let key = hex_decode::<32>(item).ok_or_else(|| format!("{APPROVERS_ENV}: {item:?} is not 64 hex"))?;
+        if !approvers.contains(&key) {
+            approvers.push(key);
+        }
     }
     if approvers.is_empty() {
         return Err(format!("{APPROVERS_ENV} names no approver"));
     }
+    let required = match val(APPROVALS_REQUIRED_ENV) {
+        None => 1,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= approvers.len() => n,
+            Ok(n) if n >= 1 => {
+                return Err(format!(
+                    "{APPROVALS_REQUIRED_ENV}={n} but {APPROVERS_ENV} names only {} distinct approver(s) -- no \
+                     activation could ever be approved; name more approvers, or lower {APPROVALS_REQUIRED_ENV}",
+                    approvers.len()
+                ))
+            }
+            _ => return Err(format!("{APPROVALS_REQUIRED_ENV}={v:?} is not a whole number of at least 1")),
+        },
+    };
+    let approvals = val(APPROVAL_ENV).map(|v| split_paths(&v)).unwrap_or_default();
     let scope = match val(APPROVAL_SCOPE_ENV).as_deref() {
         Some("all") => ApprovalScope::All,
         Some("risky") => ApprovalScope::Risky,
@@ -395,7 +599,12 @@ pub fn approval_policy_from(f: &impl Fn(&str) -> Option<String>) -> Result<Appro
             ))
         }
     };
-    Ok(ApprovalPolicy::Required { approvers, scope, approval: val(APPROVAL_ENV).map(PathBuf::from) })
+    Ok(ApprovalPolicy::Required { approvers, scope, approvals, required })
+}
+
+/// `CT_MANIFEST_APPROVAL`'s comma-separated paths, blanks dropped.
+fn split_paths(s: &str) -> Vec<PathBuf> {
+    s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()
 }
 
 /// What the gate concluded about approval, for the audit record.
@@ -403,8 +612,9 @@ pub fn approval_policy_from(f: &impl Fn(&str) -> Option<String>) -> Result<Appro
 pub struct ApprovalCheck {
     /// The audit record's `approval` object.
     pub record: serde_json::Value,
-    /// The approval to consume when the activation goes ahead.
-    pub to_consume: Option<Approval>,
+    /// Every approval offered (each verified, one per `approval_id`), all consumed when the
+    /// activation goes ahead -- also those of an approver who already counted.
+    pub to_consume: Vec<Approval>,
 }
 
 /// Decide approval for an activation of `manifest_id_hex` with `bundle_sha256_hex`, given the
@@ -416,43 +626,208 @@ pub fn check_approval(
     bundle_sha256_hex: &str,
     now: u64,
 ) -> Result<ApprovalCheck, String> {
-    let ApprovalPolicy::Required { approvers, scope, approval } = policy else {
-        return Ok(ApprovalCheck { record: serde_json::json!({ "mode": "not_configured" }), to_consume: None });
+    let ApprovalPolicy::Required { approvers, scope, approvals, required } = policy else {
+        return Ok(ApprovalCheck { record: serde_json::json!({ "mode": "not_configured" }), to_consume: Vec::new() });
     };
     let scope_word = if *scope == ApprovalScope::All { "all" } else { "risky" };
     if *scope == ApprovalScope::Risky && reasons.is_empty() {
         return Ok(ApprovalCheck {
             record: serde_json::json!({ "mode": "not_needed", "scope": scope_word }),
-            to_consume: None,
+            to_consume: Vec::new(),
         });
     }
     let why = if reasons.is_empty() { format!("{APPROVAL_SCOPE_ENV}=all") } else { reasons.join(", ") };
-    let Some(path) = approval else {
-        return Err(format!(
-            "approval required ({why}) but {APPROVAL_ENV} is not set -- an approver runs `ct-agent manifest approve` \
-             for manifest {manifest_id_hex} with bundle {bundle_sha256_hex}"
-        ));
+    let who = if *required == 1 {
+        "an approver runs".to_string()
+    } else {
+        format!("{required} distinct approvers of {APPROVERS_ENV} each run")
     };
-    let raw = std::fs::read(path).map_err(|e| format!("read {APPROVAL_ENV} {}: {e}", path.display()))?;
-    let parsed: Approval =
-        serde_json::from_slice(&raw).map_err(|e| format!("{APPROVAL_ENV} {} is not an approval: {e}", path.display()))?;
-    verify_approval(&parsed, approvers, manifest_id_hex, bundle_sha256_hex, now)
-        .map_err(|e| format!("approval refused ({why}): {e}"))?;
+    if approvals.is_empty() {
+        return Err(format!(
+            "approval required ({why}) but {APPROVAL_ENV} is not set -- {who} `ct-agent manifest approve` for manifest \
+             {manifest_id_hex} with bundle {bundle_sha256_hex}"
+        ));
+    }
+    // Every approval offered must verify: one that does not is refused, never skipped, so a
+    // wrong file is noticed rather than silently made up for by the others.
+    let mut verified: Vec<Approval> = Vec::new();
+    for path in approvals {
+        let raw = std::fs::read(path).map_err(|e| format!("read {APPROVAL_ENV} {}: {e}", path.display()))?;
+        let parsed: Approval = serde_json::from_slice(&raw)
+            .map_err(|e| format!("{APPROVAL_ENV} {} is not an approval: {e}", path.display()))?;
+        verify_approval(&parsed, approvers, manifest_id_hex, bundle_sha256_hex, now)
+            .map_err(|e| format!("approval refused ({why}): {} ({}): {e}", path.display(), parsed.approval_id))?;
+        // The same approval offered twice is one approval.
+        if !verified.iter().any(|v| v.approval_id.eq_ignore_ascii_case(&parsed.approval_id)) {
+            verified.push(parsed);
+        }
+    }
+    // N of M: what counts is distinct approvers; a second approval of the same approver adds
+    // nothing (it is still consumed).
+    let mut distinct: Vec<String> = Vec::new();
+    for a in &verified {
+        let key = a.approver_pubkey.to_ascii_lowercase();
+        if !distinct.contains(&key) {
+            distinct.push(key);
+        }
+    }
+    if distinct.len() < *required {
+        return Err(format!(
+            "approval refused ({why}): {required} distinct approvers required ({APPROVALS_REQUIRED_ENV}), {} \
+             approved ({}) -- {who} `ct-agent manifest approve` for manifest {manifest_id_hex} with bundle \
+             {bundle_sha256_hex}, and {APPROVAL_ENV} lists every approval file",
+            distinct.len(),
+            distinct.join(", ")
+        ));
+    }
     Ok(ApprovalCheck {
         record: serde_json::json!({
             "mode": "approved",
             "scope": scope_word,
-            "approval_id": parsed.approval_id,
-            "approver": parsed.approver_pubkey,
+            "required": required,
+            "approval_ids": verified.iter().map(|a| a.approval_id.clone()).collect::<Vec<_>>(),
+            "approvers": distinct,
         }),
-        to_consume: Some(parsed),
+        to_consume: verified,
     })
+}
+
+/// A loopback HTTP server for forward tests, on its own thread (so a test blocking on a forward
+/// never starves it): answers every request with one fixed status, keeps what it was sent.
+#[cfg(test)]
+pub(crate) mod forward_sink {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// One request as the sink saw it.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Seen {
+        pub(crate) authorization: Option<String>,
+        pub(crate) content_type: Option<String>,
+        pub(crate) body: Vec<u8>,
+    }
+
+    pub(crate) struct Sink {
+        pub(crate) url: String,
+        pub(crate) seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    impl Sink {
+        pub(crate) fn bodies(&self) -> Vec<serde_json::Value> {
+            self.seen.lock().unwrap().iter().map(|s| serde_json::from_slice(&s.body).unwrap()).collect()
+        }
+    }
+
+    pub(crate) fn start(status: u16) -> Sink {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/audit", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let keep = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(i + 4);
+                    }
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let header = |name: &str| {
+                    head.lines()
+                        .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
+                };
+                let len: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                while buf.len() < head_end + len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let end = buf.len().min(head_end + len);
+                keep.lock().unwrap().push(Seen {
+                    authorization: header("authorization"),
+                    content_type: header("content-type"),
+                    body: buf[head_end..end].to_vec(),
+                });
+                let _ = s.write_all(format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes());
+            }
+        });
+        Sink { url, seen }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn the_forward_is_https_or_loopback_http_and_its_token_comes_from_a_file() {
+        assert_eq!(audit_forward_from(&env(&[])).unwrap(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "s3cr3t-token\n").unwrap();
+        let token = token.to_str().unwrap();
+        assert!(audit_forward_from(&env(&[(AUDIT_FORWARD_TOKEN_FILE_ENV, token)])).unwrap_err().contains(AUDIT_FORWARD_URL_ENV));
+        for ok in ["https://logs.example/ingest", "http://127.0.0.1:9000/a", "http://localhost/a", "http://[::1]:1/a"] {
+            assert!(audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, ok)])).unwrap().is_some(), "{ok}");
+        }
+        for bad in ["http://logs.example/a", "http://127.0.0.1.evil.example/", "ftp://x/", "https://u:p@logs.example/", "not a url"] {
+            let err = audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, bad)])).unwrap_err();
+            assert!(err.contains(AUDIT_FORWARD_URL_ENV), "{bad}: {err}");
+        }
+        let fwd = audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, "https://l.example/"), (AUDIT_FORWARD_TOKEN_FILE_ENV, token)]))
+            .unwrap()
+            .unwrap();
+        assert!(!format!("{fwd:?}").contains("s3cr3t"), "the token never reaches Debug");
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, " \n").unwrap();
+        let pairs = [(AUDIT_FORWARD_URL_ENV, "https://l.example/"), (AUDIT_FORWARD_TOKEN_FILE_ENV, empty.to_str().unwrap())];
+        assert!(audit_forward_from(&env(&pairs)).unwrap_err().contains("empty"));
+        let missing = [(AUDIT_FORWARD_URL_ENV, "https://l.example/"), (AUDIT_FORWARD_TOKEN_FILE_ENV, "/nonexistent/token")];
+        assert!(audit_forward_from(&env(&missing)).unwrap_err().contains(AUDIT_FORWARD_TOKEN_FILE_ENV));
+    }
+
+    #[test]
+    fn every_record_is_forwarded_as_written_and_a_failed_forward_is_an_error() {
+        let sink = forward_sink::start(200);
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok-1\n").unwrap();
+        let fwd = audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, &sink.url), (AUDIT_FORWARD_TOKEN_FILE_ENV, token.to_str().unwrap())]))
+            .unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl")).with_forward(fwd);
+        for i in 0..3 {
+            log.append(serde_json::json!({ "event": "test", "i": i }), 10 + i).unwrap();
+        }
+        let lines: Vec<serde_json::Value> =
+            std::fs::read_to_string(log.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(sink.bodies(), lines, "the same records, seq/prev/ts included");
+        let seen = sink.seen.lock().unwrap().clone();
+        assert!(seen.iter().all(|s| s.authorization.as_deref() == Some("Bearer tok-1")), "{seen:?}");
+        assert!(seen.iter().all(|s| s.content_type.as_deref() == Some("application/json")), "{seen:?}");
+
+        let refusing = forward_sink::start(500);
+        let log = log.with_forward(audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, &refusing.url)])).unwrap());
+        let err = log.append(serde_json::json!({ "event": "test", "i": 3 }), 13).unwrap_err();
+        assert!(err.contains("written locally but not forwarded") && err.contains("HTTP 500"), "{err}");
+        assert_eq!(verify_audit_chain(log.path()).unwrap(), 4, "the local record is kept, chain intact");
+
+        // Nobody listening: an error too, well within the bound.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let log = log.with_forward(audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, &format!("http://{closed}/"))])).unwrap());
+        let started = std::time::Instant::now();
+        assert!(log.append(serde_json::json!({}), 14).unwrap_err().contains("not forwarded"));
+        assert!(started.elapsed() < AUDIT_FORWARD_TIMEOUT * 2);
+    }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
@@ -570,7 +945,100 @@ mod tests {
         assert!(approval_policy_from(&env(&[(APPROVERS_ENV, &hexkey)])).unwrap_err().contains(APPROVAL_SCOPE_ENV));
         assert!(approval_policy_from(&env(&[(APPROVERS_ENV, "zz"), (APPROVAL_SCOPE_ENV, "all")])).is_err());
         let p = approval_policy_from(&env(&[(APPROVERS_ENV, &hexkey), (APPROVAL_SCOPE_ENV, "risky")])).unwrap();
-        assert!(matches!(p, ApprovalPolicy::Required { scope: ApprovalScope::Risky, approval: None, .. }));
+        assert!(matches!(p, ApprovalPolicy::Required { scope: ApprovalScope::Risky, required: 1, ref approvals, .. } if approvals.is_empty()));
+    }
+
+    #[test]
+    fn the_required_count_needs_approvers_and_enough_of_them() {
+        let k = |b: u8| hex_encode(&SigningKey::from_bytes(&[b; 32]).verifying_key().to_bytes());
+        let three = format!("{},{},{}", k(1), k(2), k(3));
+        let base = |extra: &[(&str, &str)]| {
+            let mut pairs = vec![(APPROVERS_ENV, three.as_str()), (APPROVAL_SCOPE_ENV, "all")];
+            pairs.extend_from_slice(extra);
+            approval_policy_from(&env(&pairs))
+        };
+        assert!(approval_policy_from(&env(&[(APPROVALS_REQUIRED_ENV, "2")])).unwrap_err().contains(APPROVERS_ENV));
+        assert!(matches!(base(&[]).unwrap(), ApprovalPolicy::Required { required: 1, .. }));
+        assert!(matches!(base(&[(APPROVALS_REQUIRED_ENV, "3")]).unwrap(), ApprovalPolicy::Required { required: 3, .. }));
+        let too_many = base(&[(APPROVALS_REQUIRED_ENV, "4")]).unwrap_err();
+        assert!(too_many.contains("names only 3") && too_many.contains(APPROVALS_REQUIRED_ENV), "{too_many}");
+        for bad in ["0", "-1", "two", "1.5"] {
+            assert!(base(&[(APPROVALS_REQUIRED_ENV, bad)]).unwrap_err().contains("at least 1"), "{bad}");
+        }
+        // The same key listed twice is one approver: 2 of "a,a" is impossible.
+        let dup = format!("{},{}", k(1), k(1));
+        let err = approval_policy_from(&env(&[(APPROVERS_ENV, &dup), (APPROVAL_SCOPE_ENV, "all"), (APPROVALS_REQUIRED_ENV, "2")]))
+            .unwrap_err();
+        assert!(err.contains("names only 1"), "{err}");
+        // The approval list is comma-separated, blanks dropped.
+        let p = base(&[(APPROVAL_ENV, " /a.json, ,/b.json ")]).unwrap();
+        assert!(matches!(p, ApprovalPolicy::Required { ref approvals, .. } if approvals == &[PathBuf::from("/a.json"), PathBuf::from("/b.json")]));
+    }
+
+    /// Writes `approvals` as files under `dir`, returns the paths in order.
+    fn approval_files(dir: &Path, approvals: &[Approval]) -> Vec<PathBuf> {
+        approvals
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let p = dir.join(format!("a{i}.json"));
+                std::fs::write(&p, serde_json::to_vec(a).unwrap()).unwrap();
+                p
+            })
+            .collect()
+    }
+
+    #[test]
+    fn n_of_m_counts_distinct_approvers_and_consumes_every_approval() {
+        let keys: Vec<SigningKey> = (1..=3u8).map(|b| SigningKey::from_bytes(&[b; 32])).collect();
+        let approvers: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let (mid, bundle) = ([0x21; 32], [0x22; 32]);
+        let (mid_hex, bundle_hex) = (hex_encode(&mid), hex_encode(&bundle));
+        let sign = |k: &SigningKey, id: u8| sign_approval(k, [id; 16], &mid, &bundle, 1_000);
+        let dir = tempfile::tempdir().unwrap();
+        let policy = |approvals: Vec<PathBuf>| ApprovalPolicy::Required {
+            approvers: approvers.clone(),
+            scope: ApprovalScope::All,
+            approvals,
+            required: 2,
+        };
+
+        // 2 of 3: two distinct approvers admit; both approvals are listed and consumed.
+        let two = approval_files(dir.path(), &[sign(&keys[0], 1), sign(&keys[2], 2)]);
+        let ok = check_approval(&policy(two.clone()), &[], &mid_hex, &bundle_hex, 1).unwrap();
+        assert_eq!(ok.record["mode"], "approved");
+        assert_eq!(ok.record["required"], 2);
+        assert_eq!(ok.record["approval_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(ok.record["approvers"], serde_json::json!([hex_encode(&approvers[0]), hex_encode(&approvers[2])]));
+        assert_eq!(ok.to_consume.len(), 2);
+
+        // The same approver twice counts once -- refused.
+        let sub = dir.path().join("same");
+        std::fs::create_dir(&sub).unwrap();
+        let same = approval_files(&sub, &[sign(&keys[1], 3), sign(&keys[1], 4)]);
+        let err = check_approval(&policy(same), &[], &mid_hex, &bundle_hex, 1).unwrap_err();
+        assert!(err.contains("2 distinct approvers required") && err.contains("1 approved"), "{err}");
+
+        // The same approval listed twice is one approval of one approver.
+        let err = check_approval(&policy(vec![two[0].clone(), two[0].clone()]), &[], &mid_hex, &bundle_hex, 1).unwrap_err();
+        assert!(err.contains("1 approved"), "{err}");
+
+        // One approval that does not verify refuses all of them, even with enough good ones.
+        let sub = dir.path().join("bad");
+        std::fs::create_dir(&sub).unwrap();
+        let expired = sign_approval(&keys[1], [5; 16], &mid, &bundle, 1);
+        let mut with_bad = two.clone();
+        with_bad.extend(approval_files(&sub, &[expired]));
+        let err = check_approval(&policy(with_bad), &[], &mid_hex, &bundle_hex, 1).unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+
+        // One already spent: consuming refuses, and burns none of the others.
+        let spent_dir = dir.path().join(APPROVALS_DIR);
+        consume_approval(&spent_dir, &ok.to_consume[1], 1).unwrap();
+        let err = consume_approvals(&spent_dir, &ok.to_consume, 1).unwrap_err();
+        assert!(err.contains("already used") && err.contains(&ok.to_consume[1].approval_id), "{err}");
+        assert!(spent_approval(&spent_dir, &ok.to_consume[..1]).is_none(), "the unspent one was not consumed");
+        consume_approvals(&spent_dir, &ok.to_consume[..1], 1).unwrap();
     }
 
     #[test]
@@ -584,7 +1052,8 @@ mod tests {
         let off = check_approval(&ApprovalPolicy::NotConfigured, &binary, &mid_hex, &bundle_hex, 1).unwrap();
         assert_eq!(off.record["mode"], "not_configured");
 
-        let risky = ApprovalPolicy::Required { approvers: approvers.clone(), scope: ApprovalScope::Risky, approval: None };
+        let risky =
+            ApprovalPolicy::Required { approvers: approvers.clone(), scope: ApprovalScope::Risky, approvals: vec![], required: 1 };
         assert_eq!(check_approval(&risky, &[], &mid_hex, &bundle_hex, 1).unwrap().record["mode"], "not_needed");
         let missing = check_approval(&risky, &binary, &mid_hex, &bundle_hex, 1).unwrap_err();
         assert!(missing.contains("binary_executable") && missing.contains("manifest approve"), "{missing}");
@@ -592,10 +1061,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("approval.json");
         std::fs::write(&path, serde_json::to_vec(&sign_approval(&key, [0x13; 16], &mid, &bundle, 100)).unwrap()).unwrap();
-        let all = ApprovalPolicy::Required { approvers, scope: ApprovalScope::All, approval: Some(path) };
+        let all = ApprovalPolicy::Required { approvers, scope: ApprovalScope::All, approvals: vec![path], required: 1 };
         let ok = check_approval(&all, &[], &mid_hex, &bundle_hex, 1).unwrap();
         assert_eq!(ok.record["mode"], "approved");
-        assert!(ok.to_consume.is_some());
+        assert_eq!(ok.to_consume.len(), 1);
         assert!(check_approval(&all, &[], &hex_encode(&[0x99; 32]), &bundle_hex, 1).unwrap_err().contains("approval refused"));
     }
 }

@@ -279,16 +279,22 @@ Phase 5 -- K8s remains a reserved, unexecuted schema slot) reads:
               every activation appends a hash-chained record to CT_MANIFEST_AUDIT_LOG (default
               <CT_MANIFEST_WORK_DIR>/.ct-agent-audit.jsonl) BEFORE anything runs, naming
               CT_MANIFEST_PRINCIPAL (default the OS user); a record that cannot be written refuses
-              the activation. CT_MANIFEST_APPROVERS (comma-separated 64-hex pubkeys) turns
-              approvals on; CT_MANIFEST_APPROVAL_SCOPE=all|risky is then required, and
-              CT_MANIFEST_APPROVAL names the approval file, consumed once. CT_MANIFEST_STRICT=1
-              refuses unknown manifest keys, the deprecated CT_REQUIRE_BINARY_SANDBOX, switches
-              set to anything but 1, and (reconcile) activations of unknown state.
+              the activation. CT_MANIFEST_AUDIT_FORWARD_URL (https://, or http:// to loopback)
+              also POSTs every record off the host, with the bearer token from
+              CT_MANIFEST_AUDIT_FORWARD_TOKEN_FILE; a pre-execution record that cannot be
+              forwarded refuses too. CT_MANIFEST_APPROVERS (comma-separated 64-hex pubkeys) turns
+              approvals on; CT_MANIFEST_APPROVAL_SCOPE=all|risky is then required,
+              CT_MANIFEST_APPROVALS_REQUIRED=N (default 1) asks for N distinct approvers, and
+              CT_MANIFEST_APPROVAL lists the approval files (comma-separated), each consumed
+              once. CT_MANIFEST_STRICT=1 refuses unknown manifest keys, the deprecated
+              CT_REQUIRE_BINARY_SANDBOX, switches set to anything but 1, and (reconcile)
+              activations of unknown state.
     approve   CT_MANIFEST_URL, the trust allowlist, CT_MANIFEST_APPROVER_KEY (64-hex private key)
               and CT_MANIFEST_APPROVAL_VALID_SECS (at most a week). Prints the approval JSON.
     reconcile CT_MANIFEST_WORK_DIR, the trust allowlist and CT_MANIFEST_ON_EXPIRY=stop|flag.
               Prints one outcome per activation (valid|stopped|flagged|retry|unknown|not_running);
-              exits 1 if a stop failed, 2 if anything is flagged or unknown, else 0.
+              exits 1 if a stop failed, 2 if anything is flagged or unknown, else 0. Run it from
+              a timer: deploy/systemd/ct-agent-manifest-reconcile.{service,timer}.
 
 `harness run` (CADS-agent-marketplace Phase 2, bounded local-LLM bundle maintenance) reads:
     CT_HARNESS_TASK_URL_OR_PATH, CT_HARNESS_MANIFEST_URL_OR_PATH (the same manifest reference
@@ -304,6 +310,9 @@ Phase 5 -- K8s remains a reserved, unexecuted schema slot) reads:
     the status is \"ok\". The run's transcript goes to <CT_AGENT_STATE_DIR>/harness/
     <manifest_id>.transcript.jsonl ($HOME/.ct-agent with no state dir; refused with neither) --
     outside the bundle, so the audit record is not among the files a task can edit (#183).
+    Every run (not --plan) is recorded before the agent loop starts in CT_MANIFEST_AUDIT_LOG
+    (default <parent of CT_HARNESS_BUNDLE_DIR>/.ct-agent-audit.jsonl, the activation's own),
+    forwarded like an activation's; a record that cannot be written or forwarded refuses it.
     `harness run --plan` (or CT_HARNESS_PLAN=1) performs every pre-flight check, then prints the
     plan for the bundle -- the same JSON as `manifest plan`, scanning the bundle's CURRENT
     compose file -- and exits 1 if it lists a refusal, without calling the model.

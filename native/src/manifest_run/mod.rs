@@ -31,7 +31,7 @@
 
 pub mod controls;
 #[cfg(all(test, unix))]
-mod controls_e2e_tests;
+pub(crate) mod controls_e2e_tests;
 pub mod reconcile;
 
 use crate::codec::hex_encode;
@@ -573,6 +573,9 @@ pub struct ActivateCliConfig {
     pub approval: ApprovalPolicy,
     /// ADR-0006, pattern 1: the audit log the pre-execution record goes to.
     pub audit_log: PathBuf,
+    /// `CT_MANIFEST_AUDIT_FORWARD_URL` (+ token file): where every record is also sent. A
+    /// pre-execution record that cannot be forwarded refuses the activation.
+    pub audit_forward: Option<controls::AuditForward>,
     /// Who acts, as the audit log names them.
     pub principal: Principal,
 }
@@ -606,6 +609,7 @@ impl ActivateCliConfig {
     pub fn from_lookup(f: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let strict = controls::check_strict_env(&f, false)?;
         let approval = controls::approval_policy_from(&f)?;
+        let audit_forward = controls::audit_forward_from(&f)?;
         let allowlist = allowlist_from(&f)?;
         let registry_url = opt(&f, "CT_MANIFEST_REGISTRY_URL");
         let registry = match registry_url {
@@ -659,6 +663,7 @@ impl ActivateCliConfig {
                 &opt(&f, "CT_MANIFEST_PROTECTED_NAMES").unwrap_or_default(),
             ),
             audit_log: controls::audit_path_from(&f, &work_dir),
+            audit_forward,
             work_dir,
             registry,
             require_binary_sandbox: installer_engine::require_binary_sandbox_from_env(&f),
@@ -757,8 +762,9 @@ pub(crate) fn kind_word(kind: InstallerKind) -> &'static str {
 
 /// The pre-execution gate of `manifest activate` (ADR-0006): strict mode's word on unknown keys,
 /// the approval check and its consumption, then the audit record -- and only when that record is
-/// on disk may the activation run. The approval is consumed BEFORE the record, so the record never
-/// says `allow` for an approval that turned out to be spent; an approval consumed for a record
+/// on disk may the activation run. Every approval offered (N of M: all of them, also a second one
+/// of an approver who already counted) is consumed BEFORE the record, so the record never says
+/// `allow` for an approval that turned out to be spent; an approval consumed for a record
 /// that then fails to write stays spent (ADR-0006: consumed means consumed). A refusal is recorded
 /// too (best effort: the refusal stands whether or not its record could be written).
 #[allow(clippy::too_many_arguments)]
@@ -792,10 +798,7 @@ fn pre_execution_gate(
     let decision = controls::strict_unknown_fields_refusal(strict, pre.unknown_fields)
         .map_or(Ok(()), Err)
         .and_then(|()| controls::check_approval(approval, &pre.approval_reasons, pre.manifest_id, &pre.bundle_sha256, now))
-        .and_then(|check| match &check.to_consume {
-            Some(a) => controls::consume_approval(approvals_dir, a, now).map(|()| check),
-            None => Ok(check),
-        });
+        .and_then(|check| controls::consume_approvals(approvals_dir, &check.to_consume, now).map(|()| check));
     let check = match decision {
         Ok(check) => check,
         Err(reason) => {
@@ -809,7 +812,7 @@ fn pre_execution_gate(
     };
     record["verdict"] = "allow".into();
     record["approval"] = check.record;
-    audit.append(record, now).map_err(|e| format!("audit record not written, activation refused: {e}"))?;
+    audit.append(record, now).map_err(|e| format!("audit record not written (or not forwarded), activation refused: {e}"))?;
     *seen.lock().unwrap_or_else(|p| p.into_inner()) = GateSeen {
         expires_at: Some(m.expires_at),
         installer_kind: Some(kind_word(m.installer_kind).to_string()),
@@ -965,7 +968,7 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
     let now = unix_now()?;
     let install_dir = prepare_activation_dir(&cfg.work_dir, &cfg.project_name)?;
     let registry = cfg.registry;
-    let audit = controls::AuditLog::new(cfg.audit_log.clone());
+    let audit = controls::AuditLog::new(cfg.audit_log.clone()).with_forward(cfg.audit_forward.clone());
     let principal = cfg.principal.clone();
     let (strict, approval) = (cfg.strict, cfg.approval.clone());
     let approvals_dir = cfg.work_dir.join(controls::APPROVALS_DIR);
@@ -1013,7 +1016,11 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
         }
         InstallReport::Ok { manifest_id, .. } => result["manifest_id"] = manifest_id.clone().into(),
     }
-    if let Err(e) = audit.append(result, unix_now().unwrap_or(now)) {
+    // On the blocking pool: with a forward configured the append waits for the POST.
+    let result_audit = audit.clone();
+    let ts = unix_now().unwrap_or(now);
+    let appended = tokio::task::spawn_blocking(move || result_audit.append(result, ts)).await;
+    if let Err(e) = appended.map_err(|e| e.to_string()).and_then(|r| r) {
         eprintln!("warning: the activation's result could not be recorded in the audit log: {e}");
     }
     // ct-agent#178: one structured line per activation, whatever its verdict.
@@ -1253,8 +1260,14 @@ pub fn run_plan_blocking(cfg: PlanCliConfig) -> Result<Planned, String> {
     }
     let reasons = installer_engine::approval_reasons(&manifest, target.require_binary_sandbox);
     let bundle = hex_encode(&manifest.bundle.sha256);
-    if let Err(e) = controls::check_approval(&cfg.activate.approval, &reasons, &hex_encode(&manifest.manifest_id), &bundle, now) {
-        extra.push(format!("approval: {e}"));
+    match controls::check_approval(&cfg.activate.approval, &reasons, &hex_encode(&manifest.manifest_id), &bundle, now) {
+        Err(e) => extra.push(format!("approval: {e}")),
+        Ok(check) => {
+            // Checked, never consumed: a plan only says whether one is spent already.
+            if let Some(spent) = controls::spent_approval(&cfg.activate.work_dir.join(controls::APPROVALS_DIR), &check.to_consume) {
+                extra.push(format!("approval: {spent}"));
+            }
+        }
     }
     Ok(plan_for_manifest_with(target, &manifest, compose_yaml, now, extra))
 }
