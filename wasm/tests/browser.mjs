@@ -298,9 +298,14 @@ test('an unchanged web application through the shell', async (t) => {
     // What the application's address answers now comes from the provider, which answers nothing of the application.
     await poll('the provider answers nothing of the application', async () => (await fetch(stack.origin + '/api/whoami')).status === 503, 5000);
     // (The application's worker reloads the tab when it leaves, which can interrupt a navigation: try again.)
+    // An interrupted navigation fails at once: without a pause all attempts fall into the same reload.
     let answer = null;
-    for (let i = 0; i < 4 && !answer; i++) answer = await page.goto(stack.origin + '/', { timeout: 15000 }).catch(() => null);
-    assert.ok(answer, 'the navigation of the open tab completes');
+    const interrupted = [];
+    for (let i = 0; i < 10 && !answer; i++) {
+      answer = await page.goto(stack.origin + '/', { timeout: 15000 }).catch((e) => (interrupted.push(e.message.split('\n')[0]), null));
+      if (!answer) await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.ok(answer, 'the navigation of the open tab completes: ' + interrupted.join(' | '));
     assert.equal(answer.status(), 503);
     assert.match(await page.content(), /switched off/);
     // The kill page frames the key origin, which deletes its own database (no Clear-Site-Data in WebKit).

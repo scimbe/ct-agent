@@ -816,8 +816,9 @@ pub(crate) async fn serve_session(
     let mut expires_at = member.grant.base.expires_at;
     let holder_key = member.grant.base.holder;
     let holder = hex_encode(&holder_key[..8]);
-    shared.counters.established.fetch_add(1, Ordering::Relaxed);
+    // In this order: whoever sees the session counted as established sees it running too.
     shared.counters.sessions.fetch_add(1, Ordering::Relaxed);
+    shared.counters.established.fetch_add(1, Ordering::Release);
     events::emit(
         events::PQ_E2E_ESTABLISHED,
         serde_json::json!({
@@ -1390,8 +1391,9 @@ impl Client {
                 return Err(End::Retry(reason));
             }
         };
-        self.counters.established.fetch_add(1, Ordering::Relaxed);
+        // In this order: whoever sees the session counted as established sees it running too.
         self.counters.sessions.fetch_add(1, Ordering::Relaxed);
+        self.counters.established.fetch_add(1, Ordering::Release);
         events::emit(
             events::PQ_E2E_ESTABLISHED,
             serde_json::json!({
