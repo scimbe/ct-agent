@@ -378,7 +378,7 @@ fn run_harness_blocking(cfg: HarnessCliConfig) -> Result<HarnessRun, String> {
             "task_sha256": crate::codec::hex_encode(&Sha256::digest(&task_bytes)),
             "bundle_dir": cfg.bundle_dir.to_string_lossy(),
             "backend": backend_word(&cfg.backend),
-            "model": task.model,
+            "model": controls::audit_text(&task.model),
             "ct_agent_version": env!("CARGO_PKG_VERSION"),
         })
     };
@@ -398,12 +398,12 @@ fn run_harness_blocking(cfg: HarnessCliConfig) -> Result<HarnessRun, String> {
             if let harness_core::HarnessReport::Rejected { reason, .. } | harness_core::HarnessReport::Failed { reason, .. } =
                 report
             {
-                result["reason"] = reason.chars().take(500).collect::<String>().into();
+                result["reason"] = controls::audit_text(reason).into();
             }
         }
         Err(e) => {
             result["status"] = "error".into();
-            result["reason"] = e.chars().take(500).collect::<String>().into();
+            result["reason"] = controls::audit_text(e).into();
         }
     }
     if let Err(e) = audit.append(result, crate::manifest_run::unix_now().unwrap_or(now)) {

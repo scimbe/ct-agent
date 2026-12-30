@@ -787,22 +787,28 @@ fn pre_execution_gate(
     expected_manifest_id: Option<&str>,
 ) -> Result<(), String> {
     let m = pre.manifest;
+    // Name, version and the unknown keys are the publisher's text: capped (`controls::audit_text`,
+    // `audit_list`), so a hostile manifest cannot write a line that bricks the log.
+    let (unknown_fields, unknown_omitted) = controls::audit_list(pre.unknown_fields);
     let mut record = serde_json::json!({
         "event": "manifest_activate",
         "phase": "pre_execution",
         "principal": principal.name,
         "principal_source": principal.source,
         "manifest_id": pre.manifest_id,
-        "manifest_name": m.name,
-        "manifest_version": m.version,
+        "manifest_name": controls::audit_text(&m.name),
+        "manifest_version": controls::audit_text(&m.version),
         "installer_kind": kind_word(m.installer_kind),
         "publisher_pubkey": pre.publisher_pubkey,
         "bundle_sha256": pre.bundle_sha256,
         "project_name": pre.project_name,
         "approval_reasons": pre.approval_reasons,
-        "unknown_fields": pre.unknown_fields,
+        "unknown_fields": unknown_fields,
         "ct_agent_version": env!("CARGO_PKG_VERSION"),
     });
+    if unknown_omitted > 0 {
+        record["unknown_fields_omitted"] = unknown_omitted.into();
+    }
     let changed = expected_manifest_id.filter(|want| !want.eq_ignore_ascii_case(pre.manifest_id)).map(|want| {
         format!(
             "manifest_changed_since_plan: the plan was for manifest {want}, the manifest fetched now is {}; plan again",
@@ -818,7 +824,7 @@ fn pre_execution_gate(
         Ok(check) => check,
         Err(reason) => {
             record["verdict"] = "deny".into();
-            record["reason"] = reason.clone().into();
+            record["reason"] = controls::audit_text(&reason).into();
             if let Err(e) = audit.append(record, now) {
                 eprintln!("ct-agent manifest: the refusal could not be recorded: {e}");
             }
@@ -1031,16 +1037,18 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
         "project_name": project,
     });
     match &report {
+        // The engine's texts quote the manifest (a signature refusal lists every unknown key):
+        // capped like every foreign text in the log.
         InstallReport::Rejected { reason, manifest_id } => {
-            result["reason"] = reason.clone().into();
-            result["manifest_id"] = manifest_id.clone().into();
+            result["reason"] = controls::audit_text(reason).into();
+            result["manifest_id"] = manifest_id.as_deref().map(controls::audit_text).into();
         }
         InstallReport::Failed { manifest_id, step, detail, .. } => {
-            result["manifest_id"] = manifest_id.clone().into();
-            result["step"] = step.clone().into();
-            result["detail"] = detail.chars().take(500).collect::<String>().into();
+            result["manifest_id"] = controls::audit_text(manifest_id).into();
+            result["step"] = controls::audit_text(step).into();
+            result["detail"] = controls::audit_text(detail).into();
         }
-        InstallReport::Ok { manifest_id, .. } => result["manifest_id"] = manifest_id.clone().into(),
+        InstallReport::Ok { manifest_id, .. } => result["manifest_id"] = controls::audit_text(manifest_id).into(),
     }
     // On the blocking pool: with a forward configured the append waits for the POST.
     let result_audit = audit.clone();

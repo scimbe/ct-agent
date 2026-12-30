@@ -268,6 +268,40 @@ async fn an_activation_bound_to_a_plan_refuses_a_different_manifest() {
 }
 
 #[tokio::test]
+async fn a_manifest_with_100_kib_of_unknown_keys_cannot_brick_the_audit_log() {
+    let fx = fixture();
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&fx.manifest_path).unwrap()).unwrap();
+    for i in 0..1500 {
+        v[format!("unknown_{i:04}_{}", "u".repeat(60))] = serde_json::json!(1);
+    }
+    std::fs::write(&fx.manifest_path, serde_json::to_vec(&v).unwrap()).unwrap();
+    let cfg = env(&fx, "hostile", &[(controls::STRICT_ENV, "1".to_string())]);
+    let activation = run_activate(cfg).await.unwrap();
+    match &activation.report {
+        InstallReport::Rejected { reason, .. } => assert!(reason.len() > 64 * 1024, "the refusal itself is long: {}", reason.len()),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let log = fx.root.join("work").join(AUDIT_FILE);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.lines().all(|l| l.len() < 16 * 1024), "every line is capped");
+    let recs = records(&log);
+    assert_eq!(recs[0]["unknown_fields"].as_array().unwrap().len(), controls::AUDIT_LIST_MAX);
+    assert_eq!(recs[0]["unknown_fields_omitted"], 1500 - controls::AUDIT_LIST_MAX);
+    assert!(recs[0]["reason"].as_str().unwrap().contains("more characters cut"), "{}", recs[0]["reason"]);
+    assert!(recs[1]["reason"].as_str().unwrap().chars().count() < controls::AUDIT_TEXT_MAX + 64);
+    // The log still takes records: the next activation is not refused by its own audit write.
+    std::fs::write(&fx.manifest_path, serde_json::to_vec(&{
+        let mut v = v;
+        v.as_object_mut().unwrap().retain(|k, _| !k.starts_with("unknown_"));
+        v
+    }).unwrap())
+    .unwrap();
+    let cfg = ActivateCliConfig { approval: controls::ApprovalPolicy::NotConfigured, ..env(&fx, "after", &[]) };
+    assert!(report_is_ok(&run_activate(cfg).await.unwrap().report));
+    assert_eq!(verify_audit_chain(&log).unwrap(), 4);
+}
+
+#[tokio::test]
 async fn strict_refuses_a_manifest_with_keys_this_build_does_not_read() {
     let fx = fixture();
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&fx.manifest_path).unwrap()).unwrap();

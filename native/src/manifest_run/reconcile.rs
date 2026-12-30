@@ -195,6 +195,9 @@ fn reconcile_all(cfg: &ReconcileConfig, stop: &Stopper<'_>, record: bool) -> Res
         };
         if record && result.outcome != "not_running" {
             let mut record = result.to_json();
+            // The marker is a file in a directory foreign code ran in: its texts are capped.
+            record["manifest_id"] = result.manifest_id.as_deref().map(controls::audit_text).into();
+            record["reason"] = result.reason.as_deref().map(controls::audit_text).into();
             record["event"] = "manifest_reconcile".into();
             record["principal"] = cfg.principal.name.clone().into();
             record["principal_source"] = cfg.principal.source.into();

@@ -332,7 +332,19 @@ impl AuditLog {
 
     /// The local half of [`AuditLog::append`]; returns the line written (without its newline).
     /// The file (and its lock) is released before anything is forwarded.
-    fn append_local(&self, mut record: serde_json::Value, now: u64) -> Result<Vec<u8>, String> {
+    fn append_local(&self, record: serde_json::Value, now: u64) -> Result<Vec<u8>, String> {
+        self.append_local_with(record, now, &|file, line| file.write_all(line))
+    }
+
+    /// [`AuditLog::append_local`] with the write itself injected, so a test can fail it halfway.
+    /// A write (or fsync) that fails truncates the file back to its length before the line: a
+    /// half-written line without its newline would refuse every later append.
+    fn append_local_with(
+        &self,
+        mut record: serde_json::Value,
+        now: u64,
+        write: &dyn Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<Vec<u8>, String> {
         let at = || format!("audit log {}", self.path.display());
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: create directory: {e}", at()))?;
@@ -346,43 +358,137 @@ impl AuditLog {
         }
         let mut file = options.open(&self.path).map_err(|e| format!("{}: open: {e}", at()))?;
         file.lock().map_err(|e| format!("{}: lock: {e}", at()))?;
-        let (seq, prev) = last_link(&mut file).map_err(|e| format!("{}: {e}", at()))?;
+        let (seq, prev, old_len) = last_link(&mut file).map_err(|e| format!("{}: {e}", at()))?;
+        bound_record(&mut record);
         let obj = record.as_object_mut().ok_or_else(|| format!("{}: a record must be a JSON object", at()))?;
         obj.insert("seq".into(), serde_json::json!(seq));
         obj.insert("prev".into(), serde_json::json!(prev));
         obj.insert("ts".into(), serde_json::json!(now));
         let mut line = serde_json::to_vec(&record).map_err(|e| format!("{}: serialize: {e}", at()))?;
         line.push(b'\n');
-        file.write_all(&line).map_err(|e| format!("{}: write: {e}", at()))?;
-        file.sync_data().map_err(|e| format!("{}: fsync: {e}", at()))?;
+        let written = write(&mut file, &line)
+            .map_err(|e| format!("write: {e}"))
+            .and_then(|()| file.sync_data().map_err(|e| format!("fsync: {e}")));
+        if let Err(e) = written {
+            // Still under the lock: nobody else appended in between.
+            let rolled_back = file.set_len(old_len).and_then(|()| file.sync_data());
+            return Err(match rolled_back {
+                Ok(()) => format!("{}: {e} (the partial line was removed)", at()),
+                Err(r) => format!("{}: {e}; removing the partial line failed too: {r}", at()),
+            });
+        }
         drop(file);
         line.pop();
         Ok(line)
     }
 }
 
-/// The `seq` and `prev` the next line gets: read the tail of the file for its last line.
-fn last_link(file: &mut std::fs::File) -> Result<(u64, String), String> {
-    const TAIL: u64 = 64 * 1024;
+/// The longest a foreign text (a reason, a detail, a name or version from a manifest) is in an
+/// audit record, in characters; the rest is cut with a note of how much.
+pub const AUDIT_TEXT_MAX: usize = 500;
+/// The most entries a foreign list (the unknown keys of a manifest) keeps in an audit record.
+pub const AUDIT_LIST_MAX: usize = 32;
+/// The longest one entry of such a list is, in characters.
+pub const AUDIT_LIST_ITEM_MAX: usize = 128;
+/// Whatever field it is in, no string of a record is longer than this, in characters ...
+const AUDIT_BACKSTOP_TEXT: usize = 2048;
+/// ... and no array has more entries: so no record can grow a line [`last_link`] cannot read.
+const AUDIT_BACKSTOP_ITEMS: usize = 64;
+/// The longest last line [`last_link`] reads back; a line beyond it is not one this code wrote.
+const AUDIT_MAX_LINE: u64 = 16 * 1024 * 1024;
+
+/// `s`, cut to `max` characters with a note of how many more there were.
+fn cap_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some((i, _)) => format!("{}... [{} more characters cut]", &s[..i], s[i..].chars().count()),
+    }
+}
+
+/// A foreign text as an audit record carries it: at most [`AUDIT_TEXT_MAX`] characters.
+pub fn audit_text(s: &str) -> String {
+    cap_chars(s, AUDIT_TEXT_MAX)
+}
+
+/// A foreign list as an audit record carries it: at most [`AUDIT_LIST_MAX`] entries of at most
+/// [`AUDIT_LIST_ITEM_MAX`] characters, and how many entries were left out.
+pub fn audit_list(items: &[String]) -> (serde_json::Value, usize) {
+    let kept: Vec<String> = items.iter().take(AUDIT_LIST_MAX).map(|s| cap_chars(s, AUDIT_LIST_ITEM_MAX)).collect();
+    (kept.into(), items.len().saturating_sub(AUDIT_LIST_MAX))
+}
+
+/// The backstop every record passes before it is written: strings cut to
+/// [`AUDIT_BACKSTOP_TEXT`] characters, arrays to [`AUDIT_BACKSTOP_ITEMS`] entries (plus one
+/// note of how many were cut), at every depth. Callers cap foreign fields tighter themselves
+/// ([`audit_text`], [`audit_list`]); this only guarantees a bounded line whatever they forgot.
+fn bound_record(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => {
+            if s.chars().nth(AUDIT_BACKSTOP_TEXT).is_some() {
+                *s = cap_chars(s, AUDIT_BACKSTOP_TEXT);
+            }
+        }
+        serde_json::Value::Array(a) => {
+            a.iter_mut().for_each(bound_record);
+            if a.len() > AUDIT_BACKSTOP_ITEMS {
+                let cut = a.len() - AUDIT_BACKSTOP_ITEMS;
+                a.truncate(AUDIT_BACKSTOP_ITEMS);
+                a.push(format!("... [{cut} more entries cut]").into());
+            }
+        }
+        serde_json::Value::Object(m) => m.values_mut().for_each(bound_record),
+        _ => {}
+    }
+}
+
+/// The `seq` and `prev` the next line gets, and the file's length: read the file backwards, in
+/// chunks, until the newline before its last line (at most [`AUDIT_MAX_LINE`] back).
+fn last_link(file: &mut std::fs::File) -> Result<(u64, String, u64), String> {
+    const CHUNK: u64 = 64 * 1024;
     let len = file.seek(SeekFrom::End(0)).map_err(|e| format!("seek: {e}"))?;
     if len == 0 {
-        return Ok((0, GENESIS.to_string()));
+        return Ok((0, GENESIS.to_string(), 0));
     }
-    let start = len.saturating_sub(TAIL);
-    file.seek(SeekFrom::Start(start)).map_err(|e| format!("seek: {e}"))?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail).map_err(|e| format!("read: {e}"))?;
-    let body = tail.strip_suffix(b"\n").ok_or("the last line is incomplete (no trailing newline)")?;
-    let last = match body.iter().rposition(|b| *b == b'\n') {
-        Some(i) => &body[i + 1..],
-        None if start == 0 => body,
-        None => return Err("the last line is longer than 64 KiB".to_string()),
-    };
-    let seq = serde_json::from_slice::<serde_json::Value>(last)
+    let mut end_byte = [0u8; 1];
+    file.seek(SeekFrom::Start(len - 1)).map_err(|e| format!("seek: {e}"))?;
+    file.read_exact(&mut end_byte).map_err(|e| format!("read: {e}"))?;
+    if end_byte[0] != b'\n' {
+        return Err("the last line is incomplete (no trailing newline)".to_string());
+    }
+    // The last line is [start, body_end); the chunks are collected back to front.
+    let body_end = len - 1;
+    let mut pos = body_end;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    while pos > 0 {
+        if body_end - pos >= AUDIT_MAX_LINE {
+            return Err(format!(
+                "the last line is longer than {} MiB -- not a record this log writes",
+                AUDIT_MAX_LINE / (1024 * 1024)
+            ));
+        }
+        let n = CHUNK.min(pos);
+        let mut chunk = vec![0u8; n as usize];
+        file.seek(SeekFrom::Start(pos - n)).map_err(|e| format!("seek: {e}"))?;
+        file.read_exact(&mut chunk).map_err(|e| format!("read: {e}"))?;
+        pos -= n;
+        if let Some(i) = chunk.iter().rposition(|b| *b == b'\n') {
+            chunks.push(chunk.split_off(i + 1));
+            break;
+        }
+        chunks.push(chunk);
+    }
+    let last: Vec<u8> = chunks.into_iter().rev().flatten().collect();
+    if last.len() as u64 > AUDIT_MAX_LINE {
+        return Err(format!(
+            "the last line is longer than {} MiB -- not a record this log writes",
+            AUDIT_MAX_LINE / (1024 * 1024)
+        ));
+    }
+    let seq = serde_json::from_slice::<serde_json::Value>(&last)
         .ok()
         .and_then(|v| v.get("seq").and_then(|s| s.as_u64()))
         .ok_or("the last line is not an audit record")?;
-    Ok((seq + 1, hex_encode(&Sha256::digest(last))))
+    Ok((seq + 1, hex_encode(&Sha256::digest(&last)), len))
 }
 
 /// Check a log's chain: every line's `seq` counts up from 0 and its `prev` is the sha256 of the
@@ -871,6 +977,85 @@ mod tests {
         assert_eq!(first["seq"], 0);
         std::fs::write(log.path(), text.replacen("\"i\":1", "\"i\":9", 1)).unwrap();
         assert!(verify_audit_chain(log.path()).unwrap_err().contains("record 2"), "an edited line breaks the next link");
+    }
+
+    #[test]
+    fn foreign_text_is_capped_and_no_record_outgrows_the_backstop() {
+        let reason = "x".repeat(70 * 1024);
+        let capped = audit_text(&reason);
+        assert!(capped.starts_with(&"x".repeat(AUDIT_TEXT_MAX)), "the start is kept");
+        assert!(capped.chars().count() < AUDIT_TEXT_MAX + 64, "{}", capped.len());
+        assert!(capped.ends_with(&format!("[{} more characters cut]", 70 * 1024 - AUDIT_TEXT_MAX)), "{capped}");
+        assert_eq!(audit_text("short"), "short");
+        assert_eq!(audit_text(&"ä".repeat(AUDIT_TEXT_MAX)), "ä".repeat(AUDIT_TEXT_MAX), "characters, not bytes");
+
+        let keys: Vec<String> = (0..1000).map(|i| format!("{i}-{}", "k".repeat(300))).collect();
+        let (list, omitted) = audit_list(&keys);
+        let list = list.as_array().unwrap();
+        assert_eq!((list.len(), omitted), (AUDIT_LIST_MAX, 1000 - AUDIT_LIST_MAX));
+        assert!(list.iter().all(|k| k.as_str().unwrap().chars().count() < AUDIT_LIST_ITEM_MAX + 64));
+        assert_eq!(audit_list(&["a".to_string()]), (serde_json::json!(["a"]), 0));
+
+        // A record whose caller forgot to cap: the backstop bounds the line anyway.
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        let huge = serde_json::json!({ "reason": "r".repeat(200 * 1024), "list": vec!["e"; 10_000], "n": { "deep": "d".repeat(5000) } });
+        log.append(huge, 1).unwrap();
+        log.append(serde_json::json!({ "after": true }), 2).unwrap();
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let first = text.lines().next().unwrap();
+        assert!(first.len() < 16 * 1024, "{}", first.len());
+        let v: serde_json::Value = serde_json::from_str(first).unwrap();
+        assert_eq!(v["list"].as_array().unwrap().len(), AUDIT_BACKSTOP_ITEMS + 1);
+        assert!(v["n"]["deep"].as_str().unwrap().contains("more characters cut"));
+        assert_eq!(verify_audit_chain(log.path()).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_log_whose_last_line_is_200_kib_still_takes_an_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        log.append(serde_json::json!({ "event": "first" }), 1).unwrap();
+        let first = std::fs::read(log.path()).unwrap();
+        let prev = hex_encode(&Sha256::digest(first.strip_suffix(b"\n").unwrap()));
+        // A long line as an older build (without the caps) wrote it.
+        let big = serde_json::json!({ "event": "old", "reason": "z".repeat(200 * 1024), "seq": 1, "prev": prev, "ts": 2 });
+        let mut raw = first;
+        raw.extend(serde_json::to_vec(&big).unwrap());
+        raw.push(b'\n');
+        std::fs::write(log.path(), raw).unwrap();
+        assert_eq!(verify_audit_chain(log.path()).unwrap(), 2);
+        log.append(serde_json::json!({ "event": "after" }), 3).unwrap();
+        assert_eq!(verify_audit_chain(log.path()).unwrap(), 3, "the chain runs through the long line");
+
+        // A single line (no newline before it) longer than a chunk works too.
+        let solo = AuditLog::new(dir.path().join("solo.jsonl"));
+        let line = serde_json::json!({ "seq": 0, "prev": GENESIS, "pad": "p".repeat(100 * 1024) });
+        std::fs::write(solo.path(), format!("{line}\n")).unwrap();
+        solo.append(serde_json::json!({}), 1).unwrap();
+        assert_eq!(verify_audit_chain(solo.path()).unwrap(), 2);
+
+        // Beyond the bound it is an error, not a guess.
+        let over = AuditLog::new(dir.path().join("over.jsonl"));
+        std::fs::write(over.path(), format!("{}\n", "o".repeat(AUDIT_MAX_LINE as usize + 10))).unwrap();
+        assert!(over.append(serde_json::json!({}), 1).unwrap_err().contains("longer than 16 MiB"));
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_partial_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        log.append(serde_json::json!({ "i": 0 }), 1).unwrap();
+        let before = std::fs::read(log.path()).unwrap();
+        let half = |f: &mut std::fs::File, line: &[u8]| -> std::io::Result<()> {
+            f.write_all(&line[..line.len() / 2])?;
+            Err(std::io::Error::other("disk full"))
+        };
+        let err = log.append_local_with(serde_json::json!({ "i": 1 }), 2, &half).unwrap_err();
+        assert!(err.contains("disk full") && err.contains("partial line was removed"), "{err}");
+        assert_eq!(std::fs::read(log.path()).unwrap(), before, "back to the length before the line");
+        log.append(serde_json::json!({ "i": 2 }), 3).unwrap();
+        assert_eq!(verify_audit_chain(log.path()).unwrap(), 2);
     }
 
     #[cfg(unix)]
