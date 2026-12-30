@@ -244,27 +244,49 @@ async fn an_audit_log_that_cannot_be_written_refuses_the_activation() {
 #[tokio::test]
 async fn an_activation_bound_to_a_plan_refuses_a_different_manifest() {
     let fx = fixture();
-    let cfg = env(&fx, "boundplan", &[]);
-    let cfg = ActivateCliConfig {
+    let planned_manifest: ServiceManifest = serde_json::from_slice(&std::fs::read(&fx.manifest_path).unwrap()).unwrap();
+    let planned_digest = manifest_digest(&planned_manifest);
+    let bound = |project: &str, digest: String| ActivateCliConfig {
         approval: controls::ApprovalPolicy::NotConfigured,
-        expected_manifest_id: Some("00".repeat(32)),
-        ..cfg
+        expected_manifest_digest: Some(digest),
+        ..env(&fx, project, &[])
     };
-    let activation = run_activate(cfg).await.unwrap();
-    match &activation.report {
+    let refused = |report: &InstallReport| match report {
         InstallReport::Rejected { reason, .. } => assert!(reason.contains("manifest_changed_since_plan"), "{reason}"),
         other => panic!("expected a refusal, got {other:?}"),
-    }
+    };
+
+    let activation = run_activate(bound("boundplan", "00".repeat(32))).await.unwrap();
+    refused(&activation.report);
     assert!(!activation.install_dir.join("ran").exists(), "nothing of the other manifest ran");
 
-    let cfg = env(&fx, "sameplan", &[]);
-    let cfg = ActivateCliConfig {
-        approval: controls::ApprovalPolicy::NotConfigured,
-        expected_manifest_id: Some(hex_encode(&fx.manifest_id).to_uppercase()),
-        ..cfg
-    };
-    let activation = run_activate(cfg).await.unwrap();
+    // The same manifest_id, signed by the same (trusted) publisher, with other content: what
+    // the URL serves now is not what was planned, whatever its id says.
+    for change in ["version", "expiry"] {
+        let mut other = planned_manifest.clone();
+        match change {
+            "version" => other.version = "0.2.0".to_string(),
+            _ => other.expires_at -= 1,
+        }
+        other.sign_in_place(&SigningKey::from_bytes(&[0x5a; 32]));
+        assert_eq!(other.manifest_id, planned_manifest.manifest_id);
+        assert!(other.is_valid(1), "a validly signed manifest of the trusted publisher");
+        assert_ne!(manifest_digest(&other), planned_digest);
+        std::fs::write(&fx.manifest_path, serde_json::to_vec(&other).unwrap()).unwrap();
+        let project = format!("sameid-{change}");
+        let activation = run_activate(bound(&project, planned_digest.clone())).await.unwrap();
+        refused(&activation.report);
+        assert!(!activation.install_dir.join("ran").exists(), "{change}: nothing of the other manifest ran");
+    }
+    let recs = records(&fx.root.join("work").join(AUDIT_FILE));
+    assert!(recs.iter().filter(|r| r["phase"] == "pre_execution").all(|r| r["verdict"] == "deny"), "{recs:?}");
+
+    std::fs::write(&fx.manifest_path, serde_json::to_vec(&planned_manifest).unwrap()).unwrap();
+    let activation = run_activate(bound("sameplan", planned_digest.to_uppercase())).await.unwrap();
     assert!(report_is_ok(&activation.report), "the planned manifest runs: {:?}", activation.report);
+    let recs = records(&fx.root.join("work").join(AUDIT_FILE));
+    let allow = recs.iter().find(|r| r["verdict"] == "allow").unwrap();
+    assert_eq!(allow["manifest_digest"], planned_digest, "the record names the content that ran");
 }
 
 #[tokio::test]

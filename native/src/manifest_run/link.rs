@@ -470,8 +470,9 @@ pub async fn run_up(link: ManifestLink, env: Env, plan_only: bool) -> Result<UpO
     }
     let lookup = staged.lookup.clone();
     let mut cfg = ActivateCliConfig::from_lookup(move |k| lookup(k))?;
-    // What runs is what was planned: the gate refuses a manifest that changed in between.
-    cfg.expected_manifest_id = Some(planned.manifest_id.clone());
+    // What runs is what was planned: the gate refuses a manifest whose signed content changed
+    // in between -- also one that kept the `manifest_id` (the publisher chooses it).
+    cfg.expected_manifest_digest = Some(planned.manifest_digest.clone());
     let activation = run_activate(cfg).await?;
     drop(staged);
     Ok(UpOutcome::Activated { planned, activation: Box::new(activation) })

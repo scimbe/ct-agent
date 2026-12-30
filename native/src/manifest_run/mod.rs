@@ -580,10 +580,13 @@ pub struct ActivateCliConfig {
     pub audit_forward: Option<controls::AuditForward>,
     /// Who acts, as the audit log names them.
     pub principal: Principal,
-    /// Set by `manifest up` (and its MCP tool) to the `manifest_id` its plan showed: the gate
-    /// refuses an activation whose freshly fetched manifest is a different one, so what runs is
-    /// what was planned even if the manifest at the URL changed in between. `None` elsewhere.
-    pub expected_manifest_id: Option<String>,
+    /// Set by `manifest up` (and its MCP tool) to the [`manifest_digest`] its plan showed: the
+    /// gate refuses an activation whose freshly fetched manifest has any other signed content, so
+    /// what runs is what was planned even if the manifest at the URL changed in between. The
+    /// digest, not the `manifest_id`: the id is the publisher's choice, so a second signed
+    /// manifest (another version, bundle, kind, environment or expiry) can carry the same one.
+    /// `None` elsewhere.
+    pub expected_manifest_digest: Option<String>,
 }
 
 pub struct RegistryActivationConfig {
@@ -676,7 +679,7 @@ impl ActivateCliConfig {
             strict,
             approval,
             principal: controls::principal_from(&f),
-            expected_manifest_id: None,
+            expected_manifest_digest: None,
         })
     }
 }
@@ -749,6 +752,15 @@ pub struct ActivationMarker {
     pub bundle_sha256: Option<String>,
 }
 
+/// 64-hex sha256 of `manifest`'s signing preimage ([`ServiceManifest::preimage`]): everything the
+/// publisher's signature covers -- id, publisher, name, version, kind, bundle, env template,
+/// verify, validity window, environment, `requires`. Two manifests with the same digest are the
+/// same signed content; the `manifest_id` alone does not say that.
+pub fn manifest_digest(manifest: &ServiceManifest) -> String {
+    use sha2::{Digest, Sha256};
+    hex_encode(&Sha256::digest(manifest.preimage()))
+}
+
 /// What the pre-execution gate learned about the verified manifest, for the marker.
 #[derive(Debug, Clone, Default)]
 struct GateSeen {
@@ -784,18 +796,20 @@ fn pre_execution_gate(
     approvals_dir: &Path,
     now: u64,
     seen: &std::sync::Mutex<GateSeen>,
-    expected_manifest_id: Option<&str>,
+    expected_manifest_digest: Option<&str>,
 ) -> Result<(), String> {
     let m = pre.manifest;
     // Name, version and the unknown keys are the publisher's text: capped (`controls::audit_text`,
     // `audit_list`), so a hostile manifest cannot write a line that bricks the log.
     let (unknown_fields, unknown_omitted) = controls::audit_list(pre.unknown_fields);
+    let digest = manifest_digest(m);
     let mut record = serde_json::json!({
         "event": "manifest_activate",
         "phase": "pre_execution",
         "principal": principal.name,
         "principal_source": principal.source,
         "manifest_id": pre.manifest_id,
+        "manifest_digest": digest,
         "manifest_name": controls::audit_text(&m.name),
         "manifest_version": controls::audit_text(&m.version),
         "installer_kind": kind_word(m.installer_kind),
@@ -809,9 +823,10 @@ fn pre_execution_gate(
     if unknown_omitted > 0 {
         record["unknown_fields_omitted"] = unknown_omitted.into();
     }
-    let changed = expected_manifest_id.filter(|want| !want.eq_ignore_ascii_case(pre.manifest_id)).map(|want| {
+    let changed = expected_manifest_digest.filter(|want| !want.eq_ignore_ascii_case(&digest)).map(|want| {
         format!(
-            "manifest_changed_since_plan: the plan was for manifest {want}, the manifest fetched now is {}; plan again",
+            "manifest_changed_since_plan: the plan was for manifest content {want}, the manifest fetched now is {} \
+             with content {digest}; plan again",
             pre.manifest_id
         )
     });
@@ -992,7 +1007,7 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
     let audit = controls::AuditLog::new(cfg.audit_log.clone()).with_forward(cfg.audit_forward.clone());
     let principal = cfg.principal.clone();
     let (strict, approval) = (cfg.strict, cfg.approval.clone());
-    let expected_manifest_id = cfg.expected_manifest_id.clone();
+    let expected_manifest_digest = cfg.expected_manifest_digest.clone();
     let approvals_dir = cfg.work_dir.join(controls::APPROVALS_DIR);
     let seen = std::sync::Arc::new(std::sync::Mutex::new(GateSeen::default()));
     let gate_seen = seen.clone();
@@ -1020,7 +1035,7 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
                 &approvals_dir,
                 now,
                 &gate_seen,
-                expected_manifest_id.as_deref(),
+                expected_manifest_digest.as_deref(),
             )
         })
     })
@@ -1165,9 +1180,11 @@ pub struct Planned {
     pub install_dir: PathBuf,
     /// 64-hex `manifest_id`.
     pub manifest_id: String,
+    /// [`manifest_digest`] of the manifest planned: what `manifest up` binds its activation to.
+    pub manifest_digest: String,
 }
 
-/// The [`Plan`] as JSON with `would_refuse`, `install_dir` and `manifest_id` added next to its
+/// The [`Plan`] as JSON with `would_refuse`, `install_dir`, `manifest_id` and `manifest_digest` added next to its
 /// own fields -- one object, so `bridge/manifest-plan`'s caller (the portal) gets the verdict
 /// without re-deriving it from `refusals`. Same shape discipline as
 /// [`report_json_with_install_dir`]; the fallback object mirrors `Plan::to_json`'s own.
@@ -1182,6 +1199,7 @@ pub fn plan_json_with_install_dir(p: &Planned) -> serde_json::Value {
             serde_json::Value::String(p.install_dir.to_string_lossy().into_owned()),
         );
         map.insert("manifest_id".to_string(), serde_json::Value::String(p.manifest_id.clone()));
+        map.insert("manifest_digest".to_string(), serde_json::Value::String(p.manifest_digest.clone()));
     }
     value
 }
@@ -1333,7 +1351,12 @@ pub fn plan_for_manifest_with(
         crate::events::MANIFEST_PLAN,
         serde_json::json!({ "would_refuse": plan.would_refuse(), "backend": plan.backend }),
     );
-    Planned { plan, install_dir: target.install_dir, manifest_id: hex_encode(&manifest.manifest_id) }
+    Planned {
+        plan,
+        install_dir: target.install_dir,
+        manifest_id: hex_encode(&manifest.manifest_id),
+        manifest_digest: manifest_digest(manifest),
+    }
 }
 
 /// `ct-agent manifest approve` (ADR-0006, pattern 2): fetch and verify the manifest at
