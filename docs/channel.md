@@ -1120,6 +1120,68 @@ minutes, `Persistent=true`): `systemctl enable --now ct-agent-manifest-reconcile
 leaves the unit `failed`, so monitoring sees a failed stop or a flagged activation. The reconcile
 environment must name the same work directory, allowlist and audit log as the activations.
 
+### Ein Link, ein Schritt, MCP
+
+**One link** carries everything the *caller* chooses; **one step** (`manifest up`) plans and
+activates; an **MCP client** (Claude Code, another agent) drives the same steps through tools
+with complete parameter schemas. Everything the *operator* decides stays in the environment
+of the process doing the work.
+
+A manifest link is the manifest's `https://` URL with the caller's parameters in the URL
+fragment, which no HTTP client sends to the server:
+
+```text
+https://host/path/manifest.json#project=<name>&approval=<base64url(approval JSON)>&plan=1
+```
+
+| Fragment key | Meaning |
+|---|---|
+| `project` | at most once; the project name, held to the `CT_MANIFEST_PROJECT_NAME` rules. Overrides `CT_MANIFEST_PROJECT_NAME`; with neither, `up` fails naming both |
+| `approval` | repeatable, at most 8; base64url **without padding** of the JSON `manifest approve` printed (unknown JSON fields are refused). Replaces `CT_MANIFEST_APPROVAL` when present: each is written to a private 0600 file in a fresh 0700 temporary directory (removed afterwards) and `CT_MANIFEST_APPROVAL` is set to the comma-separated paths. Each still has to be signed by a key in `CT_MANIFEST_APPROVERS`; a link with approvals where `CT_MANIFEST_APPROVERS` is unset is refused rather than ignored |
+| `plan` | `1` only: plan, never activate |
+
+Keys and values are percent-decoded (`%HH`, strictly; `+` is a plus sign). The link is at
+most 16 KiB and must not contain whitespace or control characters. The part before `#`
+passes exactly the `CT_MANIFEST_URL` check: `https://` only, a bare local path only where
+the agent's own `CT_MANIFEST_ALLOW_LOCAL_PATH=1` allows it. **Every other key is refused by
+name**, an empty or duplicated parameter too. In particular the trust settings —
+`allowlist`, `approvers`, `scope`, `work_dir`, `unsandboxed`, `strict`, `allow_local_path`,
+`audit_log`, `principal`, `env_file`, `registry_url`, any `CT_*` name, … — are refused with
+the message that they come only from the operator's environment. A link chooses *which*
+manifest, *what to call* the install and *which already-signed approvals* to offer; it can
+never decide *whom* to trust.
+
+| Command | What it does |
+|---|---|
+| `ct-agent manifest up '<link>'` | parse the link → plan (as `manifest plan`, approval check included, never consuming it) → if the plan has refusals: print the plan JSON, exit 1 → else activate (as `manifest activate`, which checks everything again and consumes the approval), print the report JSON, exit non-zero unless `ok`. With `plan=1` it stops after the plan (exit 0). Every other setting is read from the environment exactly as for `activate`; a missing one is named. Quote the link (`&`, `#`) |
+| `ct-agent manifest link [--plan]` | print the link for `CT_MANIFEST_URL` with `project=CT_MANIFEST_PROJECT_NAME` and every approval file of `CT_MANIFEST_APPROVAL` (comma-separated) inlined; `--plan` adds `plan=1`. The link is parsed back before it is printed. No network |
+
+The approval in a link is not a secret, but it is an authorization: it admits exactly one
+activation of exactly the manifest and bundle it was signed for, until it expires. Hand it
+over like the link to a document you would let someone open once.
+
+**MCP**: `claude mcp add ct-agent -- ct-agent mcp --manifest` serves these tools on stdin/stdout,
+with or without joined channels (their `<channel>__<tool>` tools stay alongside). The tools read
+the operator's settings from the environment of the `ct-agent mcp` process — set them where the
+MCP client starts it. Unknown arguments are refused by name and missing required ones are
+named (JSON-RPC `-32602`); a failure of the work itself is a result with `isError: true`
+whose text names what is missing. Results are JSON text.
+
+| Tool | Arguments (caller) | Returns |
+|---|---|---|
+| `manifest_plan` | `link`, **or** `manifest_url` with optional `project_name`, `approvals[]` (approval objects, every field declared, at most 8). The compose text for the static scan comes only from the operator's `CT_MANIFEST_COMPOSE_FILE`, never from the caller (as for `bridge/manifest-plan`) | the plan JSON with `would_refuse`, `install_dir`, `manifest_id` |
+| `manifest_up` | `link` (required), `dry_run` (plan only); the activation is bound to the `manifest_id` the plan showed and refused (`manifest_changed_since_plan`) if the manifest at the URL changed in between | `{step: "plan"\|"activate", ok, plan, activation?}` |
+| `manifest_reconcile` | `dry_run` | `{dry_run, exit_code, activations: [{dir, outcome, manifest_id, reason}]}`; needs `CT_MANIFEST_ON_EXPIRY` etc. from the environment. A dry run stops nothing and writes **no** audit record; what a real run would stop is reported as `would_stop` |
+| `manifest_audit_verify` | none | `{path, ok, records}` (or `ok: false` with `error`) for `CT_MANIFEST_AUDIT_LOG` / `<CT_MANIFEST_WORK_DIR>/.ct-agent-audit.jsonl` |
+
+There is **no `manifest_approve` tool**, on purpose: an approval is a person's decision, and
+the approver's private key (`CT_MANIFEST_APPROVER_KEY`) must never be reachable from an agent.
+The person runs `ct-agent manifest approve` and hands the agent the approval (or a link that
+carries it). Never from a link or a tool argument: the trust allowlist, the approvers and their
+scope, the work directory, `CT_ALLOW_UNSANDBOXED`, `CT_MANIFEST_ALLOW_LOCAL_PATH`,
+`CT_MANIFEST_ALLOW_PRIVATE_FETCH`, `CT_MANIFEST_STRICT`, the audit log and principal, the
+service's secrets (`CT_MANIFEST_ENV_FILE`), the registry ledger and `CT_MANIFEST_ON_EXPIRY`.
+
 [#16]: https://github.com/scimbe/ct-agent/issues/16
 [#165]: https://github.com/scimbe/ct-agent/issues/165
 [#18]: https://github.com/scimbe/ct-agent/issues/18

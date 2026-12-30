@@ -32,6 +32,8 @@
 pub mod controls;
 #[cfg(all(test, unix))]
 pub(crate) mod controls_e2e_tests;
+pub mod link;
+pub mod mcp_tools;
 pub mod reconcile;
 
 use crate::codec::hex_encode;
@@ -578,6 +580,10 @@ pub struct ActivateCliConfig {
     pub audit_forward: Option<controls::AuditForward>,
     /// Who acts, as the audit log names them.
     pub principal: Principal,
+    /// Set by `manifest up` (and its MCP tool) to the `manifest_id` its plan showed: the gate
+    /// refuses an activation whose freshly fetched manifest is a different one, so what runs is
+    /// what was planned even if the manifest at the URL changed in between. `None` elsewhere.
+    pub expected_manifest_id: Option<String>,
 }
 
 pub struct RegistryActivationConfig {
@@ -670,6 +676,7 @@ impl ActivateCliConfig {
             strict,
             approval,
             principal: controls::principal_from(&f),
+            expected_manifest_id: None,
         })
     }
 }
@@ -777,6 +784,7 @@ fn pre_execution_gate(
     approvals_dir: &Path,
     now: u64,
     seen: &std::sync::Mutex<GateSeen>,
+    expected_manifest_id: Option<&str>,
 ) -> Result<(), String> {
     let m = pre.manifest;
     let mut record = serde_json::json!({
@@ -795,7 +803,14 @@ fn pre_execution_gate(
         "unknown_fields": pre.unknown_fields,
         "ct_agent_version": env!("CARGO_PKG_VERSION"),
     });
-    let decision = controls::strict_unknown_fields_refusal(strict, pre.unknown_fields)
+    let changed = expected_manifest_id.filter(|want| !want.eq_ignore_ascii_case(pre.manifest_id)).map(|want| {
+        format!(
+            "manifest_changed_since_plan: the plan was for manifest {want}, the manifest fetched now is {}; plan again",
+            pre.manifest_id
+        )
+    });
+    let decision = changed
+        .or_else(|| controls::strict_unknown_fields_refusal(strict, pre.unknown_fields))
         .map_or(Ok(()), Err)
         .and_then(|()| controls::check_approval(approval, &pre.approval_reasons, pre.manifest_id, &pre.bundle_sha256, now))
         .and_then(|check| controls::consume_approvals(approvals_dir, &check.to_consume, now).map(|()| check));
@@ -971,6 +986,7 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
     let audit = controls::AuditLog::new(cfg.audit_log.clone()).with_forward(cfg.audit_forward.clone());
     let principal = cfg.principal.clone();
     let (strict, approval) = (cfg.strict, cfg.approval.clone());
+    let expected_manifest_id = cfg.expected_manifest_id.clone();
     let approvals_dir = cfg.work_dir.join(controls::APPROVALS_DIR);
     let seen = std::sync::Arc::new(std::sync::Mutex::new(GateSeen::default()));
     let gate_seen = seen.clone();
@@ -989,7 +1005,17 @@ pub async fn run_activate(cfg: ActivateCliConfig) -> Result<Activation, String> 
     let project = opts.project_name.clone();
     let report = tokio::task::spawn_blocking(move || {
         installer_engine::activate_gated(opts, &|pre| {
-            pre_execution_gate(pre, strict, &approval, &gate_audit, &gate_principal, &approvals_dir, now, &gate_seen)
+            pre_execution_gate(
+                pre,
+                strict,
+                &approval,
+                &gate_audit,
+                &gate_principal,
+                &approvals_dir,
+                now,
+                &gate_seen,
+                expected_manifest_id.as_deref(),
+            )
         })
     })
     .await

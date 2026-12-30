@@ -242,6 +242,32 @@ async fn an_audit_log_that_cannot_be_written_refuses_the_activation() {
 }
 
 #[tokio::test]
+async fn an_activation_bound_to_a_plan_refuses_a_different_manifest() {
+    let fx = fixture();
+    let cfg = env(&fx, "boundplan", &[]);
+    let cfg = ActivateCliConfig {
+        approval: controls::ApprovalPolicy::NotConfigured,
+        expected_manifest_id: Some("00".repeat(32)),
+        ..cfg
+    };
+    let activation = run_activate(cfg).await.unwrap();
+    match &activation.report {
+        InstallReport::Rejected { reason, .. } => assert!(reason.contains("manifest_changed_since_plan"), "{reason}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!activation.install_dir.join("ran").exists(), "nothing of the other manifest ran");
+
+    let cfg = env(&fx, "sameplan", &[]);
+    let cfg = ActivateCliConfig {
+        approval: controls::ApprovalPolicy::NotConfigured,
+        expected_manifest_id: Some(hex_encode(&fx.manifest_id).to_uppercase()),
+        ..cfg
+    };
+    let activation = run_activate(cfg).await.unwrap();
+    assert!(report_is_ok(&activation.report), "the planned manifest runs: {:?}", activation.report);
+}
+
+#[tokio::test]
 async fn strict_refuses_a_manifest_with_keys_this_build_does_not_read() {
     let fx = fixture();
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&fx.manifest_path).unwrap()).unwrap();

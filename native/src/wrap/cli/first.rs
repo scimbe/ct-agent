@@ -34,16 +34,24 @@ ct-agent channel tools <name>
     List the channel's tools with their parameters.
 ct-agent channel call <name> <tool> [JSON-ARGUMENTS]
     Call one tool and print its result.
-ct-agent mcp [--channel NAME]...
+ct-agent mcp [--channel NAME]... [--manifest]
     An MCP server on standard input/output with the tools of every joined channel:
     claude mcp add ct-agent -- ct-agent mcp
+    --manifest adds the manifest tools (manifest_plan, manifest_up, manifest_reconcile,
+    manifest_audit_verify), configured by this process's CT_MANIFEST_* environment.
 ";
 
 const MCP_USAGE: &str = "\
-ct-agent mcp [--channel NAME]...
+ct-agent mcp [--channel NAME]... [--manifest]
     Serve the tools of the joined channels (all, or the named ones) to an MCP client
     on standard input and output, e.g.: claude mcp add ct-agent -- ct-agent mcp
     Tool names are <channel>__<tool>. Results are another party's data, and are marked so.
+    --manifest also serves the manifest tools, with or without joined channels:
+    claude mcp add ct-agent -- ct-agent mcp --manifest
+      manifest_plan, manifest_up, manifest_reconcile, manifest_audit_verify
+    Trust allowlist, approvers, work directory, sandbox and strict mode come from this
+    process's CT_MANIFEST_* environment, never from a tool argument. There is no approve
+    tool: an approval is a person's decision (`ct-agent manifest approve`).
 ";
 
 /// The longest tool name an MCP client is given.
@@ -203,7 +211,7 @@ impl Member {
 
 /// `ct-agent mcp`: the tools of the joined channels, to an MCP client on stdin/stdout.
 async fn mcp_server(args: &[String]) -> Outcome {
-    let args = Args::parse(args, &[], &["channel"])?;
+    let args = Args::parse(args, &["manifest"], &["channel"])?;
     let names: Vec<String> = if args.all("channel").is_empty() { state::list("join") } else { args.all("channel").to_vec() };
     let handle = tokio::runtime::Handle::current();
     let mut registry = ct_common::mcp::ToolRegistry::new();
@@ -239,6 +247,10 @@ async fn mcp_server(args: &[String]) -> Outcome {
         eprintln!("ct-agent mcp: {name}: {count} tools");
         report.push(json!({ "channel": name, "fingerprint": member.fingerprint, "tools": count }));
         members.push(member);
+    }
+    if args.flag("manifest") {
+        crate::manifest_run::mcp_tools::register(&mut registry, crate::manifest_run::link::process_env());
+        eprintln!("ct-agent mcp: manifest tools: {}", crate::manifest_run::mcp_tools::TOOLS.join(", "));
     }
     let report = Value::Array(report);
     registry.register_tool(
