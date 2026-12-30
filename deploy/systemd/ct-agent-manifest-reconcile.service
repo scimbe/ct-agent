@@ -1,0 +1,43 @@
+# Periodic `ct-agent manifest reconcile` (CADS-agent-marketplace ADR-0006, pattern 4): every
+# Compose activation under CT_MANIFEST_WORK_DIR is checked against its manifest's expiry and the
+# CURRENT trust allowlist; with CT_MANIFEST_ON_EXPIRY=stop one that no longer passes is brought
+# down (`docker compose -p <project> down`, volumes kept). Started by
+# ct-agent-manifest-reconcile.timer; see docs/channel.md, "Betrieb".
+#
+# Install:
+#   install -m 0644 ct-agent-manifest-reconcile.service ct-agent-manifest-reconcile.timer /etc/systemd/system/
+#   install -m 0600 -D manifest-reconcile.env.example /etc/ct-agent/manifest-reconcile.env   # then edit it
+#   systemctl daemon-reload && systemctl enable --now ct-agent-manifest-reconcile.timer
+#
+# Exit status: 0 all valid; 2 something is flagged or of unknown state; 1 a stop failed (or the
+# configuration is wrong). Anything but 0 leaves the unit `failed`, so `systemctl --failed` and
+# your monitoring see it; the outcome of every activation is in the audit log and the journal.
+
+[Unit]
+Description=ct-agent: reconcile manifest activations against expiry and the trust allowlist
+Documentation=https://github.com/scimbe/ct-agent/blob/main/docs/channel.md
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The same CT_MANIFEST_* the activations were made with (work dir, trust allowlist, audit log and
+# forward), plus CT_MANIFEST_ON_EXPIRY. Required: a missing file fails the unit, never runs
+# reconcile with a guessed configuration.
+EnvironmentFile=/etc/ct-agent/manifest-reconcile.env
+ExecStart=/usr/local/bin/ct-agent manifest reconcile
+# `docker compose down` needs the Docker socket: run as root or as a user in the docker group
+# that owns CT_MANIFEST_WORK_DIR (the audit log is appended there by default).
+#User=ct-agent
+#Group=docker
+# Each stop is bounded to two minutes inside ct-agent; this bounds the whole run.
+TimeoutStartSec=30min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
