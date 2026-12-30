@@ -6,16 +6,18 @@ use super::controls::{self, sign_approval, verify_audit_chain, AUDIT_FILE};
 use super::*;
 use std::collections::HashMap;
 
-struct Fixture {
+/// A signed Binary manifest whose local bundle's `run.sh` touches `ran`; shared with the
+/// bridge tests in `channel_run`.
+pub(crate) struct Fixture {
     _tmp: tempfile::TempDir,
-    root: PathBuf,
-    manifest_path: PathBuf,
-    publisher: [u8; 32],
-    manifest_id: [u8; 32],
-    bundle_sha: [u8; 32],
+    pub(crate) root: PathBuf,
+    pub(crate) manifest_path: PathBuf,
+    pub(crate) publisher: [u8; 32],
+    pub(crate) manifest_id: [u8; 32],
+    pub(crate) bundle_sha: [u8; 32],
 }
 
-fn fixture() -> Fixture {
+pub(crate) fn fixture() -> Fixture {
     use sha2::{Digest, Sha256};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();

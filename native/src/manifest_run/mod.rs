@@ -31,7 +31,7 @@
 
 pub mod controls;
 #[cfg(all(test, unix))]
-mod controls_e2e_tests;
+pub(crate) mod controls_e2e_tests;
 pub mod reconcile;
 
 use crate::codec::hex_encode;
