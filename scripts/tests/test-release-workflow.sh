@@ -29,6 +29,15 @@ sh_job="$(job sign-hybrid)"
 code="$(printf '%s\n' "$sh_job" | grep -v '^ *#')"
 
 # --- R2-1 ------------------------------------------------------------------------------------
+if printf '%s\n' "$code" | awk '
+  /uses: actions\/checkout@/ { checkout = NR; checkouts++ }
+  /uses: actions\/download-artifact@/ { download = NR; downloads++ }
+  END { exit !(checkouts == 1 && downloads == 1 && checkout < download) }
+'; then
+  ok "checkout precedes the artifact download"
+else
+  bad "checkout must precede the artifact download"
+fi
 printf '%s' "$code" | grep -Eq 'dist/ct-agent[-a-z0-9_.]*"? *(release-manifest|"\$)|install -m 0755 dist/|RUNNER_TEMP/ct-agent"' \
   && bad "sign-hybrid runs a binary built in this run" || ok "sign-hybrid runs no binary of this run's build"
 sha="$(printf '%s\n' "$code" | sed -n 's/^ *SIGNER_SHA256: *\([0-9a-f]\{64\}\) *$/\1/p')"
