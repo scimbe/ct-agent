@@ -108,7 +108,7 @@ expect_installed "CT_AGENT_UPDATE_SKIP_VERIFY=1 skips only the signature" evil
 CLASSIC=0 run_install "$m/good"
 expect_refused "a release without a hybrid manifest is refused (no fallback to the classic checks)" "publishes no release-manifest.hybrid"
 
-# v0.8.1 and v0.8.2 have no hybrid manifest and stay installable: by the digests the script pins.
+# v0.8.1, v0.8.2 and v0.8.3 have no hybrid manifest and stay installable: by the digests the script pins.
 eval "$(sed -n '/^PRE_HYBRID_SHA256="/,/^# \$5 is 1 when/p' "$SETUP_SH" | sed '$d')"
 pre() { pre_hybrid_digest "$@"; }
 if pre ct-agent-linux-x86_64 75b2d323b3c433a2b7eff9ae2c5017776eaeb9f40db9de88ed9a9ab9b0dbd88a \
@@ -121,9 +121,9 @@ else
 fi
 
 # Every pinned line is "<64 hex>  <asset>" and each table covers every asset of its release: a
-# TODO-FILL placeholder left in the v0.8.2 table fails here, so it cannot be merged by accident.
+# TODO-FILL placeholder left in a table fails here, so it cannot be merged by accident.
 want="ct-agent-darwin-aarch64 ct-agent-darwin-x86_64 ct-agent-linux-aarch64 ct-agent-linux-i686 ct-agent-linux-x86_64"
-for table in PRE_HYBRID_SHA256 PRE_HYBRID_SHA256_V0_8_2; do
+for table in PRE_HYBRID_SHA256 PRE_HYBRID_SHA256_V0_8_2 PRE_HYBRID_SHA256_V0_8_3; do
   body="$(printf '%s\n' "${!table}" | sed '/^$/d')"
   bad="$(printf '%s\n' "$body" | grep -vcE '^[0-9a-f]{64}  ct-agent-[a-z0-9_-]+$')"
   got="$(printf '%s\n' "$body" | awk '{print $2}' | sort | tr '\n' ' ' | sed 's/ $//')"
@@ -134,18 +134,18 @@ for table in PRE_HYBRID_SHA256 PRE_HYBRID_SHA256_V0_8_2; do
   fi
 done
 
-# The version special case accepts 0.8.1 and 0.8.2, nothing else.
+# The version special case accepts 0.8.1, 0.8.2 and 0.8.3, nothing else.
 ok_v=1
-for v in 0.8.1 0.8.2; do pre_hybrid_version "$v" || ok_v=0; done
-for v in 0.8.0 0.8.3 0.8.10 0.8.22 0.9.0 0.8.2-rc.1 v0.8.2 "0.8.2 " 0.8 "" 1.8.2; do pre_hybrid_version "$v" && ok_v=0; done
-if [ "$ok_v" = 1 ]; then echo "ok: the checker is skipped for 0.8.1 and 0.8.2 only"
-else echo "FAIL: pre_hybrid_version must accept exactly 0.8.1 and 0.8.2" >&2; fail=1; fi
+for v in 0.8.1 0.8.2 0.8.3; do pre_hybrid_version "$v" || ok_v=0; done
+for v in 0.8.0 0.8.4 0.8.10 0.8.22 0.9.0 0.8.2-rc.1 v0.8.2 "0.8.2 " 0.8 "" 1.8.2; do pre_hybrid_version "$v" && ok_v=0; done
+if [ "$ok_v" = 1 ]; then echo "ok: the checker is skipped for 0.8.1, 0.8.2 and 0.8.3 only"
+else echo "FAIL: pre_hybrid_version must accept exactly 0.8.1, 0.8.2 and 0.8.3" >&2; fail=1; fi
 
 # A 0.8.2 digest from the table installs (end to end on a copy of the script whose v0.8.2 line for
 # this asset carries the digest of the mirror's binary); a v0.8.1 line does the same; an unknown
 # digest is refused.
 real="$(sha "$m/good/$asset")"
-for tbl in PRE_HYBRID_SHA256_V0_8_2 PRE_HYBRID_SHA256; do
+for tbl in PRE_HYBRID_SHA256_V0_8_3 PRE_HYBRID_SHA256_V0_8_2 PRE_HYBRID_SHA256; do
   patched="$(mktemp)"
   awk -v t="$tbl" -v a="$asset" -v d="$real" '
     $0 ~ "^"t"=\"" { inside=1 }
@@ -161,7 +161,7 @@ for tbl in PRE_HYBRID_SHA256_V0_8_2 PRE_HYBRID_SHA256; do
   fi
 done
 CLASSIC=0 run_install "$m/good"
-expect_refused "an unpinned download without a hybrid manifest is refused" "only v0.8.1 and v0.8.2 install"
+expect_refused "an unpinned download without a hybrid manifest is refused" "only v0.8.1, v0.8.2 and v0.8.3 install"
 
 # Fixtures: manifests under throwaway hybrid keys (scripts/tests/fixtures/release-hybrid).
 FIX="$ROOT/scripts/tests/fixtures/release-hybrid"
