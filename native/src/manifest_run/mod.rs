@@ -971,11 +971,35 @@ pub(crate) fn prepare_activation_dir(work_dir: &Path, project_name: &str) -> Res
     Ok(install_dir)
 }
 
-/// Write `marker` as pretty JSON to `<install_dir>/ACTIVATION_MARKER_FILE`.
+/// Write `marker` as pretty JSON to `<install_dir>/ACTIVATION_MARKER_FILE`. The directory has
+/// held the bundle's files (and a Binary bundle has run in it) by now, so the marker path may be
+/// a symlink planted to redirect the write: one is refused, and the marker is written to a fresh
+/// file in the same directory (`create_new`, so never through a link) and `rename`d into place,
+/// which replaces whatever is at the path rather than following it.
 pub(crate) fn write_activation_marker(install_dir: &Path, marker: &ActivationMarker) -> Result<(), String> {
+    use rand::RngCore;
+    use std::io::Write;
     let path = install_dir.join(ACTIVATION_MARKER_FILE);
     let json = serde_json::to_string_pretty(marker).map_err(|e| format!("serialize activation marker: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("write activation marker {}: {e}", path.display()))
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "activation marker {} is a symlink -- refusing to write through it (something in the bundle put it there)",
+            path.display()
+        ));
+    }
+    let mut id = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut id);
+    let tmp = install_dir.join(format!("{ACTIVATION_MARKER_FILE}.{}.tmp", hex_encode(&id)));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(json.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("write activation marker {}: {e}", path.display())
+    })
 }
 
 /// Read `<dir>/ACTIVATION_MARKER_FILE`: `Ok(None)` when there is no marker at all, `Err` when
@@ -1865,6 +1889,45 @@ mod tests {
         let err = prepare_activation_dir(&work_dir, "proj").unwrap_err();
         assert!(err.contains("symlink"), "{err}");
         assert!(err.contains("CT_MANIFEST_PROJECT_NAME"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_activation_marker_is_never_written_through_a_planted_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("proj");
+        std::fs::create_dir(&install).unwrap();
+        let marker = ActivationMarker {
+            manifest_id: "ab".repeat(32),
+            publisher_pubkey: "cd".repeat(32),
+            project_name: "proj".to_string(),
+            activated_at: 1,
+            ct_agent_version: "test".to_string(),
+            expires_at: Some(2),
+            installer_kind: Some("binary".to_string()),
+            bundle_sha256: None,
+        };
+        // What a bundle could leave behind: a link at the marker's path to a file outside.
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, install.join(ACTIVATION_MARKER_FILE)).unwrap();
+        let err = write_activation_marker(&install, &marker).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me", "the link was not followed");
+        // A dangling link too (the plain `fs::write` would have created its target).
+        std::fs::remove_file(install.join(ACTIVATION_MARKER_FILE)).unwrap();
+        let target = tmp.path().join("created-through-link");
+        std::os::unix::fs::symlink(&target, install.join(ACTIVATION_MARKER_FILE)).unwrap();
+        assert!(write_activation_marker(&install, &marker).is_err());
+        assert!(!target.exists());
+
+        // A regular file planted there is replaced, and no temporary file is left behind.
+        std::fs::remove_file(install.join(ACTIVATION_MARKER_FILE)).unwrap();
+        std::fs::write(install.join(ACTIVATION_MARKER_FILE), b"{\"forged\":1}").unwrap();
+        write_activation_marker(&install, &marker).unwrap();
+        assert_eq!(read_activation_marker(&install).unwrap(), Some(marker));
+        let names: Vec<_> = std::fs::read_dir(&install).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, [std::ffi::OsString::from(ACTIVATION_MARKER_FILE)]);
     }
 
     #[test]

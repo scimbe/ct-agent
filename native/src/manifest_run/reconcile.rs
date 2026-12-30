@@ -229,6 +229,18 @@ fn reconcile_one(
 ) -> Reconciled {
     let manifest_id = Some(marker.manifest_id.clone());
     let res = |outcome, reason| Reconciled { dir: name.clone(), outcome, manifest_id: manifest_id.clone(), reason };
+    // The activation directory IS the project's name (`prepare_activation_dir`); a marker naming
+    // another project was not written for this directory (or was rewritten by what ran in it),
+    // and stopping the project it names would stop somebody else's.
+    if marker.project_name != name {
+        return res(
+            "unknown",
+            Some(format!(
+                "the activation marker names project {:?}, not this directory's {name:?}",
+                controls::audit_text(&marker.project_name)
+            )),
+        );
+    }
     match marker.installer_kind.as_deref() {
         Some("compose") => {}
         Some(_) => return res("not_running", None),
@@ -241,7 +253,7 @@ fn reconcile_one(
     };
     match cfg.on_expiry {
         OnExpiry::Flag => res("flagged", Some(why)),
-        OnExpiry::Stop => match stop(dir, &marker.project_name) {
+        OnExpiry::Stop => match stop(dir, &name) {
             Ok(()) => res("stopped", Some(why)),
             Err(e) => res("retry", Some(format!("{why}; stop failed: {e}"))),
         },
@@ -338,6 +350,18 @@ mod tests {
         activation(root.path(), "b", &marker("b", None, None));
         let err = run_reconcile(&cfg(root.path(), OnExpiry::Flag, PUB, true), &never).unwrap_err();
         assert!(err.contains("\"b\""), "{err}");
+    }
+
+    #[test]
+    fn a_marker_naming_another_project_is_unknown_and_nothing_is_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        activation(root.path(), "mine", &marker("theirs", Some("compose"), Some(1)));
+        let never = |_: &Path, p: &str| -> Result<(), String> { panic!("stopped {p}") };
+        let results = run_reconcile(&cfg(root.path(), OnExpiry::Stop, PUB, false), &never).unwrap();
+        assert_eq!((results[0].dir.as_str(), results[0].outcome), ("mine", "unknown"));
+        let reason = results[0].reason.as_deref().unwrap();
+        assert!(reason.contains("\"theirs\"") && reason.contains("\"mine\""), "{reason}");
+        assert_eq!(exit_code(&results), 2);
     }
 
     #[test]
