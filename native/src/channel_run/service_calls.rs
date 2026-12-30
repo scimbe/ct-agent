@@ -1946,6 +1946,8 @@ impl BridgeApprovals {
                 dir.display()
             ));
         }
+        // `mut` is only needed for the Unix mode (Windows builds run with -D warnings).
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

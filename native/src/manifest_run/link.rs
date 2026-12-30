@@ -316,6 +316,8 @@ impl ApprovalFiles {
         let mut id = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut id);
         let dir = std::env::temp_dir().join(format!("ct-agent-link-{}", crate::codec::hex_encode(&id)));
+        // `mut` is only needed for the Unix mode (Windows builds run with -D warnings).
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
