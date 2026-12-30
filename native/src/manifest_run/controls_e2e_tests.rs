@@ -7,7 +7,7 @@ use super::*;
 use std::collections::HashMap;
 
 /// A signed Binary manifest whose local bundle's `run.sh` touches `ran`; shared with the
-/// bridge tests in `channel_run`.
+/// bridge tests in `channel_run` and the `up`/MCP tests (`link::fixture`).
 pub(crate) struct Fixture {
     _tmp: tempfile::TempDir,
     pub(crate) root: PathBuf,

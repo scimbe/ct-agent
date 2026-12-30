@@ -361,14 +361,17 @@ impl Drop for ApprovalFiles {
 }
 
 /// The environment `up` reads its configs through: the operator's `env`, with exactly the
-/// caller's choices on top -- the manifest location, the project name, the link's approvals
-/// (when it carries any) and, for the MCP plan tool, a compose file.
+/// caller's choices on top -- the manifest location, the project name and the link's approvals
+/// (when it carries any). `CT_MANIFEST_COMPOSE_FILE` reads as unset, as for
+/// `bridge/manifest-plan`: it names a local file for one `manifest plan` of one manifest, not
+/// whatever manifest a link or an MCP client names, so a plan through a link scans no compose
+/// text (and says the scan was skipped).
 struct Staged {
     lookup: Env,
     _approvals: Option<ApprovalFiles>,
 }
 
-fn stage(link: &ManifestLink, env: Env, compose_file: Option<String>) -> Result<Staged, String> {
+fn stage(link: &ManifestLink, env: Env) -> Result<Staged, String> {
     let project = match (&link.project, val(&*env, "CT_MANIFEST_PROJECT_NAME")) {
         (Some(p), _) => p.clone(),
         (None, Some(p)) => p,
@@ -398,7 +401,7 @@ fn stage(link: &ManifestLink, env: Env, compose_file: Option<String>) -> Result<
         "CT_MANIFEST_URL" => Some(location.clone()),
         "CT_MANIFEST_PROJECT_NAME" => Some(project.clone()),
         controls::APPROVAL_ENV if approval.is_some() => approval.clone(),
-        "CT_MANIFEST_COMPOSE_FILE" if compose_file.is_some() => compose_file.clone(),
+        "CT_MANIFEST_COMPOSE_FILE" => None,
         other => env(other),
     });
     Ok(Staged { lookup, _approvals: files })
@@ -443,8 +446,8 @@ impl UpOutcome {
 
 /// Plan the manifest of `link` under the operator's `env` (the caller's choices on top, see
 /// [`stage`]). Blocking: fetches the manifest.
-pub fn plan_link_blocking(link: &ManifestLink, env: Env, compose_file: Option<String>) -> Result<Planned, String> {
-    let staged = stage(link, env, compose_file)?;
+pub fn plan_link_blocking(link: &ManifestLink, env: Env) -> Result<Planned, String> {
+    let staged = stage(link, env)?;
     let lookup = staged.lookup.clone();
     let cfg = PlanCliConfig::from_lookup(move |k| lookup(k))?;
     run_plan_blocking(cfg)
@@ -463,7 +466,7 @@ pub enum Caller {
 /// the link's `plan=1`); else activate through the unchanged `manifest activate` path, which
 /// checks everything again (signature, allowlist, approval -- now consuming it -- sandbox).
 pub async fn run_up(link: ManifestLink, env: Env, plan_only: bool, caller: Caller) -> Result<UpOutcome, String> {
-    let staged = stage(&link, env, None)?;
+    let staged = stage(&link, env)?;
     let lookup = staged.lookup.clone();
     let planned = tokio::task::spawn_blocking(move || {
         let cfg = PlanCliConfig::from_lookup(move |k| lookup(k))?;
@@ -527,6 +530,7 @@ ct-agent manifest up '<link>'
     CT_MANIFEST_APPROVAL, plan=1 stops after the plan. Everything else -- trust allowlist,
     approvers and scope, work directory, sandbox, strict mode -- comes from this agent's
     environment exactly as for `manifest activate`; a link naming any of it is refused.
+    CT_MANIFEST_COMPOSE_FILE is not read: the plan of a link scans no local compose file.
     Quote the link: '&' and '#' mean something to the shell.
 ";
 
@@ -595,57 +599,13 @@ pub fn link_command(args: &[String]) -> i32 {
     }
 }
 
-/// A signed Binary manifest with a local bundle, and an approver -- the fixture of the `up`
-/// and MCP tests (the same shape as `controls_e2e_tests`).
+/// The signed Binary manifest of `controls_e2e_tests`, and an approver -- the fixture of the
+/// `up` and MCP tests.
 #[cfg(all(test, unix))]
 pub(crate) mod fixture {
     use super::super::*;
+    pub(crate) use super::super::controls_e2e_tests::{fixture, Fixture};
     use std::collections::HashMap;
-
-    pub struct Fixture {
-        pub _tmp: tempfile::TempDir,
-        pub root: PathBuf,
-        pub manifest_path: PathBuf,
-        pub publisher: [u8; 32],
-        pub manifest_id: [u8; 32],
-        pub bundle_sha: [u8; 32],
-    }
-
-    pub fn fixture() -> Fixture {
-        use sha2::{Digest, Sha256};
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().to_path_buf();
-        let src = root.join("src");
-        std::fs::create_dir(&src).unwrap();
-        std::fs::write(src.join("run.sh"), "#!/bin/sh\ntouch ran\necho ok\n").unwrap();
-        std::fs::write(src.join("verify.sh"), "#!/bin/sh\nexit 0\n").unwrap();
-        let bundle = root.join("bundle.tar.gz");
-        let status = std::process::Command::new("tar")
-            .args(["-czf", bundle.to_str().unwrap(), "-C", src.to_str().unwrap(), "run.sh", "verify.sh"])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let bundle_sha: [u8; 32] = Sha256::digest(std::fs::read(&bundle).unwrap()).into();
-        let key = SigningKey::from_bytes(&[0x3a; 32]);
-        let manifest_id = [0x4b; 32];
-        let manifest = ServiceManifest::sign_new(
-            &key,
-            manifest_id,
-            "link-e2e".to_string(),
-            "0.1.0".to_string(),
-            InstallerKind::Binary,
-            BundleRef { url: bundle.to_str().unwrap().to_string(), sha256: bundle_sha, compose_file: "run.sh".to_string() },
-            vec![],
-            VerifySpec { script: "verify.sh".to_string(), timeout_secs: 30 },
-            0,
-            u64::MAX / 2,
-            None,
-            None,
-        );
-        let manifest_path = root.join("manifest.json");
-        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-        Fixture { publisher: key.verifying_key().to_bytes(), _tmp: tmp, root, manifest_path, manifest_id, bundle_sha }
-    }
 
     pub fn approver() -> SigningKey {
         SigningKey::from_bytes(&[0x5c; 32])
@@ -948,6 +908,18 @@ mod up_tests {
         }
         // The approval was only checked: it still admits the real activation.
         let outcome = run_up(link(&fx, Some("planonly"), &[a], false), operator_env(&fx, &[]), false, Caller::Cli).await.unwrap();
+        assert!(outcome.ok(), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn a_link_plan_reads_no_compose_file_of_the_operator() {
+        let fx = fixture();
+        // Read, this would fail the plan ("read CT_MANIFEST_COMPOSE_FILE ...").
+        let env = operator_env(&fx, &[("CT_MANIFEST_COMPOSE_FILE", "/nonexistent/compose.yml".to_string())]);
+        let a = approval(&fx, 0x13);
+        let planned = plan_link_blocking(&link(&fx, Some("nocompose"), std::slice::from_ref(&a), true), env.clone()).unwrap();
+        assert!(!planned.plan.would_refuse(), "{:?}", planned.plan.refusals);
+        let outcome = run_up(link(&fx, Some("nocompose"), &[a], false), env, false, Caller::Cli).await.unwrap();
         assert!(outcome.ok(), "{outcome:?}");
     }
 
