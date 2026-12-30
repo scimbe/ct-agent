@@ -173,14 +173,18 @@ pub const AUDIT_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from
 #[derive(Clone, PartialEq, Eq)]
 pub struct AuditForward {
     pub url: String,
+    /// `scheme://host[:port]` of `url`: the only part of it any message shows. Error texts
+    /// become rejection reasons a bridge peer or MCP client reads and audit records; the path
+    /// of a collector is the operator's business.
+    origin: String,
     token: Option<String>,
 }
 
 impl std::fmt::Debug for AuditForward {
-    /// Hand-written so the bearer token never appears in a `{cfg:?}` line.
+    /// Hand-written so the bearer token (and the URL's path) never appears in a `{cfg:?}` line.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuditForward")
-            .field("url", &self.url)
+            .field("origin", &self.origin)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -201,7 +205,7 @@ pub fn audit_forward_from(f: &impl Fn(&str) -> Option<String>) -> Result<Option<
         }
         return Ok(None);
     };
-    require_forward_url(&url)?;
+    let origin = require_forward_url(&url)?;
     let token = match token_file {
         None => None,
         Some(path) => {
@@ -219,32 +223,41 @@ pub fn audit_forward_from(f: &impl Fn(&str) -> Option<String>) -> Result<Option<
             Some(token)
         }
     };
-    Ok(Some(AuditForward { url, token }))
+    Ok(Some(AuditForward { url, origin, token }))
 }
 
 /// `https://`, or `http://` only to loopback (the record and the token would otherwise cross the
-/// network in cleartext); never credentials in the URL. Parsed with the same crate that sends.
-fn require_forward_url(url: &str) -> Result<(), String> {
-    let parsed =
-        reqwest::Url::parse(url).map_err(|e| format!("{AUDIT_FORWARD_URL_ENV} is not a valid URL ({url:?}): {e}"))?;
+/// network in cleartext); never credentials, a query or a fragment in the URL (a secret belongs
+/// in the token file). Parsed with the same crate that sends. Returns `scheme://host[:port]`,
+/// the only part of the URL any message -- these errors included -- shows.
+fn require_forward_url(url: &str) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| format!("{AUDIT_FORWARD_URL_ENV} is not a valid URL ({e}; the value is not repeated here)"))?;
+    let origin = parsed.origin().ascii_serialization();
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(format!(
             "{AUDIT_FORWARD_URL_ENV} must not carry credentials -- put the token in {AUDIT_FORWARD_TOKEN_FILE_ENV}"
         ));
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "{AUDIT_FORWARD_URL_ENV} ({origin}) must not carry a query or a fragment -- a secret does not belong \
+             in the URL; put the token in {AUDIT_FORWARD_TOKEN_FILE_ENV}"
+        ));
+    }
     if parsed.scheme() == "https" {
-        return Ok(());
+        return Ok(origin);
     }
     if parsed.scheme() == "http" {
         if let Some(host) = parsed.host_str() {
             let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
             if host == "localhost" || host == "127.0.0.1" || host == "::1" {
-                return Ok(());
+                return Ok(origin);
             }
         }
     }
     Err(format!(
-        "{AUDIT_FORWARD_URL_ENV} must be https:// (got {url:?}) -- the audit records and the bearer token would \
+        "{AUDIT_FORWARD_URL_ENV} must be https:// (got {origin}) -- the audit records and the bearer token would \
          otherwise cross the network in cleartext; http:// is allowed to 127.0.0.1, localhost or [::1] only"
     ))
 }
@@ -274,7 +287,8 @@ impl AuditForward {
                 if let Some(token) = &token {
                     req = req.bearer_auth(token);
                 }
-                let resp = req.send().await.map_err(|e| format!("POST: {e}"))?;
+                // `without_url`: a reqwest error names the full URL otherwise.
+                let resp = req.send().await.map_err(|e| format!("POST: {}", e.without_url()))?;
                 let status = resp.status();
                 if !status.is_success() {
                     return Err(format!("HTTP {status}"));
@@ -324,7 +338,7 @@ impl AuditLog {
                 format!(
                     "audit log {}: the record was written locally but not forwarded to {AUDIT_FORWARD_URL_ENV} {}: {e}",
                     self.path.display(),
-                    fwd.url
+                    fwd.origin
                 )
             }),
         }
@@ -886,14 +900,28 @@ mod tests {
         for ok in ["https://logs.example/ingest", "http://127.0.0.1:9000/a", "http://localhost/a", "http://[::1]:1/a"] {
             assert!(audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, ok)])).unwrap().is_some(), "{ok}");
         }
-        for bad in ["http://logs.example/a", "http://127.0.0.1.evil.example/", "ftp://x/", "https://u:p@logs.example/", "not a url"] {
+        for bad in [
+            "http://logs.example/a",
+            "http://127.0.0.1.evil.example/",
+            "ftp://x/",
+            "https://u:p@logs.example/",
+            "not a url",
+            "https://logs.example/ingest?key=s3cr3t",
+            "https://logs.example/ingest?",
+            "https://logs.example/ingest#s3cr3t",
+        ] {
             let err = audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, bad)])).unwrap_err();
             assert!(err.contains(AUDIT_FORWARD_URL_ENV), "{bad}: {err}");
+            assert!(!err.contains("s3cr3t") && !err.contains("/ingest") && !err.contains("u:p"), "the URL is not echoed: {err}");
         }
+        assert!(audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, "https://l.example/a?b=c")])).unwrap_err().contains("query"));
         let fwd = audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, "https://l.example/"), (AUDIT_FORWARD_TOKEN_FILE_ENV, token)]))
             .unwrap()
             .unwrap();
         assert!(!format!("{fwd:?}").contains("s3cr3t"), "the token never reaches Debug");
+        let with_path = audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, "https://l.example:8443/tenant-7/ingest")])).unwrap().unwrap();
+        assert_eq!(with_path.origin, "https://l.example:8443");
+        assert!(!format!("{with_path:?}").contains("tenant-7"), "Debug shows the origin only");
         let empty = dir.path().join("empty");
         std::fs::write(&empty, " \n").unwrap();
         let pairs = [(AUDIT_FORWARD_URL_ENV, "https://l.example/"), (AUDIT_FORWARD_TOKEN_FILE_ENV, empty.to_str().unwrap())];
@@ -925,13 +953,16 @@ mod tests {
         let log = log.with_forward(audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, &refusing.url)])).unwrap());
         let err = log.append(serde_json::json!({ "event": "test", "i": 3 }), 13).unwrap_err();
         assert!(err.contains("written locally but not forwarded") && err.contains("HTTP 500"), "{err}");
+        assert!(err.contains("http://127.0.0.1:") && !err.contains(&refusing.url), "only scheme, host and port: {err}");
         assert_eq!(verify_audit_chain(log.path()).unwrap(), 4, "the local record is kept, chain intact");
 
         // Nobody listening: an error too, well within the bound.
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let log = log.with_forward(audit_forward_from(&env(&[(AUDIT_FORWARD_URL_ENV, &format!("http://{closed}/"))])).unwrap());
         let started = std::time::Instant::now();
-        assert!(log.append(serde_json::json!({}), 14).unwrap_err().contains("not forwarded"));
+        let err = log.append(serde_json::json!({}), 14).unwrap_err();
+        assert!(err.contains("not forwarded"), "{err}");
+        assert!(!err.contains(&format!("{closed}/")), "the reqwest error carries no URL: {err}");
         assert!(started.elapsed() < AUDIT_FORWARD_TIMEOUT * 2);
     }
 

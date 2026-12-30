@@ -185,6 +185,9 @@ const HANDLER_SECRET_ENV: &[&str] = &[
     "CT_LOCAL_AUTH_PASSWORD",
     "CT_MANIFEST_HOLDER_KEY",
     "CT_MANIFEST_APPROVER_KEY",
+    // Where the audit log goes and the file with its bearer token: no LLM handler needs either.
+    "CT_MANIFEST_AUDIT_FORWARD_URL",
+    "CT_MANIFEST_AUDIT_FORWARD_TOKEN_FILE",
     "CT_MANIFEST_REGISTRY_WRITE_TOKEN",
     "CT_OIDC_TOKEN",
     "CT_RELAY_NODE_KEY",
