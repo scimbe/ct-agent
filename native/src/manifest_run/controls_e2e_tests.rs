@@ -139,6 +139,56 @@ async fn an_approval_admits_one_activation_and_the_marker_carries_what_reconcile
 }
 
 #[tokio::test]
+async fn two_of_three_approvers_admit_one_activation_and_a_spent_one_refuses_the_next() {
+    let fx = fixture();
+    let keys: Vec<SigningKey> = (0x31..=0x33u8).map(|b| SigningKey::from_bytes(&[b; 32])).collect();
+    let approvers = keys.iter().map(|k| hex_encode(&k.verifying_key().to_bytes())).collect::<Vec<_>>().join(",");
+    let write = |name: &str, key: &SigningKey, id: u8| {
+        let path = fx.root.join(name);
+        let a = sign_approval(key, [id; 16], &fx.manifest_id, &fx.bundle_sha, u64::MAX / 4);
+        std::fs::write(&path, serde_json::to_vec(&a).unwrap()).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let (a1, a3, a1b) = (write("a1.json", &keys[0], 0x41), write("a3.json", &keys[2], 0x43), write("a1b.json", &keys[0], 0x44));
+    let with = |list: String| {
+        vec![
+            ("CT_MANIFEST_APPROVERS", approvers.clone()),
+            ("CT_MANIFEST_APPROVAL_SCOPE", "all".to_string()),
+            ("CT_MANIFEST_APPROVALS_REQUIRED", "2".to_string()),
+            ("CT_MANIFEST_APPROVAL", list),
+        ]
+    };
+
+    // The same approver twice is one approver: refused, and nothing is consumed.
+    let same = run_activate(env(&fx, "same", &with(format!("{a1},{a1b}")))).await.unwrap();
+    match &same.report {
+        InstallReport::Rejected { reason, .. } => assert!(reason.contains("2 distinct approvers required"), "{reason}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!same.install_dir.join("ran").exists());
+
+    let ok = run_activate(env(&fx, "two", &with(format!("{a1},{a3}")))).await.unwrap();
+    assert!(report_is_ok(&ok.report), "{:?}", ok.report);
+
+    // a1 is spent now: even with a fresh second approval of approver 1, the spent one refuses.
+    let again = run_activate(env(&fx, "again", &with(format!("{a1b},{a1},{a3}")))).await.unwrap();
+    match &again.report {
+        InstallReport::Rejected { reason, .. } => assert!(reason.contains("already used"), "{reason}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!fx.root.join("work").join(controls::APPROVALS_DIR).join("44".repeat(16)).exists(), "a1b was not burnt");
+
+    let log = fx.root.join("work").join(AUDIT_FILE);
+    let recs = records(&log);
+    let pre: Vec<_> = recs.iter().filter(|r| r["phase"] == "pre_execution").collect();
+    assert_eq!(pre.iter().map(|r| r["verdict"].as_str().unwrap()).collect::<Vec<_>>(), ["deny", "allow", "deny"]);
+    assert_eq!(pre[1]["approval"]["required"], 2);
+    assert_eq!(pre[1]["approval"]["approval_ids"], serde_json::json!(["41".repeat(16), "43".repeat(16)]));
+    assert_eq!(pre[1]["approval"]["approvers"].as_array().unwrap().len(), 2);
+    assert_eq!(verify_audit_chain(&log).unwrap(), 6);
+}
+
+#[tokio::test]
 async fn an_audit_log_that_cannot_be_written_refuses_the_activation() {
     let fx = fixture();
     let blocker = fx.root.join("not-a-dir");

@@ -757,8 +757,9 @@ pub(crate) fn kind_word(kind: InstallerKind) -> &'static str {
 
 /// The pre-execution gate of `manifest activate` (ADR-0006): strict mode's word on unknown keys,
 /// the approval check and its consumption, then the audit record -- and only when that record is
-/// on disk may the activation run. The approval is consumed BEFORE the record, so the record never
-/// says `allow` for an approval that turned out to be spent; an approval consumed for a record
+/// on disk may the activation run. Every approval offered (N of M: all of them, also a second one
+/// of an approver who already counted) is consumed BEFORE the record, so the record never says
+/// `allow` for an approval that turned out to be spent; an approval consumed for a record
 /// that then fails to write stays spent (ADR-0006: consumed means consumed). A refusal is recorded
 /// too (best effort: the refusal stands whether or not its record could be written).
 #[allow(clippy::too_many_arguments)]
@@ -792,10 +793,7 @@ fn pre_execution_gate(
     let decision = controls::strict_unknown_fields_refusal(strict, pre.unknown_fields)
         .map_or(Ok(()), Err)
         .and_then(|()| controls::check_approval(approval, &pre.approval_reasons, pre.manifest_id, &pre.bundle_sha256, now))
-        .and_then(|check| match &check.to_consume {
-            Some(a) => controls::consume_approval(approvals_dir, a, now).map(|()| check),
-            None => Ok(check),
-        });
+        .and_then(|check| controls::consume_approvals(approvals_dir, &check.to_consume, now).map(|()| check));
     let check = match decision {
         Ok(check) => check,
         Err(reason) => {
@@ -1253,8 +1251,14 @@ pub fn run_plan_blocking(cfg: PlanCliConfig) -> Result<Planned, String> {
     }
     let reasons = installer_engine::approval_reasons(&manifest, target.require_binary_sandbox);
     let bundle = hex_encode(&manifest.bundle.sha256);
-    if let Err(e) = controls::check_approval(&cfg.activate.approval, &reasons, &hex_encode(&manifest.manifest_id), &bundle, now) {
-        extra.push(format!("approval: {e}"));
+    match controls::check_approval(&cfg.activate.approval, &reasons, &hex_encode(&manifest.manifest_id), &bundle, now) {
+        Err(e) => extra.push(format!("approval: {e}")),
+        Ok(check) => {
+            // Checked, never consumed: a plan only says whether one is spent already.
+            if let Some(spent) = controls::spent_approval(&cfg.activate.work_dir.join(controls::APPROVALS_DIR), &check.to_consume) {
+                extra.push(format!("approval: {spent}"));
+            }
+        }
     }
     Ok(plan_for_manifest_with(target, &manifest, compose_yaml, now, extra))
 }

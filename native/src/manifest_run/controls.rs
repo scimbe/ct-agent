@@ -6,7 +6,9 @@
 //!    cannot be written refuses the activation: an unrecorded start is the one an attacker wants.
 //! 2. **Approval bound to the exact bytes, usable once.** [`Approval`] is an approver's ed25519
 //!    signature over `manifest_id`, bundle sha256, a random `approval_id` and an expiry. The gate
-//!    consumes it by creating `<work_dir>/.ct-agent-approvals/<approval_id>` exclusively.
+//!    consumes it by creating `<work_dir>/.ct-agent-approvals/<approval_id>` exclusively. With
+//!    `CT_MANIFEST_APPROVALS_REQUIRED=N`, N distinct approvers must each have approved (N of M);
+//!    every approval offered is consumed.
 //! 3. (`requires`, in `manifest-core`/`installer-engine`.)
 //! 4. (`manifest reconcile`, in `super::reconcile`.)
 //! 5. **`CT_MANIFEST_STRICT=1`** turns what is silently tolerated today into errors
@@ -32,8 +34,10 @@ pub const PRINCIPAL_ENV: &str = "CT_MANIFEST_PRINCIPAL";
 pub const APPROVERS_ENV: &str = "CT_MANIFEST_APPROVERS";
 /// `all` or `risky`; required once approvers are named.
 pub const APPROVAL_SCOPE_ENV: &str = "CT_MANIFEST_APPROVAL_SCOPE";
-/// Path to the approval JSON `manifest approve` printed.
+/// Comma-separated paths to approval JSON files `manifest approve` printed.
 pub const APPROVAL_ENV: &str = "CT_MANIFEST_APPROVAL";
+/// How many distinct approvers must approve (N of M); default 1, only with approvers named.
+pub const APPROVALS_REQUIRED_ENV: &str = "CT_MANIFEST_APPROVALS_REQUIRED";
 /// `manifest approve`: the approver's 64-hex ed25519 private key.
 pub const APPROVER_KEY_ENV: &str = "CT_MANIFEST_APPROVER_KEY";
 /// `manifest approve`: how long the approval stays usable, in seconds.
@@ -330,6 +334,27 @@ pub fn verify_approval(
         .map_err(|_| "the approval's signature does not verify".to_string())
 }
 
+/// The first of `approvals` already consumed under `approvals_dir`, as the refusal. Checks only;
+/// [`consume_approval`]'s exclusive create stays the authority (a race is caught there).
+pub fn spent_approval(approvals_dir: &Path, approvals: &[Approval]) -> Option<String> {
+    approvals
+        .iter()
+        .find(|a| {
+            hex_decode::<16>(&a.approval_id).is_some_and(|id| approvals_dir.join(hex_encode(&id)).exists())
+        })
+        .map(|a| format!("approval {} was already used (each approval admits one activation)", a.approval_id))
+}
+
+/// Consume every one of `approvals`: first refuse if any is already spent (so re-presenting a
+/// spent approval burns none of the others), then consume each. An approval consumed before a
+/// later one loses a race stays spent (ADR-0006: consumed means consumed).
+pub fn consume_approvals(approvals_dir: &Path, approvals: &[Approval], now: u64) -> Result<(), String> {
+    if let Some(spent) = spent_approval(approvals_dir, approvals) {
+        return Err(spent);
+    }
+    approvals.iter().try_for_each(|a| consume_approval(approvals_dir, a, now))
+}
+
 /// Consume `approval_id` under `approvals_dir`: exclusive create, so a second use fails.
 pub fn consume_approval(approvals_dir: &Path, approval: &Approval, now: u64) -> Result<(), String> {
     let id: [u8; 16] = hex_decode(&approval.approval_id).ok_or("approval_id is not 32 hex")?;
@@ -362,15 +387,23 @@ pub enum ApprovalScope {
 pub enum ApprovalPolicy {
     /// No approvers named: no approval is asked for (the audit log says so).
     NotConfigured,
-    Required { approvers: Vec<[u8; 32]>, scope: ApprovalScope, approval: Option<PathBuf> },
+    Required {
+        /// Distinct approver public keys (`CT_MANIFEST_APPROVERS`, duplicates removed).
+        approvers: Vec<[u8; 32]>,
+        scope: ApprovalScope,
+        /// The approval files offered (`CT_MANIFEST_APPROVAL`, comma-separated), in order.
+        approvals: Vec<PathBuf>,
+        /// How many DISTINCT approvers must approve (`CT_MANIFEST_APPROVALS_REQUIRED`, default 1).
+        required: usize,
+    },
 }
 
-/// Read the approval configuration. A scope or an approval without approvers is an error: it
-/// would be ignored.
+/// Read the approval configuration. A scope, an approval or a required count without approvers
+/// is an error: it would be ignored.
 pub fn approval_policy_from(f: &impl Fn(&str) -> Option<String>) -> Result<ApprovalPolicy, String> {
     let val = |k: &str| f(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let Some(list) = val(APPROVERS_ENV) else {
-        for k in [APPROVAL_SCOPE_ENV, APPROVAL_ENV] {
+        for k in [APPROVAL_SCOPE_ENV, APPROVAL_ENV, APPROVALS_REQUIRED_ENV] {
             if val(k).is_some() {
                 return Err(format!("{k} is set but {APPROVERS_ENV} is not -- name the approvers, or unset {k}"));
             }
@@ -379,11 +412,29 @@ pub fn approval_policy_from(f: &impl Fn(&str) -> Option<String>) -> Result<Appro
     };
     let mut approvers = Vec::new();
     for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        approvers.push(hex_decode::<32>(item).ok_or_else(|| format!("{APPROVERS_ENV}: {item:?} is not 64 hex"))?);
+        let key = hex_decode::<32>(item).ok_or_else(|| format!("{APPROVERS_ENV}: {item:?} is not 64 hex"))?;
+        if !approvers.contains(&key) {
+            approvers.push(key);
+        }
     }
     if approvers.is_empty() {
         return Err(format!("{APPROVERS_ENV} names no approver"));
     }
+    let required = match val(APPROVALS_REQUIRED_ENV) {
+        None => 1,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= approvers.len() => n,
+            Ok(n) if n >= 1 => {
+                return Err(format!(
+                    "{APPROVALS_REQUIRED_ENV}={n} but {APPROVERS_ENV} names only {} distinct approver(s) -- no \
+                     activation could ever be approved; name more approvers, or lower {APPROVALS_REQUIRED_ENV}",
+                    approvers.len()
+                ))
+            }
+            _ => return Err(format!("{APPROVALS_REQUIRED_ENV}={v:?} is not a whole number of at least 1")),
+        },
+    };
+    let approvals = val(APPROVAL_ENV).map(|v| split_paths(&v)).unwrap_or_default();
     let scope = match val(APPROVAL_SCOPE_ENV).as_deref() {
         Some("all") => ApprovalScope::All,
         Some("risky") => ApprovalScope::Risky,
@@ -395,7 +446,12 @@ pub fn approval_policy_from(f: &impl Fn(&str) -> Option<String>) -> Result<Appro
             ))
         }
     };
-    Ok(ApprovalPolicy::Required { approvers, scope, approval: val(APPROVAL_ENV).map(PathBuf::from) })
+    Ok(ApprovalPolicy::Required { approvers, scope, approvals, required })
+}
+
+/// `CT_MANIFEST_APPROVAL`'s comma-separated paths, blanks dropped.
+fn split_paths(s: &str) -> Vec<PathBuf> {
+    s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()
 }
 
 /// What the gate concluded about approval, for the audit record.
@@ -403,8 +459,9 @@ pub fn approval_policy_from(f: &impl Fn(&str) -> Option<String>) -> Result<Appro
 pub struct ApprovalCheck {
     /// The audit record's `approval` object.
     pub record: serde_json::Value,
-    /// The approval to consume when the activation goes ahead.
-    pub to_consume: Option<Approval>,
+    /// Every approval offered (each verified, one per `approval_id`), all consumed when the
+    /// activation goes ahead -- also those of an approver who already counted.
+    pub to_consume: Vec<Approval>,
 }
 
 /// Decide approval for an activation of `manifest_id_hex` with `bundle_sha256_hex`, given the
@@ -416,36 +473,69 @@ pub fn check_approval(
     bundle_sha256_hex: &str,
     now: u64,
 ) -> Result<ApprovalCheck, String> {
-    let ApprovalPolicy::Required { approvers, scope, approval } = policy else {
-        return Ok(ApprovalCheck { record: serde_json::json!({ "mode": "not_configured" }), to_consume: None });
+    let ApprovalPolicy::Required { approvers, scope, approvals, required } = policy else {
+        return Ok(ApprovalCheck { record: serde_json::json!({ "mode": "not_configured" }), to_consume: Vec::new() });
     };
     let scope_word = if *scope == ApprovalScope::All { "all" } else { "risky" };
     if *scope == ApprovalScope::Risky && reasons.is_empty() {
         return Ok(ApprovalCheck {
             record: serde_json::json!({ "mode": "not_needed", "scope": scope_word }),
-            to_consume: None,
+            to_consume: Vec::new(),
         });
     }
     let why = if reasons.is_empty() { format!("{APPROVAL_SCOPE_ENV}=all") } else { reasons.join(", ") };
-    let Some(path) = approval else {
-        return Err(format!(
-            "approval required ({why}) but {APPROVAL_ENV} is not set -- an approver runs `ct-agent manifest approve` \
-             for manifest {manifest_id_hex} with bundle {bundle_sha256_hex}"
-        ));
+    let who = if *required == 1 {
+        "an approver runs".to_string()
+    } else {
+        format!("{required} distinct approvers of {APPROVERS_ENV} each run")
     };
-    let raw = std::fs::read(path).map_err(|e| format!("read {APPROVAL_ENV} {}: {e}", path.display()))?;
-    let parsed: Approval =
-        serde_json::from_slice(&raw).map_err(|e| format!("{APPROVAL_ENV} {} is not an approval: {e}", path.display()))?;
-    verify_approval(&parsed, approvers, manifest_id_hex, bundle_sha256_hex, now)
-        .map_err(|e| format!("approval refused ({why}): {e}"))?;
+    if approvals.is_empty() {
+        return Err(format!(
+            "approval required ({why}) but {APPROVAL_ENV} is not set -- {who} `ct-agent manifest approve` for manifest \
+             {manifest_id_hex} with bundle {bundle_sha256_hex}"
+        ));
+    }
+    // Every approval offered must verify: one that does not is refused, never skipped, so a
+    // wrong file is noticed rather than silently made up for by the others.
+    let mut verified: Vec<Approval> = Vec::new();
+    for path in approvals {
+        let raw = std::fs::read(path).map_err(|e| format!("read {APPROVAL_ENV} {}: {e}", path.display()))?;
+        let parsed: Approval = serde_json::from_slice(&raw)
+            .map_err(|e| format!("{APPROVAL_ENV} {} is not an approval: {e}", path.display()))?;
+        verify_approval(&parsed, approvers, manifest_id_hex, bundle_sha256_hex, now)
+            .map_err(|e| format!("approval refused ({why}): {} ({}): {e}", path.display(), parsed.approval_id))?;
+        // The same approval offered twice is one approval.
+        if !verified.iter().any(|v| v.approval_id.eq_ignore_ascii_case(&parsed.approval_id)) {
+            verified.push(parsed);
+        }
+    }
+    // N of M: what counts is distinct approvers; a second approval of the same approver adds
+    // nothing (it is still consumed).
+    let mut distinct: Vec<String> = Vec::new();
+    for a in &verified {
+        let key = a.approver_pubkey.to_ascii_lowercase();
+        if !distinct.contains(&key) {
+            distinct.push(key);
+        }
+    }
+    if distinct.len() < *required {
+        return Err(format!(
+            "approval refused ({why}): {required} distinct approvers required ({APPROVALS_REQUIRED_ENV}), {} \
+             approved ({}) -- {who} `ct-agent manifest approve` for manifest {manifest_id_hex} with bundle \
+             {bundle_sha256_hex}, and {APPROVAL_ENV} lists every approval file",
+            distinct.len(),
+            distinct.join(", ")
+        ));
+    }
     Ok(ApprovalCheck {
         record: serde_json::json!({
             "mode": "approved",
             "scope": scope_word,
-            "approval_id": parsed.approval_id,
-            "approver": parsed.approver_pubkey,
+            "required": required,
+            "approval_ids": verified.iter().map(|a| a.approval_id.clone()).collect::<Vec<_>>(),
+            "approvers": distinct,
         }),
-        to_consume: Some(parsed),
+        to_consume: verified,
     })
 }
 
@@ -570,7 +660,100 @@ mod tests {
         assert!(approval_policy_from(&env(&[(APPROVERS_ENV, &hexkey)])).unwrap_err().contains(APPROVAL_SCOPE_ENV));
         assert!(approval_policy_from(&env(&[(APPROVERS_ENV, "zz"), (APPROVAL_SCOPE_ENV, "all")])).is_err());
         let p = approval_policy_from(&env(&[(APPROVERS_ENV, &hexkey), (APPROVAL_SCOPE_ENV, "risky")])).unwrap();
-        assert!(matches!(p, ApprovalPolicy::Required { scope: ApprovalScope::Risky, approval: None, .. }));
+        assert!(matches!(p, ApprovalPolicy::Required { scope: ApprovalScope::Risky, required: 1, ref approvals, .. } if approvals.is_empty()));
+    }
+
+    #[test]
+    fn the_required_count_needs_approvers_and_enough_of_them() {
+        let k = |b: u8| hex_encode(&SigningKey::from_bytes(&[b; 32]).verifying_key().to_bytes());
+        let three = format!("{},{},{}", k(1), k(2), k(3));
+        let base = |extra: &[(&str, &str)]| {
+            let mut pairs = vec![(APPROVERS_ENV, three.as_str()), (APPROVAL_SCOPE_ENV, "all")];
+            pairs.extend_from_slice(extra);
+            approval_policy_from(&env(&pairs))
+        };
+        assert!(approval_policy_from(&env(&[(APPROVALS_REQUIRED_ENV, "2")])).unwrap_err().contains(APPROVERS_ENV));
+        assert!(matches!(base(&[]).unwrap(), ApprovalPolicy::Required { required: 1, .. }));
+        assert!(matches!(base(&[(APPROVALS_REQUIRED_ENV, "3")]).unwrap(), ApprovalPolicy::Required { required: 3, .. }));
+        let too_many = base(&[(APPROVALS_REQUIRED_ENV, "4")]).unwrap_err();
+        assert!(too_many.contains("names only 3") && too_many.contains(APPROVALS_REQUIRED_ENV), "{too_many}");
+        for bad in ["0", "-1", "two", "1.5"] {
+            assert!(base(&[(APPROVALS_REQUIRED_ENV, bad)]).unwrap_err().contains("at least 1"), "{bad}");
+        }
+        // The same key listed twice is one approver: 2 of "a,a" is impossible.
+        let dup = format!("{},{}", k(1), k(1));
+        let err = approval_policy_from(&env(&[(APPROVERS_ENV, &dup), (APPROVAL_SCOPE_ENV, "all"), (APPROVALS_REQUIRED_ENV, "2")]))
+            .unwrap_err();
+        assert!(err.contains("names only 1"), "{err}");
+        // The approval list is comma-separated, blanks dropped.
+        let p = base(&[(APPROVAL_ENV, " /a.json, ,/b.json ")]).unwrap();
+        assert!(matches!(p, ApprovalPolicy::Required { ref approvals, .. } if approvals == &[PathBuf::from("/a.json"), PathBuf::from("/b.json")]));
+    }
+
+    /// Writes `approvals` as files under `dir`, returns the paths in order.
+    fn approval_files(dir: &Path, approvals: &[Approval]) -> Vec<PathBuf> {
+        approvals
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let p = dir.join(format!("a{i}.json"));
+                std::fs::write(&p, serde_json::to_vec(a).unwrap()).unwrap();
+                p
+            })
+            .collect()
+    }
+
+    #[test]
+    fn n_of_m_counts_distinct_approvers_and_consumes_every_approval() {
+        let keys: Vec<SigningKey> = (1..=3u8).map(|b| SigningKey::from_bytes(&[b; 32])).collect();
+        let approvers: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let (mid, bundle) = ([0x21; 32], [0x22; 32]);
+        let (mid_hex, bundle_hex) = (hex_encode(&mid), hex_encode(&bundle));
+        let sign = |k: &SigningKey, id: u8| sign_approval(k, [id; 16], &mid, &bundle, 1_000);
+        let dir = tempfile::tempdir().unwrap();
+        let policy = |approvals: Vec<PathBuf>| ApprovalPolicy::Required {
+            approvers: approvers.clone(),
+            scope: ApprovalScope::All,
+            approvals,
+            required: 2,
+        };
+
+        // 2 of 3: two distinct approvers admit; both approvals are listed and consumed.
+        let two = approval_files(dir.path(), &[sign(&keys[0], 1), sign(&keys[2], 2)]);
+        let ok = check_approval(&policy(two.clone()), &[], &mid_hex, &bundle_hex, 1).unwrap();
+        assert_eq!(ok.record["mode"], "approved");
+        assert_eq!(ok.record["required"], 2);
+        assert_eq!(ok.record["approval_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(ok.record["approvers"], serde_json::json!([hex_encode(&approvers[0]), hex_encode(&approvers[2])]));
+        assert_eq!(ok.to_consume.len(), 2);
+
+        // The same approver twice counts once -- refused.
+        let sub = dir.path().join("same");
+        std::fs::create_dir(&sub).unwrap();
+        let same = approval_files(&sub, &[sign(&keys[1], 3), sign(&keys[1], 4)]);
+        let err = check_approval(&policy(same), &[], &mid_hex, &bundle_hex, 1).unwrap_err();
+        assert!(err.contains("2 distinct approvers required") && err.contains("1 approved"), "{err}");
+
+        // The same approval listed twice is one approval of one approver.
+        let err = check_approval(&policy(vec![two[0].clone(), two[0].clone()]), &[], &mid_hex, &bundle_hex, 1).unwrap_err();
+        assert!(err.contains("1 approved"), "{err}");
+
+        // One approval that does not verify refuses all of them, even with enough good ones.
+        let sub = dir.path().join("bad");
+        std::fs::create_dir(&sub).unwrap();
+        let expired = sign_approval(&keys[1], [5; 16], &mid, &bundle, 1);
+        let mut with_bad = two.clone();
+        with_bad.extend(approval_files(&sub, &[expired]));
+        let err = check_approval(&policy(with_bad), &[], &mid_hex, &bundle_hex, 1).unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+
+        // One already spent: consuming refuses, and burns none of the others.
+        let spent_dir = dir.path().join(APPROVALS_DIR);
+        consume_approval(&spent_dir, &ok.to_consume[1], 1).unwrap();
+        let err = consume_approvals(&spent_dir, &ok.to_consume, 1).unwrap_err();
+        assert!(err.contains("already used") && err.contains(&ok.to_consume[1].approval_id), "{err}");
+        assert!(spent_approval(&spent_dir, &ok.to_consume[..1]).is_none(), "the unspent one was not consumed");
+        consume_approvals(&spent_dir, &ok.to_consume[..1], 1).unwrap();
     }
 
     #[test]
@@ -584,7 +767,8 @@ mod tests {
         let off = check_approval(&ApprovalPolicy::NotConfigured, &binary, &mid_hex, &bundle_hex, 1).unwrap();
         assert_eq!(off.record["mode"], "not_configured");
 
-        let risky = ApprovalPolicy::Required { approvers: approvers.clone(), scope: ApprovalScope::Risky, approval: None };
+        let risky =
+            ApprovalPolicy::Required { approvers: approvers.clone(), scope: ApprovalScope::Risky, approvals: vec![], required: 1 };
         assert_eq!(check_approval(&risky, &[], &mid_hex, &bundle_hex, 1).unwrap().record["mode"], "not_needed");
         let missing = check_approval(&risky, &binary, &mid_hex, &bundle_hex, 1).unwrap_err();
         assert!(missing.contains("binary_executable") && missing.contains("manifest approve"), "{missing}");
@@ -592,10 +776,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("approval.json");
         std::fs::write(&path, serde_json::to_vec(&sign_approval(&key, [0x13; 16], &mid, &bundle, 100)).unwrap()).unwrap();
-        let all = ApprovalPolicy::Required { approvers, scope: ApprovalScope::All, approval: Some(path) };
+        let all = ApprovalPolicy::Required { approvers, scope: ApprovalScope::All, approvals: vec![path], required: 1 };
         let ok = check_approval(&all, &[], &mid_hex, &bundle_hex, 1).unwrap();
         assert_eq!(ok.record["mode"], "approved");
-        assert!(ok.to_consume.is_some());
+        assert_eq!(ok.to_consume.len(), 1);
         assert!(check_approval(&all, &[], &hex_encode(&[0x99; 32]), &bundle_hex, 1).unwrap_err().contains("approval refused"));
     }
 }
