@@ -67,6 +67,8 @@ USAGE:
                                  (`ct-agent channel open --help`)
     ct-agent mcp                MCP server on stdin/stdout with the tools of the joined
                                  channels: `claude mcp add ct-agent -- ct-agent mcp`
+    ct-agent mcp --manifest     ... plus the manifest tools (plan, up, reconcile, audit verify),
+                                 configured by this process's CT_MANIFEST_* environment
     ct-agent status             Show a running agent's live status (needs CT_AGENT_METRICS_LISTEN
                                  set to the same value the agent serves on), else the last 20
                                  recorded events from the state dir's events.jsonl ring (see below)
@@ -122,6 +124,8 @@ USAGE:
     ct-agent manifest plan                Dry-run: what `activate` would do on this host, and why it would refuse
     ct-agent manifest approve             Sign a one-time approval of exactly one manifest and bundle
     ct-agent manifest reconcile           Re-check running activations against expiry and the trust allowlist
+    ct-agent manifest up '<link>'         Plan, then activate, what a manifest link names -- one step
+    ct-agent manifest link [--plan]       Print the manifest link for CT_MANIFEST_URL, _PROJECT_NAME, _APPROVAL
     ct-agent harness run                  Run a signed task against an installed manifest's bundle
     ct-agent harness run --plan           Dry-run: the plan for the task's bundle, no model call
     ct-agent harness backends             List installed agent CLIs usable via CT_HARNESS_BACKEND
@@ -289,6 +293,14 @@ Phase 5 -- K8s remains a reserved, unexecuted schema slot) reads:
     reconcile CT_MANIFEST_WORK_DIR, the trust allowlist and CT_MANIFEST_ON_EXPIRY=stop|flag.
               Prints one outcome per activation (valid|stopped|flagged|retry|unknown|not_running);
               exits 1 if a stop failed, 2 if anything is flagged or unknown, else 0.
+    up        '<link>': https://.../manifest.json#project=NAME&approval=BASE64URL&plan=1 --
+              project overrides CT_MANIFEST_PROJECT_NAME, each approval (at most 8, base64url of
+              the `approve` JSON) replaces CT_MANIFEST_APPROVAL, plan=1 stops after the plan;
+              every other setting is read as for `activate`, and a link naming one (allowlist,
+              approvers, scope, work_dir, unsandboxed, strict, ...) is refused. Plans first:
+              exits 1 with the plan JSON if it refuses, else activates and prints the report.
+    link      CT_MANIFEST_URL, CT_MANIFEST_PROJECT_NAME, optional CT_MANIFEST_APPROVAL
+              (comma-separated files, inlined); --plan adds plan=1. Prints the link.
 
 `harness run` (CADS-agent-marketplace Phase 2, bounded local-LLM bundle maintenance) reads:
     CT_HARNESS_TASK_URL_OR_PATH, CT_HARNESS_MANIFEST_URL_OR_PATH (the same manifest reference
@@ -1462,6 +1474,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
                 return Ok(());
             }
+            // One link, one step: `up` plans and activates what a link names; `link` builds one.
+            Some("up") => {
+                let argv: Vec<String> = std::env::args().skip(3).collect();
+                std::process::exit(ct_agent::manifest_run::link::up_command(&argv).await);
+            }
+            Some("link") => {
+                let argv: Vec<String> = std::env::args().skip(3).collect();
+                std::process::exit(ct_agent::manifest_run::link::link_command(&argv));
+            }
             Some("activate") => {
                 let cfg = ct_agent::manifest_run::ActivateCliConfig::from_env()
                     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
@@ -1490,7 +1511,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 std::process::exit(1);
             }
             None => {
-                eprintln!("ct-agent: `manifest` requires a subcommand (create|sign|publish|activate|plan|approve|reconcile)\n");
+                eprintln!("ct-agent: `manifest` requires a subcommand (create|sign|publish|activate|plan|approve|reconcile|up|link)\n");
                 eprint!("{USAGE}");
                 std::process::exit(1);
             }

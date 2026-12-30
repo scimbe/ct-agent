@@ -32,6 +32,8 @@
 pub mod controls;
 #[cfg(all(test, unix))]
 mod controls_e2e_tests;
+pub mod link;
+pub mod mcp_tools;
 pub mod reconcile;
 
 use crate::codec::hex_encode;

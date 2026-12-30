@@ -73,7 +73,8 @@ impl ReconcileConfig {
 pub struct Reconciled {
     /// The activation directory's name.
     pub dir: String,
-    /// `valid`, `stopped`, `flagged`, `retry`, `unknown` or `not_running`.
+    /// `valid`, `stopped`, `flagged`, `retry`, `unknown` or `not_running` (and, in a dry run,
+    /// `would_stop` in place of `stopped`).
     pub outcome: &'static str,
     pub manifest_id: Option<String>,
     /// Why the activation does not pass (`expired`, `publisher_not_trusted`), or why its state is
@@ -152,6 +153,24 @@ fn tail(s: &str) -> String {
 /// cannot be written is reported on stderr and does not stop the run (a stop must not wait for a
 /// full disk).
 pub fn run_reconcile(cfg: &ReconcileConfig, stop: &Stopper<'_>) -> Result<Vec<Reconciled>, String> {
+    reconcile_all(cfg, stop, true)
+}
+
+/// What [`run_reconcile`] WOULD do, changing nothing: no stop, no audit record. An activation it
+/// would stop is reported as `would_stop` (with the reason); every other outcome is the one the
+/// real run would report (`flagged` under `CT_MANIFEST_ON_EXPIRY=flag`). Strict mode refuses as
+/// in the real run.
+pub fn run_reconcile_dry(cfg: &ReconcileConfig) -> Result<Vec<Reconciled>, String> {
+    let mut results = reconcile_all(cfg, &|_: &Path, _: &str| Ok(()), false)?;
+    for r in &mut results {
+        if r.outcome == "stopped" {
+            r.outcome = "would_stop";
+        }
+    }
+    Ok(results)
+}
+
+fn reconcile_all(cfg: &ReconcileConfig, stop: &Stopper<'_>, record: bool) -> Result<Vec<Reconciled>, String> {
     let now = unix_now()?;
     let audit = AuditLog::new(cfg.audit_log.clone());
     let mut dirs: Vec<_> = std::fs::read_dir(&cfg.work_dir)
@@ -171,7 +190,7 @@ pub fn run_reconcile(cfg: &ReconcileConfig, stop: &Stopper<'_>) -> Result<Vec<Re
             Err(e) => Reconciled { dir: name, outcome: "unknown", manifest_id: None, reason: Some(e) },
             Ok(Some(marker)) => reconcile_one(cfg, &dir, name, &marker, now, stop),
         };
-        if result.outcome != "not_running" {
+        if record && result.outcome != "not_running" {
             let mut record = result.to_json();
             record["event"] = "manifest_reconcile".into();
             record["principal"] = cfg.principal.name.clone().into();
@@ -312,6 +331,21 @@ mod tests {
         activation(root.path(), "b", &marker("b", None, None));
         let err = run_reconcile(&cfg(root.path(), OnExpiry::Flag, PUB, true), &never).unwrap_err();
         assert!(err.contains("\"b\""), "{err}");
+    }
+
+    #[test]
+    fn a_dry_run_stops_nothing_and_records_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let far = unix_now().unwrap() + 3600;
+        activation(root.path(), "a-valid", &marker("a-valid", Some("compose"), Some(far)));
+        activation(root.path(), "b-expired", &marker("b-expired", Some("compose"), Some(1)));
+        let results = run_reconcile_dry(&cfg(root.path(), OnExpiry::Stop, PUB, false)).unwrap();
+        let got: Vec<_> = results.iter().map(|r| (r.dir.as_str(), r.outcome)).collect();
+        assert_eq!(got, [("a-valid", "valid"), ("b-expired", "would_stop")]);
+        assert!(results[1].reason.as_deref().unwrap().contains("expired"));
+        let flagged = run_reconcile_dry(&cfg(root.path(), OnExpiry::Flag, PUB, false)).unwrap();
+        assert_eq!(flagged[1].outcome, "flagged");
+        assert!(!root.path().join(controls::AUDIT_FILE).exists(), "a dry run writes no audit record");
     }
 
     #[test]
